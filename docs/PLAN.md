@@ -10,6 +10,7 @@ Use glossary terms exactly (Catalog, Operation Log, Part Registry, Part, Active 
 - Worktree: `../pipedb-worktrees/<task-id>-<slug>` (e.g. `../pipedb-worktrees/t1-types`)
 - Branch: `<task-id>/<slug>` (e.g. `t1/types`), created from the latest `main`
 - Each worktree has its own `.venv` (`python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"`) so tests import the worktree's code, not `main`'s.
+- **One worktree per task, nothing else.** Incidental fixes (lint, formatting, small prerequisites) go on the current task's branch as their own commit — never a separate worktree.
 - The coordinator creates the worktree, starts the agent in it, reviews the branch, and merges into `main` only after the user approves.
 
 **Rules for the implementing agent:**
