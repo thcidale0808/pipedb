@@ -189,7 +189,8 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 ### T10 — Insert from CSV file (chunked)
 - **Status**: todo · **Owner**: —
 - **Depends on**: T9
-- **Files**: `src/pipedb/core/insert.py`, `src/pipedb/core/interface.py`, method on `Database`
+- **Files**: `src/pipedb/core/insert.py`, `src/pipedb/core/interface.py`, `src/pipedb/core/types.py`, method on `Database`
+- **Also**: move CSV text parsing (`parse()` in `core/types.py`) into the CSV source code; `types.py` keeps only column types + `validate`. No `Source` base class yet — add one when a second file format arrives. *(T1 review, 2026-11-28)*
 - **Do**: `db.insert_from_file(table_name, path, file_type="csv", chunk_size=10_000)`. Stream with `csv.reader`; validate header before writing anything; each Chunk is its own Operation via the T9 path with `source = {"kind":"csv","path":…,"chunk":i,"rows":[start,end)}`. On a failing Chunk: earlier Chunks stay committed; raise an error carrying committed chunk count and the failing row number. Returns list of `op_id`s.
 - **Accept**: header missing/extra/duplicate column → `SchemaError`, zero Operations logged; header in different order works; 25 rows / chunk_size 10 → 3 Parts; bad value in chunk 2 → chunks 0–1 committed, chunk 2 not committed, chunk 3+ not attempted; header-only file → zero Operations; `file_type != "csv"` → `ValueError`; `chunk_size < 1` → `ValueError`.
 
@@ -208,6 +209,12 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Accept**: after each simulated crash and reopen: the Operation is `failed`, its Part (if registered) is inactive, the Part directory still exists on disk, and a subsequent insert succeeds with fresh ids. Torn last line in each JSONL file is tolerated on reopen.
 
 ---
+
+## Future work (out of v1, decided in review)
+
+- **Distributed locking** — `flock` is single-machine only; a multi-node lock needs a coordinator (lease in etcd/ZooKeeper, or object storage with conditional writes). A file-presence lock was rejected: unreliable on network filesystems and stays locked after a crash. *(T4 review, 2026-11-28)*
+- **Source base class** — introduce when a second file format (Parquet, JSON Lines) is added. *(T1 review)*
+- **System table compaction** — system tables are folded fully into memory at open; compact the JSONL files when they grow large. *(T3 review)*
 
 ## Open questions
 
