@@ -90,8 +90,9 @@ Header: magic `b"PDBC"`, version `u8 = 1`, type code `u8` (int=1, float=2, str=3
 ### JSONL durability
 
 - Every append is a single `write` of one line + `\n`, followed by `fsync`.
-- Reader: an invalid **final** line (torn write) is ignored; an invalid line anywhere else raises `CorruptionError`.
-- Writer: if the file does not end with `\n`, prepend `\n` before appending (never truncate).
+- A **torn tail** is trailing bytes after the last `\n` (a crash mid-append). It was never acknowledged, so it is not data.
+- Reader: a torn tail is ignored; an invalid **complete** (newline-terminated) line raises `CorruptionError`.
+- Writer: before appending, if the file has a torn tail, truncate the file back to just after its last `\n` (or to empty), fsync, then append. Only the torn tail is ever removed — never a complete line. *(Resolved 2026-11-28: cut off, don't skip.)*
 
 ---
 
@@ -141,7 +142,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Depends on**: T0
 - **Files**: `src/pipedb/core/jsonl.py`
 - **Do**: `JsonlFile(path)` with `append(record)` (fsync) and `read_all() -> list[dict]` per the durability rules.
-- **Accept**: torn final line ignored; corrupt middle line → `CorruptionError`; append after a torn line starts on a fresh line and existing bytes are untouched; file created if missing.
+- **Accept**: torn tail ignored by `read_all`; invalid complete line → `CorruptionError`; append after a torn tail removes exactly the torn bytes, keeps every complete line byte-for-byte, and a following `read_all` returns all complete records plus the new one; file created if missing.
 
 ### T4 — Data directory lock
 - **Status**: todo · **Owner**: —
