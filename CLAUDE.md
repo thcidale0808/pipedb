@@ -14,6 +14,25 @@ ruff format .              # format
 
 Run `pytest` and `ruff check .` before saying a change is done.
 
+## Commit messages
+
+Use [Conventional Commits](https://www.conventionalcommits.org/):
+
+```
+<type>(<scope>): <summary>
+
+<body: why, not what — optional>
+
+Refs: T3
+```
+
+- **type**: `feat`, `fix`, `refactor`, `test`, `docs`, `style`, `perf`, `build`, `ci`, `chore`
+- **scope**: the module touched (`errors`, `types`, `jsonl`, `lock`, `encoding`, `system`, `part`, `db`, `create`, `insert`) or the doc (`plan`, `glossary`, `adr`, `claude`). Omit if it spans many.
+- **summary**: imperative, lowercase, no trailing period, ≤ 72 chars.
+- **footer**: `Refs: <task-id>` for work from `docs/PLAN.md`. Breaking changes use `!` after the scope and a `BREAKING CHANGE:` footer.
+
+Examples: `feat(jsonl): truncate torn tail before appending` · `docs(plan): mark T1, T3, T4 done`
+
 ## Review comments (`REVIEW:`)
 
 The human reviews changes in lazygit and leaves feedback as code comments that start with `REVIEW:`:
