@@ -112,7 +112,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 ## Tasks
 
 ### T0 — Scaffolding & errors
-- **Status**: todo · **Owner**: —
+- **Status**: done · **Owner**: codex
 - **Depends on**: —
 - **Files**: `src/pipedb/errors.py`, `tests/conftest.py`
 - **Do**: Define `PipeDBError` base and subclasses: `LockedError`, `TableExistsError`, `TableNotFoundError`, `SchemaError` (bad table definition / column mismatch), `ValidationError` (bad value), `CorruptionError`. Add a `data_dir` pytest fixture (fresh `tmp_path`).
