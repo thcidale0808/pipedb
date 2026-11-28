@@ -1,0 +1,53 @@
+# pipedb
+
+A database built around tables that data flows into, with system tables that describe the user's tables and record every operation on them.
+
+## Language
+
+### Tables
+
+**Table**:
+A named, user-defined place where records live.
+_Avoid_: Collection, dataset
+
+**System Table**:
+A table pipedb owns and maintains itself, created when the application starts; currently the Catalog, the Operation Log and the Part Registry.
+_Avoid_: Meta table, internal table
+
+**Catalog**:
+The system table that describes every user table: its name, keys, columns and location on disk. Named `main` in code.
+_Avoid_: Main, registry, schema table
+
+**Operation Log**:
+The append-only system table with one entry per operation on a user table, recording what was done, which records it touched and its Status. Named `log` in code.
+_Avoid_: Audit log, history, WAL
+
+**Part Registry**:
+The system table with one entry per Part: its table, location, whether it is active and the Operation that created it. Named `parts` in code.
+_Avoid_: Parts table, manifest
+
+**Sort Key**:
+The ordered list of columns a table's records are sorted by on disk. It does not enforce uniqueness, so duplicate values are allowed.
+_Avoid_: Key, primary key, index
+
+### Operations
+
+**Operation**:
+A single change recorded as one entry in the Operation Log: creating a table, or inserting records (which produces exactly one Part).
+_Avoid_: Transaction, job
+
+**Chunk**:
+A fixed-size batch of records read from a file during a file insert; each Chunk is its own Operation, so a failed load keeps the Chunks committed before it.
+_Avoid_: Batch, page, block
+
+**Part**:
+An immutable, column-oriented unit on disk holding the records written by exactly one Operation, sorted by the table's Sort Key. A table's visible records are the union of its Active Parts. Parts are never deleted.
+_Avoid_: Segment, SSTable, file, run
+
+**Active Part**:
+A Part whose records are visible. A Part becomes inactive (but stays on disk) when its Operation fails.
+_Avoid_: Live part, valid part, visible part
+
+**Status**:
+The lifecycle state of an Operation: `pending` while in progress, then `committed` or `failed`. A Pending Operation found at startup counts as failed, and its records are not visible.
+_Avoid_: State, result
