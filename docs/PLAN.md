@@ -120,7 +120,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Accept**: all errors importable from `pipedb.errors`; all subclass `PipeDBError`.
 
 ### T1 — Column types & value validation
-- **Status**: todo · **Owner**: —
+- **Status**: done · **Owner**: codex
 - **Depends on**: T0
 - **Files**: `src/pipedb/core/types.py`
 - **Do**: `ColumnType` enum (`int`, `float`, `str`, `bool`). `validate(value, type)` for Python values (statement inserts) and `parse(text, type)` for CSV strings. Identifier check for table/column names: `^[A-Za-z_][A-Za-z0-9_]*$` (they become paths).
@@ -138,14 +138,14 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Accept**: round-trip for each type incl. empty strings, unicode, int64 min/max; bad magic/version/truncated file → `CorruptionError`; header row count matches values.
 
 ### T3 — Append-only JSONL store
-- **Status**: todo · **Owner**: —
+- **Status**: done · **Owner**: codex
 - **Depends on**: T0
 - **Files**: `src/pipedb/core/jsonl.py`
 - **Do**: `JsonlFile(path)` with `append(record)` (fsync) and `read_all() -> list[dict]` per the durability rules.
 - **Accept**: torn tail ignored by `read_all`; invalid complete line → `CorruptionError`; append after a torn tail removes exactly the torn bytes, keeps every complete line byte-for-byte, and a following `read_all` returns all complete records plus the new one; file created if missing.
 
 ### T4 — Data directory lock
-- **Status**: todo · **Owner**: —
+- **Status**: done · **Owner**: codex
 - **Depends on**: T0
 - **Files**: `src/pipedb/core/lock.py`
 - **Do**: `DirLock(data_dir)` using `fcntl.flock(LOCK_EX | LOCK_NB)` on `<data_dir>/LOCK`; `acquire()`, `release()`, context manager. Never delete the LOCK file.
