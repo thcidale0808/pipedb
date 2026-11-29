@@ -36,7 +36,7 @@ Status values on `main`: `todo` · `done` (= merged). Live state comes from git:
 - **Operation**: create table = 1 Operation; statement insert = 1 Operation = 1 Part; CSV load = 1 Operation per Chunk.
 - **Status**: `pending` → `committed` | `failed`. At open, every `pending` Operation becomes `failed` and its Parts become inactive.
 - **Nothing is ever deleted.** Failed Parts stay on disk, marked inactive in the Part Registry.
-- **System tables** are append-only JSON Lines files, not Parts.
+- **System tables** are append-only JSON Lines files, not Parts. A small `recovery.json` beside them holds the id counters and the unfinished Operations, so neither startup nor inserts read the (large) JSONL files. *(Resolved 2026-11-29, T5 review.)*
 
 ### On-disk layout
 
@@ -46,7 +46,8 @@ Status values on `main`: `todo` · `done` (= merged). Live state comes from git:
 ├── _system/
 │   ├── catalog.jsonl                     # Catalog      (code name: main)
 │   ├── log.jsonl                         # Operation Log (code name: log)
-│   └── parts.jsonl                       # Part Registry (code name: parts)
+│   ├── parts.jsonl                       # Part Registry (code name: parts)
+│   └── recovery.json                     # id counters + unfinished Operations
 └── tables/<table>/parts/<part_id>/<column>.col
 ```
 
@@ -65,22 +66,34 @@ Append-only; a later line for the same id supersedes earlier ones ("latest wins"
 {"part_id": "000000000001", "active": true}
 ```
 
-- `op_id`: int, monotonically increasing, next = max seen + 1.
+- `op_id`: int, monotonically increasing, starts at 1; the next value lives in `recovery.json`, never derived by scanning `log.jsonl`.
 - `part_id`: 12-digit zero-padded int, monotonically increasing, independent of `op_id` (merges will create Parts later).
 - `operation`: `"create"` | `"insert"`. `source.kind`: `"statement"` | `"csv"`.
 - A Catalog entry is only visible if its `op_id` is `committed`.
 
+```jsonc
+// recovery.json — rewritten atomically (write .tmp, fsync, rename, fsync _system/)
+{"next_op_id": 102, "next_part_id": 102,
+ "entries": {"101": {"log": 18240, "parts": {"000000000101": 20560}}}}
+```
+
+- `entries`: one per unfinished Operation, keyed by `op_id`; `log` / `parts` are the byte offsets in `log.jsonl` / `parts.jsonl` where its records start, so recovery reads only from there.
+- An id is consumed once the `recovery.json` write that advances its counter is durable, even if the following JSONL append never happens.
+- `bootstrap` creates `recovery.json` (counters at 1, no entries) with the other files. A missing `recovery.json` while the System Tables hold records → `CorruptionError`.
+- Writes append to the JSONL files without loading them; only queries (`committed_tables`, `pending_ops`, `parts_for_op`) load a System Table.
+
 ### Insert commit protocol (order matters)
 
 1. Validate + coerce all rows of the Operation/Chunk (failure → no Operation is logged, raise).
-2. Append log `pending`.
-3. Append Part Registry entry with `active: false` (so every Part directory on disk is registered).
+2. Record the Operation in `recovery.json` (log offset, advance `next_op_id`), then append log `pending`.
+3. Record the Part in `recovery.json` (parts offset, advance `next_part_id`), then append Part Registry entry with `active: false` (so every Part directory on disk is registered).
 4. Sort rows by Sort Key (stable), write column files, fsync files + directory.
 5. Append Part Registry `active: true`.
-6. Append log `committed`.
+6. Append log `committed`, then clear the Operation's `recovery.json` entry (counters kept).
 
-Exception during 3–6 → append log `failed` + Part `active: false` (best effort), re-raise.
-Crash during 2–6 → recovery at next `open` does the same.
+Create table follows steps 2 and 6, with the Catalog entry appended in between; it touches no Part.
+Exception during 3–6 → append log `failed`, then `SystemTables.finish_failed(op_id)` deactivates its Parts and clears its entry (best effort), re-raise.
+Crash during 2–6 → `SystemTables.recover()` at next `open` does the same for every entry in `recovery.json`.
 
 ### Column file encoding
 
@@ -153,11 +166,11 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Accept**: second acquire (separate process — use `multiprocessing` in test) → `LockedError`; lock released on `release()` and on process exit.
 
 ### T5 — System tables
-- **Status**: todo · **Owner**: —
+- **Status**: done · **Owner**: codex
 - **Depends on**: T3
 - **Files**: `src/pipedb/core/system.py` (replace the comment stub, keep its intent)
-- **Do**: `Catalog`, `OperationLog`, `PartRegistry` over `JsonlFile`, each folding "latest wins" into current state on load. `SystemTables.bootstrap(data_dir)` creates `_system/` and the three files if missing. Expose: next `op_id`, next `part_id`, `pending_ops()`, `committed_tables()`, `parts_for_op(op_id)`, plus append helpers matching the record shapes above.
-- **Accept**: bootstrap is idempotent; state survives reopen; latest-wins folding tested; Catalog entry with non-committed `op_id` is not a visible table; id sequences continue after reopen.
+- **Do**: `Catalog`, `OperationLog`, `PartRegistry` over `JsonlFile`, each folding "latest wins" into current state when first queried. `SystemTables.bootstrap(data_dir)` creates `_system/`, the three files and `recovery.json` if missing. Expose: next `op_id`, next `part_id`, `pending_ops()`, `committed_tables()`, `parts_for_op(op_id)`, append helpers matching the record shapes above, and the recovery file: `recover()` (startup) and `finish_failed(op_id)` (after an exception).
+- **Accept**: bootstrap is idempotent; state survives reopen; latest-wins folding tested; Catalog entry with non-committed `op_id` is not a visible table; id sequences continue after reopen; bootstrap + `recover()` + a full insert after reopen read zero JSONL records; `recover()` marks pending Operations failed and deactivates their Parts, reading only from the saved offsets; missing `recovery.json` with existing records → `CorruptionError`.
 
 ### T6 — Part writer (+ internal reader)
 - **Status**: todo · **Owner**: —
@@ -170,7 +183,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Status**: todo · **Owner**: —
 - **Depends on**: T4, T5
 - **Files**: `src/pipedb/core/database.py`, `src/pipedb/__init__.py` (export `open`)
-- **Do**: `open(path)` creates dir if missing → acquire lock → bootstrap system tables → recovery: for each `pending` Operation append `failed`, and append `active: false` for each of its Parts that is active. `close()` releases lock; context manager.
+- **Do**: `open(path)` creates dir if missing → acquire lock → `SystemTables.bootstrap` → `SystemTables.recover()` (built in T5). `close()` releases lock; context manager.
 - **Accept**: opening a second time while open → `LockedError`; recovery marks pending ops failed and their Parts inactive; recovery writes nothing when there's nothing pending; no file under `data_dir` is ever deleted (assert in tests).
 
 ### T8 — Create table
