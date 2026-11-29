@@ -176,7 +176,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Status**: done · **Owner**: codex
 - **Depends on**: T1, T2
 - **Files**: `src/pipedb/core/part.py`
-- **Do**: `write_part(part_dir, schema, sort_key, rows)` — stable sort by Sort Key tuple, one `.col` file per column, fsync files + dir; fails if `part_dir` already exists (immutability). `read_part(part_dir, schema) -> list[tuple]` is **internal/test-only** (not exported publicly).
+- **Do**: `Part(part_dir, schema).write(sort_key, rows)` — stable sort by Sort Key tuple, one `.col` file per column, fsync files + dir; fails if `part_dir` already exists (immutability). `Part(part_dir, schema).read() -> list[tuple]` is **internal/test-only** (`Part` is not exported publicly). *(T6 review, 2026-11-29: a `Part` class instead of module functions.)*
 - **Accept**: rows come back sorted by the (multi-column) Sort Key; ties keep insertion order; duplicate Sort Key values allowed; writing to an existing dir raises.
 
 ### T7 — `Database.open`, bootstrap & recovery
@@ -198,7 +198,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Depends on**: T6, T8
 - **Files**: `src/pipedb/core/insert.py`, `src/pipedb/core/interface.py`, method on `Database`
 - **Do**: `db.insert_from_statement(table_name, columns, values: list[tuple|list])` → one Operation, one Part, following the commit protocol. Returns `op_id`.
-- **Accept**: unknown table → `TableNotFoundError`; `columns` must equal the table's column set (any order) else `SchemaError`; row length mismatch / bad value → `ValidationError` and **nothing** logged; zero rows → `ValidationError`; on success: log committed, Part active, `read_part` returns rows sorted by Sort Key in table column order.
+- **Accept**: unknown table → `TableNotFoundError`; `columns` must equal the table's column set (any order) else `SchemaError`; row length mismatch / bad value → `ValidationError` and **nothing** logged; zero rows → `ValidationError`; on success: log committed, Part active, `Part.read()` returns rows sorted by Sort Key in table column order.
 
 ### T10 — Insert from CSV file (chunked)
 - **Status**: todo · **Owner**: —
@@ -213,7 +213,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Depends on**: T10, T12
 - **Files**: `src/pipedb/__init__.py`, `src/pipedb/__main__.py`, `README.md`
 - **Do**: Public surface = `pipedb.open`, `Database` methods, `pipedb.errors`. `python -m pipedb` demo: open a temp dir, create a table, insert a statement and a small CSV, print the system table contents. README usage section.
-- **Accept**: `python -m pipedb` runs cleanly; `read_part` not exported from `pipedb`.
+- **Accept**: `python -m pipedb` runs cleanly; `Part` not exported from `pipedb`.
 
 ### T12 — Crash-recovery tests (fault injection)
 - **Status**: todo · **Owner**: —
