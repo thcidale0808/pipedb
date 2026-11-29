@@ -85,32 +85,6 @@ def test_system_tables_fold_updates_and_continue_ids_after_reopen(tmp_path):
     }
 
 
-def test_catalog_only_exposes_tables_with_committed_operations(tmp_path):
-    tables = SystemTables.bootstrap(tmp_path)
-    for op_id, name in enumerate(("events", "pending", "failed", "missing"), start=1):
-        tables.main.add_table(name, [("ts", "int")], ["ts"], f"tables/{name}", op_id)
-        if name != "missing":
-            tables.log.start(op_id, name, "create")
-    tables.log.set_status(1, "committed")
-    tables.log.set_status(3, "failed")
-
-    tables.log.start(5, "events", "create")
-    tables.main.add_table("events", [("name", "str")], ["name"], "tables/events", 5)
-    assert tables.committed_tables() == []
-    tables.log.set_status(5, "committed")
-
-    for current in (tables, SystemTables.bootstrap(tmp_path)):
-        assert current.committed_tables() == [
-            {
-                "table": "events",
-                "columns": [["name", "str"]],
-                "sort_key": ["name"],
-                "path": "tables/events",
-                "op_id": 5,
-            }
-        ]
-
-
 def test_system_tables_load_only_on_first_use(tmp_path, monkeypatch):
     reads = []
     iter_records = JsonlFile.iter_records

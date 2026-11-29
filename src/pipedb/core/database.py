@@ -2,11 +2,14 @@
 
 from os import PathLike
 from pathlib import Path
+from threading import Lock
 from types import TracebackType
 from typing import Self
 
+from pipedb.core.create import create_table
 from pipedb.core.lock import DirLock
 from pipedb.core.system import SystemTables
+from pipedb.errors import LockedError
 
 
 class Database:
@@ -16,6 +19,8 @@ class Database:
         self._data_dir = data_dir
         self._lock = lock
         self._system = system
+        self._operation_lock = Lock()
+        self._closed = False
 
     @classmethod
     def open(cls, path: str | PathLike[str]) -> Self:
@@ -32,9 +37,18 @@ class Database:
             lock.release()
             raise
 
+    def create_table(self, name: str, columns: list[tuple[str, str]], sort_key: list[str]) -> int:
+        """Create a Table and return its Operation ID."""
+        with self._operation_lock:
+            if self._closed:
+                raise LockedError(f"Database is closed: {self._data_dir}")
+            return create_table(self._data_dir, self._system, name, columns, sort_key)
+
     def close(self) -> None:
         """Release the data directory lock."""
-        self._lock.release()
+        with self._operation_lock:
+            self._lock.release()
+            self._closed = True
 
     def __enter__(self) -> Self:
         return self

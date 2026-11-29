@@ -22,6 +22,14 @@ _PARTS_FILENAME = "parts.jsonl"
 _RECOVERY_FILENAME = "recovery.json"
 
 
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class _RecoveryFile:
     """Persist recovery intent before appending to the System Tables."""
 
@@ -29,14 +37,6 @@ class _RecoveryFile:
         self.path = directory / _RECOVERY_FILENAME
         self.log_path = directory / _LOG_FILENAME
         self.parts_path = directory / _PARTS_FILENAME
-
-    @staticmethod
-    def _sync_dir(path: Path) -> None:
-        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
 
     @staticmethod
     def _append_offset(path: Path) -> int:
@@ -68,7 +68,7 @@ class _RecoveryFile:
             file.flush()
             os.fsync(file.fileno())
         temporary.replace(self.path)
-        self._sync_dir(self.path.parent)
+        sync_directory(self.path.parent)
 
     def read(self) -> dict:
         try:
@@ -119,7 +119,7 @@ class _RecoveryFile:
             state["next_op_id"] = max(state["next_op_id"], op_id + 1)
             self._write(state)
         else:
-            self._sync_dir(self.path.parent)
+            sync_directory(self.path.parent)
 
     def add_part(self, op_id: int, part_id: str) -> None:
         state = self.read()
@@ -131,7 +131,7 @@ class _RecoveryFile:
             state["next_part_id"] = max(state["next_part_id"], int(part_id) + 1)
             self._write(state)
         else:
-            self._sync_dir(self.path.parent)
+            sync_directory(self.path.parent)
 
     def clear(self, op_id: int) -> None:
         state = self.read()
@@ -155,7 +155,7 @@ class _SystemTable(Generic[_Id]):
             record_id = record.get(self._id_field)
             if not self._valid_id(record_id):
                 raise CorruptionError(f"{self._file.path}: invalid or missing {self._id_field}")
-            records.setdefault(record_id, {}).update(record)
+            self._fold(records, record_id, record)
         return records
 
     def _valid_id(self, record_id: object) -> bool:
@@ -169,7 +169,10 @@ class _SystemTable(Generic[_Id]):
         self._track_append(record)
         self._file.append(record)
         if (records := self.__dict__.get("_records")) is not None:
-            records.setdefault(record_id, {}).update(record)
+            self._fold(records, record_id, record)
+
+    def _fold(self, records: dict[_Id, dict], record_id: _Id, record: dict) -> None:
+        records.setdefault(record_id, {}).update(record)
 
     def _track_append(self, record: dict) -> None:
         pass
@@ -182,6 +185,19 @@ class Catalog(_SystemTable[str]):
 
     def _valid_id(self, record_id: object) -> bool:
         return isinstance(record_id, str) and bool(record_id)
+
+    def _fold(self, records: dict[str, dict], record_id: str, record: dict) -> None:
+        if "columns" in record:
+            records[record_id] = record.copy()
+        else:
+            current = records.get(record_id)
+            # Replayed cleanup can refer to a Table name that has since been reused.
+            if current is None or current.get("op_id") == record.get("op_id"):
+                super()._fold(records, record_id, record)
+
+    def contains_table(self, name: str) -> bool:
+        record = self._records.get(name)
+        return record is not None and record.get("status") != "failed"
 
     def add_table(
         self,
@@ -293,7 +309,7 @@ class SystemTables:
         except FileExistsError:
             pass
         else:
-            _RecoveryFile._sync_dir(system_dir.parent)
+            sync_directory(system_dir.parent)
         table_paths = tuple(
             system_dir / filename
             for filename in (_CATALOG_FILENAME, _LOG_FILENAME, _PARTS_FILENAME)
@@ -318,31 +334,36 @@ class SystemTables:
             self._recovery._write(state)
 
     def finish_failed(self, op_id: int) -> None:
-        """Deactivate Parts of a failed Operation and clear its recovery entry."""
-        if self.log._records.get(op_id, {}).get("status") != "failed":
-            raise ValidationError(f"Operation {op_id} must be failed before cleanup")
+        """Resolve a tracked failed Operation and clear its recovery entry."""
         entries = self._recovery.read()["entries"]
         entry = entries.get(str(op_id))
         if entry is None:
+            if self.log._records.get(op_id, {}).get("status") != "failed":
+                raise ValidationError(f"Operation {op_id} must be failed before cleanup")
             return
-        self._recover_entries({str(op_id): entry})
+        self._recover_entries({str(op_id): entry}, require_failed=True)
         self._recovery.clear(op_id)
 
-    def _recover_entries(self, entries: dict) -> None:
+    def _recover_entries(self, entries: dict, *, require_failed: bool = False) -> None:
         log = self._recovery.log_path
         parts = self._recovery.parts_path
-        statuses = {}
+        operations: dict[str, dict] = {}
         for record in self._recovery._records_from(
             log, min(entry["log"] for entry in entries.values())
         ):
             op_id = str(record.get("op_id"))
-            if op_id in entries and "status" in record:
-                statuses[op_id] = record["status"]
+            if op_id in entries:
+                operations.setdefault(op_id, {}).update(record)
+
+        if require_failed:
+            op_id = next(iter(entries))
+            if operations.get(op_id, {}).get("status") != "failed":
+                raise ValidationError(f"Operation {op_id} must be failed before cleanup")
 
         part_offsets = {
             part_id: offset
             for op_id, entry in entries.items()
-            if statuses.get(op_id) in ("pending", "failed")
+            if operations.get(op_id, {}).get("status") in ("pending", "failed")
             for part_id, offset in entry["parts"].items()
         }
         active = {}
@@ -352,9 +373,14 @@ class SystemTables:
                 if part_id in part_offsets and "active" in record:
                     active[part_id] = record["active"]
 
-        for op_id, status in statuses.items():
+        for op_id, operation in operations.items():
+            status = operation.get("status")
             if status == "pending":
                 self._append_recovery("log", log, {"op_id": int(op_id), "status": "failed"})
+            if status in ("pending", "failed") and operation.get("operation") == "create":
+                self.main._append(
+                    {"table": operation["table"], "op_id": int(op_id), "status": "failed"}
+                )
         for part_id, is_active in active.items():
             if is_active:
                 self._append_recovery("parts", parts, {"part_id": part_id, "active": False})
@@ -388,10 +414,11 @@ class SystemTables:
         ]
 
     def committed_tables(self) -> list[dict]:
+        """List visible Tables after recovery, between Operations."""
         return [
             deepcopy(record)
             for record in self.main._records.values()
-            if self.log._records.get(record.get("op_id"), {}).get("status") == "committed"
+            if record.get("status") != "failed"
         ]
 
     def parts_for_op(self, op_id: int) -> list[dict]:

@@ -58,6 +58,7 @@ Append-only; a later line for the same id supersedes earlier ones ("latest wins"
 ```jsonc
 // catalog.jsonl
 {"table": "events", "columns": [["ts","int"],["user","str"]], "sort_key": ["ts"], "path": "tables/events", "op_id": 1}
+{"table": "events", "op_id": 1, "status": "failed"}   // only if that create failed
 // log.jsonl
 {"op_id": 2, "table": "events", "operation": "insert", "status": "pending", "source": {"kind": "csv", "path": "/x.csv", "chunk": 0, "rows": [0, 10000]}}
 {"op_id": 2, "status": "committed"}
@@ -69,7 +70,7 @@ Append-only; a later line for the same id supersedes earlier ones ("latest wins"
 - `op_id`: int, monotonically increasing, starts at 1; the next value lives in `recovery.json`, never derived by scanning `log.jsonl`.
 - `part_id`: 12-digit zero-padded int, monotonically increasing, independent of `op_id` (merges will create Parts later).
 - `operation`: `"create"` | `"insert"`. `source.kind`: `"statement"` | `"csv"`.
-- A Catalog entry is only visible if its `op_id` is `committed`.
+- A Catalog entry is a visible Table unless it carries a failed mark, decided from `catalog.jsonl` alone. Failed creates (from `recover()` or `finish_failed()`) append the mark; after `open` no create is in flight. A new create of the same name replaces the entry in full, and a failed mark only applies to its own `op_id`. *(Resolved 2026-11-29, before T8: table lookups never read the Operation Log.)*
 
 ```jsonc
 // recovery.json — rewritten atomically (write .tmp, fsync, rename, fsync _system/)
@@ -91,7 +92,7 @@ Append-only; a later line for the same id supersedes earlier ones ("latest wins"
 5. Append Part Registry `active: true`.
 6. Append log `committed`, then clear the Operation's `recovery.json` entry (counters kept).
 
-Create table follows steps 2 and 6, with the Catalog entry appended in between; it touches no Part.
+Create table follows steps 2 and 6, with the Catalog entry appended and `tables/<name>/parts/` created (reused if a failed create left it) in between; it touches no Part. A failed create also gets its Catalog failed mark.
 Exception during 3–6 → append log `failed`, then `SystemTables.finish_failed(op_id)` deactivates its Parts and clears its entry (best effort), re-raise.
 Crash during 2–6 → `SystemTables.recover()` at next `open` does the same for every entry in `recovery.json`.
 
@@ -187,7 +188,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Accept**: opening a second time while open → `LockedError`; recovery marks pending ops failed and their Parts inactive; recovery writes nothing when there's nothing pending; no file under `data_dir` is ever deleted (assert in tests).
 
 ### T8 — Create table
-- **Status**: todo · **Owner**: —
+- **Status**: done · **Owner**: codex
 - **Depends on**: T1, T7
 - **Files**: `src/pipedb/core/create.py`, method on `Database`
 - **Do**: `db.create_table(name, columns: list[tuple[str, str]], sort_key: list[str])`. Validate, then log `pending` → append Catalog → create `tables/<name>/parts/` → log `committed`. Returns `op_id`.
