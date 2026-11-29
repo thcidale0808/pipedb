@@ -173,7 +173,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Accept**: bootstrap is idempotent; state survives reopen; latest-wins folding tested; Catalog entry with non-committed `op_id` is not a visible table; id sequences continue after reopen; bootstrap + `recover()` + a full insert after reopen read zero JSONL records; `recover()` marks pending Operations failed and deactivates their Parts, reading only from the saved offsets; missing `recovery.json` with existing records → `CorruptionError`.
 
 ### T6 — Part writer (+ internal reader)
-- **Status**: todo · **Owner**: —
+- **Status**: done · **Owner**: codex
 - **Depends on**: T1, T2
 - **Files**: `src/pipedb/core/part.py`
 - **Do**: `write_part(part_dir, schema, sort_key, rows)` — stable sort by Sort Key tuple, one `.col` file per column, fsync files + dir; fails if `part_dir` already exists (immutability). `read_part(part_dir, schema) -> list[tuple]` is **internal/test-only** (not exported publicly).
