@@ -26,7 +26,7 @@ Status values on `main`: `todo` · `done` (= merged). Live state comes from git:
 ## Scope
 
 **In:** `open` a Database, create table, insert from statement, insert from CSV file (chunked), system tables, startup recovery, single-process lock.
-**Out (do not build):** pipes, reads/scans (public), queries, update, delete, drop, merges/LSM, nulls, compression, multi-process access, file formats other than CSV.
+**Out (do not build):** pipes, reads/scans (public), queries, update, delete, drop, merges/LSM, nulls, multi-process access, file formats other than CSV.
 
 ## Agreed design (summary)
 
@@ -84,8 +84,9 @@ Crash during 2–6 → recovery at next `open` does the same.
 
 ### Column file encoding
 
-Header: magic `b"PDBC"`, version `u8 = 1`, type code `u8` (int=1, float=2, str=3, bool=4), row count `u64`. Then values, little-endian:
+Header: magic `b"PDBC"`, version `u8 = 1`, type code `u8` (int=1, float=2, str=3, bool=4), row count `u64`, uncompressed. Then one `zlib` stream (stdlib, default level) of the values, little-endian:
 `int` → `<q` · `float` → `<d` · `bool` → `<?` · `str` → `<I` byte length + UTF-8 bytes.
+A corrupt or truncated stream, trailing bytes, or a payload that doesn't match the row count raises `CorruptionError`. *(Resolved 2026-11-29: compress with zlib; zstd needs Python 3.14.)*
 
 ### JSONL durability
 
@@ -131,11 +132,11 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
   - Invalid identifiers → `SchemaError`.
 
 ### T2 — Column file encoding
-- **Status**: todo · **Owner**: —
+- **Status**: done · **Owner**: codex
 - **Depends on**: T1
 - **Files**: `src/pipedb/core/encoding.py`
 - **Do**: `write_column(path, type, values)` / `read_column(path) -> (type, list)` per the format above.
-- **Accept**: round-trip for each type incl. empty strings, unicode, int64 min/max; bad magic/version/truncated file → `CorruptionError`; header row count matches values.
+- **Accept**: round-trip for each type incl. empty strings, unicode, int64 min/max; bad magic/version/truncated file or corrupt zlib stream → `CorruptionError`; header row count matches values.
 
 ### T3 — Append-only JSONL store
 - **Status**: done · **Owner**: codex
