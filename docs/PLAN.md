@@ -180,7 +180,7 @@ Parallel waves: **W1** T1, T3, T4 · **W2** T2, T5 · **W3** T6, T7 · **W4** T8
 - **Accept**: rows come back sorted by the (multi-column) Sort Key; ties keep insertion order; duplicate Sort Key values allowed; writing to an existing dir raises.
 
 ### T7 — `Database.open`, bootstrap & recovery
-- **Status**: todo · **Owner**: —
+- **Status**: done · **Owner**: codex
 - **Depends on**: T4, T5
 - **Files**: `src/pipedb/core/database.py`, `src/pipedb/__init__.py` (export `open`)
 - **Do**: `open(path)` creates dir if missing → acquire lock → `SystemTables.bootstrap` → `SystemTables.recover()` (built in T5). `close()` releases lock; context manager.
