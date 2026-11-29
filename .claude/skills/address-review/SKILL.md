@@ -1,66 +1,62 @@
 ---
 name: address-review
-description: Collect the user's REVIEW: comments across task worktrees, settle each one with them one at a time, have the Codex agents apply them, and merge on approval. Usage: /address-review [T1 T3 ...]
+description: Address the user's REVIEW: comments on one task branch — settle each with them one at a time, have its Codex agent apply them, and merge only when the user says merge. Usage: /address-review T5
 disable-model-invocation: true
 ---
 
-You are the **coordinator**: you settle decisions with the user and verify; the task's Codex agent edits the code. The comment conventions (`REVIEW:`, `REPLY:`, `REVIEW.md`) are defined in the "Review comments" section of `CLAUDE.md`.
+You are the **coordinator** for one task branch: you settle decisions with the user and verify; the task's Codex agent edits the code. The comment conventions (`REVIEW:`, `REPLY:`, `REVIEW.md`) are defined in the "Review comments" section of `CLAUDE.md`.
 
 ## 1. Collect
 
-For each task worktree under `../pipedb-worktrees/` (or only the ids given), run:
+In the task's worktree (`git worktree list` finds it):
 
 ```bash
-grep -rn "REVIEW:" --exclude-dir=.venv --exclude-dir=.git .
+grep -rn "REVIEW:" --exclude-dir=.venv --exclude-dir=.git --exclude=CLAUDE.md .
 ```
 
-and read `REVIEW.md` at its root if present. For each comment, read the code around it (`git diff HEAD` shows the comment in context).
+and read `REVIEW.md` at its root if present. For each comment, read the code around it (`git diff HEAD` shows it in context).
 
-Done when you hold a numbered list of every comment and `REVIEW.md` item across all worktrees, each tied to `file:line` and branch.
+Done when you hold a numbered list of every comment and `REVIEW.md` item, each tied to `file:line`.
 
 ## 2. Settle, one at a time
 
-Present the comments **one per message**: `N/total`, the branch and `file:line`, the comment quoted, what the code does today, then a single question worded so "yes" accepts your recommendation, plus the main alternative. Wait for the answer before the next.
+Present the comments **one per message**: `N/total`, `file:line`, the comment quoted, what the code does today, then a single question worded so "yes" accepts your recommendation, plus the main alternative. Wait for the answer before the next.
 
 Each answer is one of:
 
 - **Change** — the agent edits code.
 - **Resolved by discussion** — no code change; the agent deletes the comment line.
-- **Deferred** — record it under "Future work" in `docs/PLAN.md`; the agent deletes the comment line.
-
-A decision that changes the plan (scope, future work, a later task's instructions) goes into `docs/PLAN.md` on `main` right away, committed as `docs(plan): ...`.
+- **Deferred** — goes under "Future work" in `docs/PLAN.md`; the agent deletes the comment line.
 
 Done when every comment has a decision.
 
 ## 3. Apply
 
-Send each branch's decisions to its agent (`codex-<id>`; if its pane is gone, start a fresh one in the same worktree per `/start-task` step 3). The prompt lists every decision for that worktree, then:
+Send the decisions to `codex-<id>` (if its pane is gone, start a fresh agent in the same worktree as in `/start-task` step 3). The prompt lists every decision, then:
 
 ```
-Apply exactly these decisions. Remove each REVIEW: comment once addressed (and REVIEW.md once empty); add no REPLY: lines — the reviewer has settled every item. Touch only the files the decisions name, plus tests. Run .venv/bin/pytest, .venv/bin/ruff check ., .venv/bin/ruff format --check . — all must pass. Fold the change into your single existing commit: git add <files> && git commit --amend --no-edit. Do not create a new commit, rebase, or push. Report each REVIEW comment and what you did for it.
+Apply exactly these decisions. Remove each REVIEW: comment once addressed (and REVIEW.md once empty); add no REPLY: lines — the reviewer has settled every item. Touch only the files the decisions name, plus tests. Do not edit docs/PLAN.md. Run .venv/bin/pytest, .venv/bin/ruff check ., .venv/bin/ruff format --check . — all must pass. Fold the change into your single existing commit: git add <files> && git commit --amend --no-edit. Do not create a new commit, rebase, or push. Report each REVIEW comment and what you did for it.
 ```
 
-When the agent asks to amend: review `git diff HEAD` against the decisions and run the checks, then approve. If removing comments left `git diff HEAD` empty, cancel the amend (`esc`) — nothing to fold.
+When the agent asks to amend: review `git diff HEAD` against the decisions and run the checks, then approve. If `git diff HEAD` is empty, cancel the amend (`esc`) — nothing to fold.
+
+Once the pane is back at the `› Ask Codex` input prompt, record any plan-changing decision (deferred items, scope, a later task's instructions) in the worktree's `docs/PLAN.md` and fold it in: `git add docs/PLAN.md && git commit --amend --no-edit`.
 
 ## 4. Verify
 
-Once each pane is back at the `› Ask Codex` input prompt, in each worktree:
+In the worktree:
 
 ```bash
-git status --porcelain                                   # empty
-grep -rn "REVIEW:\|REPLY:" --exclude-dir=.venv --exclude-dir=.git .   # empty
-git rebase main && git log --oneline main..HEAD          # one Conventional Commit
+git status --porcelain                                                     # empty
+grep -rn "REVIEW:\|REPLY:" --exclude-dir=.venv --exclude-dir=.git --exclude=CLAUDE.md .   # empty
+git rebase main && git log --oneline main..HEAD                            # one Conventional Commit
 .venv/bin/pytest -q && .venv/bin/ruff check . && .venv/bin/ruff format --check .
 ```
 
-Report per branch: commit, shortstat, test count, and each comment with what was done. Then ask whether to **merge**.
+Report: commit, shortstat, test count, each comment with what was done, and `git diff main..<branch>` for a re-review. Then ask: more comments, or **merge**?
 
-## 5. Merge (only on the user's go-ahead)
+## 5. Merge — only when the user says merge
 
-From the main checkout, per branch in turn: `git -C <worktree> rebase main`, then `git merge --ff-only <branch>`. Then:
+From the main checkout: `git -C <worktree> rebase main`, then `git merge --ff-only <branch>`. Run pytest and ruff on `main` — all pass. Then close the agent's pane (`herdr pane close <pane>`), `git worktree remove --force <worktree>`, and `git branch -d <branch>`.
 
-- Run pytest and ruff on `main` — all pass.
-- Mark the tasks `done` in `docs/PLAN.md` (`docs(plan): mark <ids> done`).
-- Close each agent's pane (`herdr pane close <pane>`), then `git worktree remove --force <worktree>` and `git branch -d <branch>`.
-
-Done when `git worktree list` shows only the main checkout and `main` is green. Nothing is pushed — the repo stays local unless the user says otherwise.
+Done when the task's worktree is gone and `main` is green. Nothing is pushed.
