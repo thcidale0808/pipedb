@@ -26,7 +26,7 @@ Each answer is one of:
 
 - **Change** — the agent edits code.
 - **Resolved by discussion** — no code change; the agent deletes the comment line.
-- **Deferred** — goes under "Future work" in `docs/PLAN.md`; the agent deletes the comment line.
+- **Deferred** — goes under "Future work" in the plan (`~/notes/plans/pipedb.md`); the agent deletes the comment line.
 
 Done when every comment has a decision.
 
@@ -35,12 +35,12 @@ Done when every comment has a decision.
 Send the decisions to `codex-<id>` (if its pane is gone, start a fresh agent in the same worktree as in `/start-task` step 3). The prompt lists every decision, then:
 
 ```
-Apply exactly these decisions. Remove each REVIEW: comment once addressed (and REVIEW.md once empty); add no REPLY: lines — the reviewer has settled every item. Touch only the files the decisions name, plus tests. Do not edit docs/PLAN.md. Run .venv/bin/pytest, .venv/bin/ruff check ., .venv/bin/ruff format --check . — all must pass. Fold the change into your single existing commit: git add <files> && git commit --amend --no-edit. Do not create a new commit, rebase, or push. Report each REVIEW comment and what you did for it.
+Apply exactly these decisions. Remove each REVIEW: comment once addressed (and REVIEW.md once empty); add no REPLY: lines — the reviewer has settled every item. Touch only the files the decisions name, plus tests. Do not edit the plan. Run .venv/bin/pytest, .venv/bin/ruff check ., .venv/bin/ruff format --check . — all must pass. Fold the change into your single existing commit: git add <files> && git commit --amend --no-edit. Do not create a new commit, rebase, or push. Report each REVIEW comment and what you did for it.
 ```
 
 When the agent asks to amend: review `git diff HEAD` against the decisions and run the checks, then approve. If `git diff HEAD` is empty, cancel the amend (`esc`) — nothing to fold.
 
-Once the pane is back at the `› Ask Codex` input prompt, record any plan-changing decision (deferred items, scope, a later task's instructions) in the worktree's `docs/PLAN.md` and fold it in: `git add docs/PLAN.md && git commit --amend --no-edit`.
+Record any plan-changing decision (deferred items, scope, a later task's instructions) in the plan (`~/notes/plans/pipedb.md`) as soon as it's settled — it's outside git, so edit it directly.
 
 ## 4. Verify
 
@@ -57,6 +57,6 @@ Report: commit, shortstat, test count, each comment with what was done, and `git
 
 ## 5. Merge — only when the user says merge
 
-From the main checkout: `git -C <worktree> rebase main`, then `git merge --ff-only <branch>`. Run pytest and ruff on `main` — all pass. Then close the agent's pane (`herdr pane close <pane>`), `git worktree remove --force <worktree>`, and `git branch -d <branch>`.
+From the main checkout: `git -C <worktree> rebase main`, then `git merge --ff-only <branch>`. Run pytest and ruff on `main` — all pass. Set the task's Status to `done` in the plan. Then close the agent's pane (`herdr pane close <pane>`), `git worktree remove --force <worktree>`, and `git branch -d <branch>`.
 
 Done when the task's worktree is gone and `main` is green. Nothing is pushed.

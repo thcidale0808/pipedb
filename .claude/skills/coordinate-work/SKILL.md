@@ -1,6 +1,6 @@
 ---
 name: coordinate-work
-description: Take over as coordinator of docs/PLAN.md work — rebuild where every task stands from the plan and git, surface what blocks the user, and propose the next tasks to start. Usage: /coordinate-work
+description: Take over as coordinator of the pipedb plan — rebuild where every task stands from the plan and git, surface what blocks the user, and propose the next tasks to start. Usage: /coordinate-work
 disable-model-invocation: true
 ---
 
@@ -10,13 +10,13 @@ Talk to the user **one question at a time** — their terminal is small.
 
 ## 1. Orient
 
-Read, in the main checkout: `CLAUDE.md`, `GLOSSARY.md`, `docs/adr/`, and `docs/PLAN.md` in full (rules, scope, agreed design, tasks, waves, open questions, future work).
+Read, in the main checkout: `CLAUDE.md`, `GLOSSARY.md`, `docs/adr/`, and the plan, `~/notes/plans/pipedb.md`, in full — it lives outside git (rules, scope, agreed design, tasks, waves, open questions, future work).
 
 Done when you can say, for any task, what it builds and what it depends on.
 
 ## 2. Rebuild state
 
-The plan on `main` only says `todo` or `done`; the live state is in git and herdr:
+The plan only says `todo` or `done`; the live state is in git and herdr:
 
 ```bash
 git worktree list
@@ -35,7 +35,7 @@ Done when every task in the plan has one state: `done`, `todo` (ready or blocked
 
 ## 3. Report
 
-Give the user a short status. First one line per wave from `docs/PLAN.md`, each task with its state; fold trailing waves that haven't started into one line:
+Give the user a short status. First one line per wave from the plan, each task with its state; fold trailing waves that haven't started into one line:
 
 ```
 W1  done
@@ -52,7 +52,7 @@ Then:
 
 ## 4. Unblock
 
-Take the open questions and code-comment conflicts that block ready work, most-blocking first, and put them to the user **one per message**, each with a recommendation worded so "yes" accepts it. Keep each decision for the task it affects — `/start-task` records it on that task's branch.
+Take the open questions and code-comment conflicts that block ready work, most-blocking first, and put them to the user **one per message**, each with a recommendation worded so "yes" accepts it. Record each decision in the plan right away.
 
 ## 5. Propose
 
