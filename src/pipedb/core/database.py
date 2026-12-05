@@ -8,7 +8,7 @@ from types import TracebackType
 from typing import Self
 
 from pipedb.core.create import create_table
-from pipedb.core.insert import insert_from_statement
+from pipedb.core.insert import insert_from_file, insert_from_statement
 from pipedb.core.lock import DirLock
 from pipedb.core.system import SystemTables
 from pipedb.errors import LockedError
@@ -54,6 +54,21 @@ class Database:
             if self._closed:
                 raise LockedError(f"Database is closed: {self._data_dir}")
             return insert_from_statement(self._data_dir, self._system, table_name, columns, values)
+
+    def insert_from_file(
+        self,
+        table_name: str,
+        path: str | PathLike[str],
+        file_type: str = "csv",
+        chunk_size: int = 10_000,
+    ) -> list[int]:
+        """Insert a CSV file as one Part per Chunk and return the Operation IDs."""
+        with self._operation_lock:
+            if self._closed:
+                raise LockedError(f"Database is closed: {self._data_dir}")
+            return insert_from_file(
+                self._data_dir, self._system, table_name, Path(path), file_type, chunk_size
+            )
 
     def close(self) -> None:
         """Release the data directory lock."""

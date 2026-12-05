@@ -1,4 +1,4 @@
-"""Column types and validation for statement inserts and CSV fields."""
+"""Column types and validation."""
 
 import math
 import re
@@ -46,28 +46,6 @@ def validate(value: object, column_type: ColumnType) -> int | float | str | bool
         return value
 
     raise ValidationError(f"Expected {column_type}, got {type(value).__name__}")
-
-
-def parse(text: str, column_type: ColumnType) -> int | float | str | bool:
-    """Parse and validate a CSV field for the given column type."""
-    if not isinstance(text, str) or not text:
-        raise ValidationError("Expected a non-empty CSV field")
-
-    value: object = text
-    try:
-        if column_type is ColumnType.INT:
-            value = int(text)
-        elif column_type is ColumnType.FLOAT:
-            value = float(text)
-        elif column_type is ColumnType.BOOL:
-            token = text.lower()
-            if token not in ("true", "false"):
-                raise ValidationError("Expected true or false in a CSV field")
-            value = token == "true"
-    except ValueError as exc:
-        raise ValidationError(f"Invalid {column_type} CSV field") from exc
-
-    return validate(value, column_type)
 
 
 def validate_identifier(name: object) -> None:

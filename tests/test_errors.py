@@ -4,6 +4,7 @@ import pytest
 
 from pipedb.errors import (
     CorruptionError,
+    CsvInsertError,
     LockedError,
     PipeDBError,
     SchemaError,
@@ -18,24 +19,37 @@ def test_base_error_is_exception() -> None:
 
 
 @pytest.mark.parametrize(
-    "error_type",
+    ("error_type", "code"),
     [
-        LockedError,
-        TableExistsError,
-        TableNotFoundError,
-        SchemaError,
-        ValidationError,
-        CorruptionError,
+        (LockedError, "LOCKED"),
+        (TableExistsError, "TABLE_EXISTS"),
+        (TableNotFoundError, "TABLE_NOT_FOUND"),
+        (SchemaError, "SCHEMA_INVALID"),
+        (ValidationError, "VALUE_INVALID"),
+        (CorruptionError, "DATA_CORRUPT"),
     ],
 )
-def test_errors_share_base_and_preserve_message(error_type: type[PipeDBError]) -> None:
+def test_errors_share_base_and_preserve_message(error_type: type[PipeDBError], code: str) -> None:
     assert issubclass(error_type, PipeDBError)
     message = "Something went wrong"
     with pytest.raises(PipeDBError) as caught:
         raise error_type(message)
     assert type(caught.value) is error_type
-    assert str(caught.value) == message
+    assert caught.value.code == code
+    assert caught.value.message == message
+    assert str(caught.value) == f"[{code}] {message}"
     assert caught.value.args == (message,)
+
+
+def test_csv_insert_error_default_code() -> None:
+    error = CsvInsertError("Chunk failed", op_ids=[2], chunk=1)
+    assert error.code == "PART_WRITE_FAILED"
+    assert str(error) == "[PART_WRITE_FAILED] Chunk failed"
+
+
+def test_error_code_can_be_overridden() -> None:
+    error = ValidationError("Invalid value", code="CUSTOM")
+    assert str(error) == "[CUSTOM] Invalid value"
 
 
 @pytest.mark.parametrize("case", [0, 1])

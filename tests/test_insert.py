@@ -5,7 +5,13 @@ import pytest
 import pipedb
 from pipedb.core.jsonl import JsonlFile
 from pipedb.core.part import Part
-from pipedb.errors import LockedError, SchemaError, TableNotFoundError, ValidationError
+from pipedb.errors import (
+    CsvInsertError,
+    LockedError,
+    SchemaError,
+    TableNotFoundError,
+    ValidationError,
+)
 
 SCHEMA = [("ts", "int"), ("user", "str"), ("score", "float")]
 COLUMNS = [name for name, _ in SCHEMA]
@@ -136,3 +142,108 @@ def test_closed_database_cannot_insert(data_dir):
 
     with pytest.raises(LockedError):
         db.insert_from_statement("events", COLUMNS, [(1, "alice", 1.0)])
+
+
+@pytest.fixture
+def csv_file(tmp_path):
+    def write_csv(contents):
+        path = tmp_path / "events.csv"
+        path.write_text(contents, encoding="utf-8")
+        return path
+
+    return write_csv
+
+
+@pytest.mark.parametrize("header", ["", "ts,user", "ts,user,score,extra", "ts,user,ts"])
+def test_invalid_csv_header_leaves_system_files_unchanged(events_db, data_dir, csv_file, header):
+    paths = sorted(path for path in (data_dir / "_system").rglob("*") if path.is_file())
+    before = [path.read_bytes() for path in paths]
+
+    with pytest.raises(SchemaError):
+        events_db.insert_from_file("events", csv_file(f"{header}\n"))
+
+    assert [path.read_bytes() for path in paths] == before
+
+
+def test_csv_commits_sorted_chunks_with_reordered_columns(events_db, data_dir, csv_file):
+    path = csv_file("user,score,ts\n" + "".join(f"alice,1,{i}\n" for i in range(25, 0, -1)))
+    op_ids = events_db.insert_from_file("events", path, chunk_size=10)
+
+    assert op_ids == [2, 3, 4]
+    log = JsonlFile(data_dir / "_system/log.jsonl").read_all()[2:]
+    for chunk, (op_id, low, high) in enumerate(zip(op_ids, [16, 6, 1], [25, 15, 5], strict=True)):
+        assert log[2 * chunk]["source"] == {
+            "kind": "csv",
+            "path": str(path.absolute()),
+            "chunk": chunk,
+            "rows": [chunk * 10, min((chunk + 1) * 10, 25)],
+        }
+        assert log[2 * chunk + 1] == {"op_id": op_id, "status": "committed"}
+        [part] = events_db._system.parts_for_op(op_id)
+        assert part["active"]
+        assert Part(data_dir / part["path"], SCHEMA).read() == [
+            (i, "alice", 1.0) for i in range(low, high + 1)
+        ]
+
+
+@pytest.mark.parametrize("bad_record", ["bad,alice,1", "5,alice"])
+def test_csv_bad_row_preserves_only_earlier_chunks(events_db, data_dir, csv_file, bad_record):
+    path = csv_file(
+        'ts,user,score\n1,"alice\nsmith",1\n2,bob,2\n3,carol,3\n4,dan,4\n'
+        f"5,eve,5\n{bad_record}\n7,frank,7\n8,grace,8\n"
+    )
+    with pytest.raises(CsvInsertError) as caught:
+        events_db.insert_from_file("events", path, chunk_size=2)
+
+    error = caught.value
+    assert error.code == "VALUE_INVALID"
+    assert error.committed_chunks == 2
+    assert error.op_ids == [2, 3]
+    assert error.chunk == 2
+    assert error.row == 6
+    assert isinstance(error.__cause__, ValidationError)
+    log = JsonlFile(data_dir / "_system/log.jsonl").read_all()[2:]
+    assert [(entry["op_id"], entry["status"]) for entry in log] == [
+        (2, "pending"),
+        (2, "committed"),
+        (3, "pending"),
+        (3, "committed"),
+    ]
+
+
+def test_csv_part_write_failure(events_db, data_dir, csv_file, monkeypatch):
+    failure = OSError("part write interrupted")
+
+    def fail_write(part, sort_key, rows):
+        raise failure
+
+    monkeypatch.setattr(Part, "write", fail_write)
+    path = csv_file("ts,user,score\n1,alice,1\n")
+    with pytest.raises(CsvInsertError) as caught:
+        events_db.insert_from_file("events", path)
+
+    error = caught.value
+    assert error.code == "PART_WRITE_FAILED"
+    assert str(error) == f"[PART_WRITE_FAILED] {error.message}"
+    assert error.__cause__ is failure
+    assert error.committed_chunks == 0
+    assert error.op_ids == []
+    assert error.chunk == 0
+    assert error.row is None
+    op = JsonlFile(data_dir / "_system/log.jsonl").read_all()[-1]
+    assert op["status"] == "failed"
+    [part] = events_db._system.parts_for_op(op["op_id"])
+    assert part["active"] is False
+
+
+def test_header_only_csv_logs_no_operations(events_db, data_dir, csv_file):
+    log = data_dir / "_system/log.jsonl"
+    before = log.read_bytes()
+    assert events_db.insert_from_file("events", csv_file("ts,user,score\n")) == []
+    assert log.read_bytes() == before
+
+
+@pytest.mark.parametrize("options", [{"file_type": "json"}, {"chunk_size": 0}])
+def test_csv_rejects_invalid_options(events_db, options):
+    with pytest.raises(ValueError):
+        events_db.insert_from_file("events", "unused.csv", **options)

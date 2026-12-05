@@ -4,26 +4,69 @@
 class PipeDBError(Exception):
     """Base exception for pipedb errors."""
 
+    code = "PIPEDB_ERROR"
+
+    def __init__(self, message: str, *, code: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = type(self).code if code is None else code
+
+    def __str__(self) -> str:
+        return f"[{self.code}] {self.message}"
+
 
 class LockedError(PipeDBError):
     """The data directory is already locked."""
+
+    code = "LOCKED"
 
 
 class TableExistsError(PipeDBError):
     """The Table already exists."""
 
+    code = "TABLE_EXISTS"
+
 
 class TableNotFoundError(PipeDBError):
     """The requested Table does not exist."""
+
+    code = "TABLE_NOT_FOUND"
 
 
 class SchemaError(PipeDBError):
     """A Table definition is invalid or columns do not match."""
 
+    code = "SCHEMA_INVALID"
+
 
 class ValidationError(PipeDBError):
     """A value is invalid."""
 
+    code = "VALUE_INVALID"
+
 
 class CorruptionError(PipeDBError):
     """Stored data is corrupt."""
+
+    code = "DATA_CORRUPT"
+
+
+class CsvInsertError(PipeDBError):
+    """A CSV Chunk failed after zero or more Chunks committed."""
+
+    code = "PART_WRITE_FAILED"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        op_ids: list[int],
+        chunk: int,
+        row: int | None = None,
+        code: str | None = None,
+    ) -> None:
+        super().__init__(message, code=code)
+        self.op_ids = op_ids.copy()
+        self.committed_chunks = len(op_ids)
+        self.chunk = chunk
+        self.row = row

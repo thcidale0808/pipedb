@@ -1,6 +1,7 @@
 import pytest
 
-from pipedb.core.types import ColumnType, parse, validate, validate_identifier
+from pipedb.core.insert import parse
+from pipedb.core.types import ColumnType, validate, validate_identifier
 from pipedb.errors import SchemaError, ValidationError
 
 
