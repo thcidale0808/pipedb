@@ -1,5 +1,6 @@
 """Open a Database and hold its data directory lock."""
 
+from collections.abc import Sequence
 from os import PathLike
 from pathlib import Path
 from threading import Lock
@@ -7,6 +8,7 @@ from types import TracebackType
 from typing import Self
 
 from pipedb.core.create import create_table
+from pipedb.core.insert import insert_from_statement
 from pipedb.core.lock import DirLock
 from pipedb.core.system import SystemTables
 from pipedb.errors import LockedError
@@ -43,6 +45,15 @@ class Database:
             if self._closed:
                 raise LockedError(f"Database is closed: {self._data_dir}")
             return create_table(self._data_dir, self._system, name, columns, sort_key)
+
+    def insert_from_statement(
+        self, table_name: str, columns: Sequence[str], values: Sequence[Sequence[object]]
+    ) -> int:
+        """Insert rows as one Part and return the Operation ID."""
+        with self._operation_lock:
+            if self._closed:
+                raise LockedError(f"Database is closed: {self._data_dir}")
+            return insert_from_statement(self._data_dir, self._system, table_name, columns, values)
 
     def close(self) -> None:
         """Release the data directory lock."""
