@@ -1,6 +1,6 @@
 """Public Database protocol."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from os import PathLike
 from types import TracebackType
 from typing import Protocol, Self
@@ -32,6 +32,16 @@ class Database(Protocol):
         chunk_size: int = 10_000,
     ) -> list[int]:
         """Insert one Part per CSV Chunk and return their Operation IDs."""
+        ...
+
+    def scan(
+        self, table_name: str, columns: Sequence[str] | None = None
+    ) -> Iterator[tuple[int | float | str | bool, ...]]:
+        """Capture the Active Parts now and yield their rows lazily in Sort Key order.
+
+        Use the requested column order, or Table order when columns is None.
+        An empty projection, duplicate column, or unknown column raises SchemaError.
+        """
         ...
 
     def close(self) -> None:
