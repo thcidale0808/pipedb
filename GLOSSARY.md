@@ -26,6 +26,10 @@ _Avoid_: Audit log, history, WAL
 The system table with one entry per Part: its table, location, whether it is active and the Operation that created it. Named `parts` in code.
 _Avoid_: Parts table, manifest
 
+**Part Stats**:
+The minimum and maximum Sort Key tuples for a Part, stored in its Part Registry entry. The planner uses them to skip Parts whose ranges cannot match a Query.
+_Avoid_: Zone map, index, table statistics
+
 **Sort Key**:
 The ordered list of columns a table's records are sorted by on disk. It does not enforce uniqueness, so duplicate values are allowed.
 _Avoid_: Key, primary key, index
@@ -51,3 +55,29 @@ _Avoid_: Live part, valid part, visible part
 **Status**:
 The lifecycle state of an Operation: `pending` while in progress, then `committed` or `failed`. A Pending Operation found at startup counts as failed, and its records are not visible.
 _Avoid_: State, result
+
+### Queries
+
+**Scan**:
+The Operator that reads the selected columns of the Parts chosen by the planner and yields their rows in the Table's Sort Key order.
+_Avoid_: Table walk, file read
+
+**Snapshot**:
+The set of Active Parts for a Table captured when a Query starts. It determines which Parts the Query can see while Operations continue.
+_Avoid_: Transaction, MVCC version
+
+**Query**:
+A SQL statement that reads records from a Table.
+_Avoid_: Read Operation, request
+
+**Query Plan**:
+The tree of Operators the planner builds for a Query, including which Parts and columns to read and whether to sort the rows.
+_Avoid_: Execution plan, query tree
+
+**Operator**:
+A node in a Query Plan that yields rows as an iterator. A leaf reads from a source, and other Operators pull rows from their child.
+_Avoid_: Stage, step
+
+**Server**:
+The pipedb process that accepts client connections over the Postgres wire protocol and runs their SQL through the SQL engine.
+_Avoid_: Daemon, backend
