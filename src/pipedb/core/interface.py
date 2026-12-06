@@ -41,6 +41,7 @@ class Database(Protocol):
 
         Use the requested column order, or Table order when columns is None.
         An empty projection, duplicate column, or unknown column raises SchemaError.
+        Advancing the iterator after the Database closes raises LockedError.
         """
         ...
 

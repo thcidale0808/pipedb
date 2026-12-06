@@ -13,7 +13,10 @@ _Row = tuple[int | float | str | bool, ...]
 def scan_parts(
     data_dir: Path, table: dict, snapshot: list[dict], columns: Sequence[str] | None
 ) -> Iterator[_Row]:
-    """Validate the projection immediately and defer reading the Snapshot."""
+    """Validate the projection immediately and defer reading the Snapshot.
+
+    The first next() loads all needed columns from every Part before yielding a row.
+    """
     schema = [name for name, _ in table["columns"]]
     projection = tuple(schema if columns is None else columns)
     requested = set(projection)
@@ -38,6 +41,7 @@ def _read_rows(path: Path, columns: tuple[str, ...], row_count: int) -> Iterator
         try:
             _, column = read_column(column_path)
         except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
+            # Only a missing column file or invalid path is treated as filesystem corruption.
             raise CorruptionError(f"Missing or invalid column file {column_path}") from exc
         if len(column) != row_count:
             raise CorruptionError(f"Column row count does not match the Part in {column_path}")

@@ -118,3 +118,14 @@ def test_scan_closed_database(data_dir):
 
     with pytest.raises(LockedError):
         db.scan("events")
+
+
+def test_scan_stops_after_database_closes(data_dir):
+    with pipedb.open(data_dir) as db:
+        db.create_table("events", [("id", "int")], ["id"])
+        db.insert_from_statement("events", ["id"], [(1,), (2,)])
+        rows = db.scan("events")
+        assert next(rows) == (1,)
+
+    with pytest.raises(LockedError, match="Database is closed"):
+        next(rows)

@@ -76,11 +76,25 @@ class Database:
     ) -> Iterator[tuple[int | float | str | bool, ...]]:
         """Capture the Active Parts and return their rows lazily in Sort Key order."""
         with self._operation_lock:
-            if self._closed:
-                raise LockedError(f"Database is closed: {self._data_dir}")
+            self._check_open()
             table = _get_table(self._system, table_name)
             snapshot = self._system.active_parts(table_name)
-            return scan_parts(self._data_dir, table, snapshot, columns)
+            rows = scan_parts(self._data_dir, table, snapshot, columns)
+
+        def rows_while_open() -> Iterator[tuple[int | float | str | bool, ...]]:
+            while True:
+                self._check_open()
+                row = next(rows, None)
+                if row is None:
+                    return
+                self._check_open()
+                yield row
+
+        return rows_while_open()
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise LockedError(f"Database is closed: {self._data_dir}")
 
     def close(self) -> None:
         """Release the data directory lock."""
