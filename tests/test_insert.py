@@ -157,7 +157,7 @@ def test_insert_write_failure_preserves_part_files(events_db, data_dir, monkeypa
     assert json.loads((system_dir / "recovery.json").read_text())["entries"] == {}
 
 
-def test_insert_commit_failure_clears_stats(events_db, monkeypatch):
+def test_insert_commit_failure_clears_stats(events_db, data_dir, monkeypatch):
     system = events_db._system
     op_id = system.next_op_id()
     assert system.parts_for_op(op_id) == []
@@ -177,6 +177,11 @@ def test_insert_commit_failure_clears_stats(events_db, monkeypatch):
     [part] = system.parts_for_op(op_id)
     assert part["active"] is False
     assert "stats" not in part
+    assert JsonlFile(data_dir / "_system/parts.jsonl").read_all()[-1] == {
+        "part_id": part["part_id"],
+        "active": False,
+        "stats": None,
+    }
 
 
 def test_closed_database_cannot_insert(data_dir):

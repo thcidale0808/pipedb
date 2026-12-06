@@ -19,7 +19,9 @@ def test_part_round_trip_uses_stable_sort_key_order(tmp_path):
         ("earlier priority", 1, 1, True),
         ("second", 2, 1, False),
     ]
-    Part(part_dir, SCHEMA).write(["group", "priority"], rows)
+    bounds = Part(part_dir, SCHEMA).write(["group", "priority"], rows)
+
+    assert bounds == (rows[2], rows[1])
 
     assert Part(part_dir, SCHEMA).read() == [rows[2], rows[0], rows[3], rows[1]]
     assert {path.name for path in part_dir.iterdir()} == {f"{name}.col" for name, _ in SCHEMA}
@@ -104,5 +106,5 @@ def test_write_part_rejects_wrong_row_width(tmp_path):
 
 def test_empty_part_round_trip(tmp_path):
     part_dir = tmp_path / "part"
-    Part(part_dir, SCHEMA).write(["group"], [])
+    assert Part(part_dir, SCHEMA).write(["group"], []) is None
     assert Part(part_dir, SCHEMA).read() == []

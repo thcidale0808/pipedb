@@ -81,7 +81,9 @@ def test_system_tables_fold_updates_and_continue_ids_after_reopen(tmp_path):
         "op_id": 12,
         "status": "committed",
     }
-    assert JsonlFile(system_dir / "parts.jsonl").read_all()[1] == {
+    part_records = JsonlFile(system_dir / "parts.jsonl").read_all()
+    assert part_records[2] == {"part_id": "000000000003", "active": False, "stats": None}
+    assert part_records[1] == {
         "part_id": "000000000003",
         "active": True,
     }
@@ -338,7 +340,16 @@ def test_legacy_part_without_stats_is_active_and_readable(data_dir):
         part_id = tables.next_part_id()
         path = f"tables/events/parts/{part_id}"
         tables.log.start(op_id, "events", "insert")
-        tables.parts.add_part(part_id, "events", path, op_id, 1)
+        tables.parts._append(
+            {
+                "part_id": part_id,
+                "table": "events",
+                "path": path,
+                "active": False,
+                "op_id": op_id,
+                "row_count": 1,
+            }
+        )
         Part(data_dir / path, schema).write(["id"], [(1,)])
         tables.parts.set_active(part_id, True)
         tables.log.set_status(op_id, "committed")

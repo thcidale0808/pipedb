@@ -245,7 +245,10 @@ class OperationLog(_SystemTable[int]):
 
 
 class PartRegistry(_SystemTable[str]):
-    """Store Parts, their latest active flags, and Sort Key bounds."""
+    """Store Parts, their latest active flags, and Sort Key bounds.
+
+    Fold the records to read registry entries. Individual lines contain updates.
+    """
 
     _id_field = "part_id"
 
@@ -278,6 +281,7 @@ class PartRegistry(_SystemTable[str]):
                 "table": table,
                 "path": path,
                 "active": False,
+                "stats": None,
                 "op_id": op_id,
                 "row_count": row_count,
             }
@@ -290,8 +294,10 @@ class PartRegistry(_SystemTable[str]):
         *,
         stats: dict[str, list[int | float | str | bool]] | None = None,
     ) -> None:
-        record = {"part_id": part_id, "active": active}
-        if active and stats is not None:
+        record: dict[str, object] = {"part_id": part_id, "active": active}
+        if not active:
+            record["stats"] = None
+        elif stats is not None:
             record["stats"] = stats
         self._append(record)
 
@@ -397,7 +403,9 @@ class SystemTables:
                 )
         for part_id, is_active in active.items():
             if is_active:
-                self._append_recovery("parts", parts, {"part_id": part_id, "active": False})
+                self._append_recovery(
+                    "parts", parts, {"part_id": part_id, "active": False, "stats": None}
+                )
 
         # A previous process may have died after writing a complete line but before syncing it.
         for path in (log, parts):

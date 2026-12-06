@@ -4,10 +4,13 @@ import os
 from collections.abc import Iterable, Sequence
 from operator import itemgetter
 from pathlib import Path
+from typing import TypeVar
 
 from pipedb.core.encoding import read_column, write_column
 from pipedb.core.types import ColumnType, validate_identifier
 from pipedb.errors import CorruptionError, SchemaError, ValidationError
+
+_Value = TypeVar("_Value")
 
 
 class Part:
@@ -28,8 +31,10 @@ class Part:
             raise SchemaError("A Table must have at least one column")
         self._columns = columns
 
-    def write(self, sort_key: Sequence[str], rows: Iterable[Sequence[object]]) -> None:
-        """Write the Part from validated, coerced rows in Table column order."""
+    def write(
+        self, sort_key: Sequence[str], rows: Iterable[Sequence[_Value]]
+    ) -> tuple[Sequence[_Value], Sequence[_Value]] | None:
+        """Write the Part and return its first and last sorted rows, or None if empty."""
         positions = {name: index for index, name in enumerate(self._columns)}
         if not sort_key or len(set(sort_key)) != len(sort_key):
             raise SchemaError("Sort Key must contain distinct columns")
@@ -50,6 +55,9 @@ class Part:
             self._fsync(path)
         self._fsync(self._path, os.O_RDONLY | os.O_DIRECTORY)
         self._fsync(self._path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        if not ordered_rows:
+            return None
+        return ordered_rows[0], ordered_rows[-1]
 
     def read(self) -> list[tuple[int | float | str | bool, ...]]:
         """Read the Part in Table column order for internal use."""

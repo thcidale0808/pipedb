@@ -4,7 +4,6 @@ import csv
 from collections.abc import Sequence
 from contextlib import suppress
 from itertools import islice
-from operator import itemgetter
 from pathlib import Path
 
 from pipedb.core.part import Part
@@ -133,12 +132,11 @@ def _commit_rows(
         path = f"tables/{table_name}/parts/{part_id}"
         system.parts.add_part(part_id, table_name, path, op_id, len(rows))
         sort_key = table["sort_key"]
-        Part(data_dir / path, schema).write(sort_key, rows)
+        endpoints = Part(data_dir / path, schema).write(sort_key, rows)
+        assert endpoints is not None
+        first, last = endpoints
         positions = {name: index for index, (name, _) in enumerate(schema)}
         sort_positions = [positions[name] for name in sort_key]
-        key = itemgetter(*sort_positions)
-        first = min(rows, key=key)
-        last = max(rows, key=key)
         stats = {
             "min": [first[index] for index in sort_positions],
             "max": [last[index] for index in sort_positions],

@@ -102,11 +102,11 @@ def test_statement_insert_recovers(
     active_flags = [record["active"] for record in part_records]
     if point in {"parts.set_active", "recovery.clear"}:
         assert active_flags == [False, True]
-        assert "stats" not in part_records[0]
+        assert part_records[0]["stats"] is None
         assert part_records[1]["stats"] == {"min": [ROW[0]], "max": [ROW[0]]}
     else:
         assert active_flags == ([False] if part_registered else [])
-        assert all("stats" not in record for record in part_records)
+        assert all(record["stats"] is None for record in part_records)
     expected_before = "pending" if status == "failed" else status
     assert operation_statuses(data_dir).get(op_id) == expected_before
 
@@ -205,6 +205,11 @@ def test_csv_insert_recovers_only_interrupted_chunk(data_dir, monkeypatch):
         assert interrupted_part["active"] is False
         assert first_part["stats"] == {"min": [ROW[0]], "max": [ROW[0]]}
         assert "stats" not in interrupted_part
+        assert JsonlFile(data_dir / "_system/parts.jsonl").read_all()[-1] == {
+            "part_id": interrupted_part["part_id"],
+            "active": False,
+            "stats": None,
+        }
         assert Part(data_dir / first_part["path"], SCHEMA).read() == [ROW]
         assert Part(data_dir / interrupted_part["path"], SCHEMA).read() == [(2, "bob")]
         assert db._system.pending_ops() == []
