@@ -98,11 +98,15 @@ def test_statement_insert_recovers(
     part_tracked = part_registered or point == "recovery.add_part"
     assert set(entry["parts"]) == ({part_id} if part_tracked else set())
     part_records = JsonlFile(data_dir / "_system/parts.jsonl").read_all()
-    active_flags = [record["active"] for record in part_records if record["part_id"] == part_id]
+    part_records = [record for record in part_records if record["part_id"] == part_id]
+    active_flags = [record["active"] for record in part_records]
     if point in {"parts.set_active", "recovery.clear"}:
         assert active_flags == [False, True]
+        assert part_records[0]["stats"] is None
+        assert part_records[1]["stats"] == {"min": [ROW[0]], "max": [ROW[0]]}
     else:
         assert active_flags == ([False] if part_registered else [])
+        assert all(record["stats"] is None for record in part_records)
     expected_before = "pending" if status == "failed" else status
     assert operation_statuses(data_dir).get(op_id) == expected_before
 
@@ -117,6 +121,10 @@ def test_statement_insert_recovers(
             [registered] = parts
             assert registered["part_id"] == part_id
             assert registered["active"] is (status == "committed")
+            if status == "committed":
+                assert registered["stats"] == {"min": [ROW[0]], "max": [ROW[0]]}
+            else:
+                assert "stats" not in registered
         else:
             assert parts == []
 
@@ -176,7 +184,7 @@ def test_csv_insert_recovers_only_interrupted_chunk(data_dir, monkeypatch):
                 patch,
                 db._system.parts,
                 "set_active",
-                when=lambda part_id, active: active and int(part_id) == 2,
+                when=lambda part_id, active, **kwargs: active and int(part_id) == 2,
             )
             with pytest.raises(SimulatedCrash):
                 db.insert_from_file("events", csv_path, chunk_size=1)
@@ -195,6 +203,13 @@ def test_csv_insert_recovers_only_interrupted_chunk(data_dir, monkeypatch):
         [interrupted_part] = db._system.parts_for_op(interrupted)
         assert first_part["active"] is True
         assert interrupted_part["active"] is False
+        assert first_part["stats"] == {"min": [ROW[0]], "max": [ROW[0]]}
+        assert "stats" not in interrupted_part
+        assert JsonlFile(data_dir / "_system/parts.jsonl").read_all()[-1] == {
+            "part_id": interrupted_part["part_id"],
+            "active": False,
+            "stats": None,
+        }
         assert Part(data_dir / first_part["path"], SCHEMA).read() == [ROW]
         assert Part(data_dir / interrupted_part["path"], SCHEMA).read() == [(2, "bob")]
         assert db._system.pending_ops() == []

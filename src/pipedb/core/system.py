@@ -245,7 +245,10 @@ class OperationLog(_SystemTable[int]):
 
 
 class PartRegistry(_SystemTable[str]):
-    """Store Parts and their latest active flags."""
+    """Store Parts, their latest active flags, and Sort Key bounds.
+
+    Fold the records to read registry entries. Individual lines contain updates.
+    """
 
     _id_field = "part_id"
 
@@ -262,6 +265,11 @@ class PartRegistry(_SystemTable[str]):
             and record_id != "0" * _PART_ID_WIDTH
         )
 
+    def _fold(self, records: dict[str, dict], record_id: str, record: dict) -> None:
+        super()._fold(records, record_id, record)
+        if record.get("active") is False:
+            records[record_id].pop("stats", None)
+
     def _track_append(self, record: dict) -> None:
         if self._recovery is not None and "op_id" in record:
             self._recovery.add_part(record["op_id"], record["part_id"])
@@ -273,13 +281,25 @@ class PartRegistry(_SystemTable[str]):
                 "table": table,
                 "path": path,
                 "active": False,
+                "stats": None,
                 "op_id": op_id,
                 "row_count": row_count,
             }
         )
 
-    def set_active(self, part_id: str, active: bool) -> None:
-        self._append({"part_id": part_id, "active": active})
+    def set_active(
+        self,
+        part_id: str,
+        active: bool,
+        *,
+        stats: dict[str, list[int | float | str | bool]] | None = None,
+    ) -> None:
+        record: dict[str, object] = {"part_id": part_id, "active": active}
+        if not active:
+            record["stats"] = None
+        elif stats is not None:
+            record["stats"] = stats
+        self._append(record)
 
 
 class SystemTables:
@@ -383,7 +403,9 @@ class SystemTables:
                 )
         for part_id, is_active in active.items():
             if is_active:
-                self._append_recovery("parts", parts, {"part_id": part_id, "active": False})
+                self._append_recovery(
+                    "parts", parts, {"part_id": part_id, "active": False, "stats": None}
+                )
 
         # A previous process may have died after writing a complete line but before syncing it.
         for path in (log, parts):

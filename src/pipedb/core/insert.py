@@ -131,8 +131,17 @@ def _commit_rows(
         part_id = system.next_part_id()
         path = f"tables/{table_name}/parts/{part_id}"
         system.parts.add_part(part_id, table_name, path, op_id, len(rows))
-        Part(data_dir / path, schema).write(table["sort_key"], rows)
-        system.parts.set_active(part_id, True)
+        sort_key = table["sort_key"]
+        endpoints = Part(data_dir / path, schema).write(sort_key, rows)
+        assert endpoints is not None
+        first, last = endpoints
+        positions = {name: index for index, (name, _) in enumerate(schema)}
+        sort_positions = [positions[name] for name in sort_key]
+        stats = {
+            "min": [first[index] for index in sort_positions],
+            "max": [last[index] for index in sort_positions],
+        }
+        system.parts.set_active(part_id, True, stats=stats)
         system.log.set_status(op_id, "committed")
     except Exception:
         with suppress(Exception):

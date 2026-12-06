@@ -88,6 +88,7 @@ def test_insert_commits_one_part_in_stable_sort_order(events_db, data_dir):
             "op_id": op_id,
             "active": True,
             "row_count": 3,
+            "stats": {"min": [1], "max": [3]},
         }
     ]
     assert json.loads((system_dir / "recovery.json").read_text())["entries"] == {}
@@ -96,6 +97,25 @@ def test_insert_commits_one_part_in_stable_sort_order(events_db, data_dir):
         (3, "alice", 2.0),
         (3, "carol", 3.0),
     ]
+
+
+@pytest.mark.parametrize("source", ["statement", "csv"])
+def test_part_stats_match_sorted_rows(data_dir, csv_file, source):
+    rows = [(1, "bob", 1.0), (5, "alice", 1.0), (2, "alice", 1.0), (3, "bob", 1.0)]
+    with pipedb.open(data_dir) as db:
+        db.create_table("events", SCHEMA, ["user", "ts"])
+        if source == "csv":
+            path = csv_file("ts,user,score\n" + "".join(f"{t},{u},{s}\n" for t, u, s in rows))
+            op_ids = db.insert_from_file("events", path, chunk_size=2)
+            assert len(op_ids) == 2
+        else:
+            op_ids = [db.insert_from_statement("events", COLUMNS, rows)]
+
+    with pipedb.open(data_dir) as db:
+        for op_id in op_ids:
+            [part] = db._system.parts_for_op(op_id)
+            first, *_, last = Part(data_dir / part["path"], SCHEMA).read()
+            assert part["stats"] == {"min": [first[1], first[0]], "max": [last[1], last[0]]}
 
 
 def test_two_inserts_survive_reopen(data_dir):
@@ -132,8 +152,36 @@ def test_insert_write_failure_preserves_part_files(events_db, data_dir, monkeypa
     assert op["status"] == "failed"
     [part] = events_db._system.parts_for_op(op["op_id"])
     assert part["active"] is False
+    assert "stats" not in part
     assert Part(data_dir / part["path"], SCHEMA).read() == [(1, "alice", 1.0)]
     assert json.loads((system_dir / "recovery.json").read_text())["entries"] == {}
+
+
+def test_insert_commit_failure_clears_stats(events_db, data_dir, monkeypatch):
+    system = events_db._system
+    op_id = system.next_op_id()
+    assert system.parts_for_op(op_id) == []
+    original_set_status = system.log.set_status
+
+    def fail_commit(op_id, status):
+        if status == "committed":
+            [part] = system.parts_for_op(op_id)
+            assert part["stats"] == {"min": [1], "max": [1]}
+            raise OSError("commit interrupted")
+        original_set_status(op_id, status)
+
+    monkeypatch.setattr(system.log, "set_status", fail_commit)
+    with pytest.raises(OSError, match="commit interrupted"):
+        events_db.insert_from_statement("events", COLUMNS, [(1, "alice", 1.0)])
+
+    [part] = system.parts_for_op(op_id)
+    assert part["active"] is False
+    assert "stats" not in part
+    assert JsonlFile(data_dir / "_system/parts.jsonl").read_all()[-1] == {
+        "part_id": part["part_id"],
+        "active": False,
+        "stats": None,
+    }
 
 
 def test_closed_database_cannot_insert(data_dir):
