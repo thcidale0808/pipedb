@@ -2,8 +2,10 @@ import json
 
 import pytest
 
+import pipedb
 from pipedb.core import system
 from pipedb.core.jsonl import JsonlFile
+from pipedb.core.part import Part
 from pipedb.core.system import SystemTables
 from pipedb.errors import CorruptionError
 
@@ -325,3 +327,24 @@ def test_append_updates_a_loaded_part_registry(tmp_path):
     assert tables.parts_for_op(1)[0]["active"] is False
     tables.parts.set_active(part_id, True)
     assert tables.parts_for_op(1)[0]["active"] is True
+
+
+def test_legacy_part_without_stats_is_active_and_readable(data_dir):
+    schema = [("id", "int")]
+    with pipedb.open(data_dir) as db:
+        db.create_table("events", schema, ["id"])
+        tables = db._system
+        op_id = tables.next_op_id()
+        part_id = tables.next_part_id()
+        path = f"tables/events/parts/{part_id}"
+        tables.log.start(op_id, "events", "insert")
+        tables.parts.add_part(part_id, "events", path, op_id, 1)
+        Part(data_dir / path, schema).write(["id"], [(1,)])
+        tables.parts.set_active(part_id, True)
+        tables.log.set_status(op_id, "committed")
+
+    with pipedb.open(data_dir) as db:
+        [part] = db._system.parts_for_op(op_id)
+        assert part["active"]
+        assert "stats" not in part
+        assert Part(data_dir / part["path"], schema).read() == [(1,)]

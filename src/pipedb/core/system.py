@@ -245,7 +245,7 @@ class OperationLog(_SystemTable[int]):
 
 
 class PartRegistry(_SystemTable[str]):
-    """Store Parts and their latest active flags."""
+    """Store Parts, their latest active flags, and Sort Key bounds."""
 
     _id_field = "part_id"
 
@@ -261,6 +261,11 @@ class PartRegistry(_SystemTable[str]):
             and record_id.isdecimal()
             and record_id != "0" * _PART_ID_WIDTH
         )
+
+    def _fold(self, records: dict[str, dict], record_id: str, record: dict) -> None:
+        super()._fold(records, record_id, record)
+        if record.get("active") is False:
+            records[record_id].pop("stats", None)
 
     def _track_append(self, record: dict) -> None:
         if self._recovery is not None and "op_id" in record:
@@ -278,8 +283,17 @@ class PartRegistry(_SystemTable[str]):
             }
         )
 
-    def set_active(self, part_id: str, active: bool) -> None:
-        self._append({"part_id": part_id, "active": active})
+    def set_active(
+        self,
+        part_id: str,
+        active: bool,
+        *,
+        stats: dict[str, list[int | float | str | bool]] | None = None,
+    ) -> None:
+        record = {"part_id": part_id, "active": active}
+        if active and stats is not None:
+            record["stats"] = stats
+        self._append(record)
 
 
 class SystemTables:
