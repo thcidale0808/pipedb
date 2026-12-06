@@ -4,9 +4,34 @@ pipedb v2 supports `SELECT` with `WHERE`, `ORDER BY` and `LIMIT`, along with `CR
 
 The planner turns a parsed query into a tree of Operators (`Scan`, `Filter`, `Sort`, `Limit` and `Project`). It decides which Parts and columns to read and whether a sort is needed. It prunes Parts using Part Stats, the minimum and maximum Sort Key tuples stored in each Part's Part Registry entry. The planner adds a `Sort` only when the query specifies an `ORDER BY` that is not a prefix of the Sort Key.
 
+For `SELECT a FROM t WHERE b > 1 ORDER BY b LIMIT 10` with Sort Key `(a)`, the planner builds the tree below. The `Sort` disappears when `ORDER BY` is a prefix of the Sort Key.
+
+```mermaid
+flowchart TD
+    project["Project (a)"] --> limit["Limit (10)"]
+    limit --> sort["Sort (b)"]
+    sort --> filter["Filter (b &gt; 1)"]
+    filter --> scan["Scan (columns a, b)"]
+```
+
 The executor uses the Volcano model. Each Operator is an iterator that pulls rows from its child, and leaf Operators read from their sources. This keeps planning decisions in one place and lets rows flow through the plan as needed. `EXPLAIN` prints the Query Plan, and `EXPLAIN ANALYZE` runs it and adds actual measurements for each Operator.
 
 Clients connect through the Postgres wire protocol so `psql`, DBeaver and existing Postgres drivers can connect unchanged. The in-process DB-API 2.0 driver, `pipedb.connect`, uses the same SQL engine.
+
+```mermaid
+flowchart TD
+    clients["psql / DBeaver"] -->|Postgres wire protocol| server["Server"]
+    python["Python"] --> driver["DB-API driver (pipedb.connect)"]
+    server --> parse
+    driver --> parse
+    subgraph engine["SQL engine"]
+        parse["Parse"] --> plan["Plan"] --> execute["Execute"]
+    end
+    execute --> scan["Scan"]
+    scan --> snapshot["Snapshot of Active Parts (provisional, T15)"]
+    registry["Part Registry"] -->|Active Parts| snapshot
+    snapshot --> parts["Parts on disk"]
+```
 
 Joins, aggregates, `GROUP BY`, `UPDATE`, `DELETE`, `DROP`, transactions, authentication, TLS, the binary wire format, the COPY protocol, and Part merging or LSM compaction are outside v2's scope.
 
@@ -19,6 +44,28 @@ Joins, aggregates, `GROUP BY`, `UPDATE`, `DELETE`, `DROP`, transactions, authent
 ## Provisional
 
 - **Snapshot reads (T15).** A Query sees the Active Parts at the moment it starts. Part immutability lets a Scan proceed without a lock once it has its Snapshot. Each Part is already sorted, so the Scan uses `heapq.merge` to produce rows in Sort Key order.
+  ```mermaid
+  sequenceDiagram
+      participant Query
+      participant Lock as Operation lock
+      participant Registry as Part Registry
+      participant Insert as Concurrent insert
+
+      Note over Query,Insert: Snapshot reads (provisional, T15)
+      Query->>Lock: Acquire
+      Query->>Registry: Read Active Parts
+      Registry-->>Query: Snapshot
+      Query->>Lock: Release
+      par Scan
+          Query->>Query: Merge Parts in the Snapshot with heapq.merge
+      and Concurrent insert
+          Insert->>Lock: Acquire
+          Insert->>Registry: Commit a new Active Part
+          Insert->>Lock: Release
+      end
+      Note over Query: Rows come only from Parts in the captured Snapshot
+  ```
+
 - **Sort Key syntax and types (T17).** `CREATE TABLE` uses ClickHouse-style syntax, as in `CREATE TABLE t (a BIGINT, b TEXT) ORDER BY (a)`. `INT`, `INTEGER` and `BIGINT` map to Python `int`. `DOUBLE PRECISION`, `FLOAT` and `REAL` map to `float`. `TEXT` and `VARCHAR` map to `str`. `BOOLEAN` maps to `bool`.
 
 ### Provisional, confirmed by T22–T25
