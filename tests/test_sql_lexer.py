@@ -1,0 +1,130 @@
+import pytest
+
+from pipedb.errors import PipeDBError, SqlSyntaxError
+from pipedb.sql.lexer import Token, TokenKind, tokenize
+
+
+def kinds_values(sql: str) -> list[tuple[TokenKind, object]]:
+    return [(t.kind, t.value) for t in tokenize(sql)[:-1]]
+
+
+def test_keywords_are_case_insensitive() -> None:
+    assert kinds_values("select SeLeCt SELECT") == [(TokenKind.KEYWORD, "SELECT")] * 3
+
+
+def test_unquoted_identifiers_fold_to_lower_case() -> None:
+    assert kinds_values("Score _x a1$") == [
+        (TokenKind.IDENT, "score"),
+        (TokenKind.IDENT, "_x"),
+        (TokenKind.IDENT, "a1$"),
+    ]
+
+
+def test_quoted_identifiers_keep_case_and_escape_quotes() -> None:
+    assert kinds_values('"Order" "a""b"') == [
+        (TokenKind.IDENT, "Order"),
+        (TokenKind.IDENT, 'a"b'),
+    ]
+
+
+def test_quoted_keyword_is_an_identifier() -> None:
+    assert kinds_values('"select"') == [(TokenKind.IDENT, "select")]
+
+
+def test_string_literals_with_doubled_quote_escape() -> None:
+    assert kinds_values("'it''s' '' ''''") == [
+        (TokenKind.STRING, "it's"),
+        (TokenKind.STRING, ""),
+        (TokenKind.STRING, "'"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sql", "value"),
+    [
+        ("42", 42),
+        ("0", 0),
+        ("1.5", 1.5),
+        (".5", 0.5),
+        ("2.", 2.0),
+        ("1e3", 1000.0),
+        ("2.5E-2", 0.025),
+    ],
+)
+def test_numbers(sql: str, value: int | float) -> None:
+    [(kind, got)] = kinds_values(sql)
+    assert kind is TokenKind.NUMBER
+    assert got == value
+    assert type(got) is type(value)
+
+
+def test_booleans() -> None:
+    assert kinds_values("TRUE false") == [(TokenKind.BOOLEAN, True), (TokenKind.BOOLEAN, False)]
+
+
+def test_parameters() -> None:
+    assert kinds_values("? $1 $12") == [
+        (TokenKind.PARAM, None),
+        (TokenKind.PARAM, 1),
+        (TokenKind.PARAM, 12),
+    ]
+
+
+def test_operators_longest_match() -> None:
+    assert [v for _, v in kinds_values("<= >= <> != < > = ( ) , ; * . -")] == [
+        "<=",
+        ">=",
+        "<>",
+        "!=",
+        "<",
+        ">",
+        "=",
+        "(",
+        ")",
+        ",",
+        ";",
+        "*",
+        ".",
+        "-",
+    ]
+
+
+def test_comments_are_skipped() -> None:
+    sql = "a -- line comment\n/* block\ncomment */ b -- trailing"
+    assert kinds_values(sql) == [(TokenKind.IDENT, "a"), (TokenKind.IDENT, "b")]
+
+
+def test_positions_and_eof() -> None:
+    tokens = tokenize("  a = 'x'")
+    assert tokens == [
+        Token(TokenKind.IDENT, "a", 2),
+        Token(TokenKind.OP, "=", 4),
+        Token(TokenKind.STRING, "x", 6),
+        Token(TokenKind.EOF, None, 9),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sql", "position", "fragment"),
+    [
+        ("a = 'abc", 4, "unterminated string"),
+        ("a = 'it''s", 4, "unterminated string"),
+        ('"abc', 0, "unterminated identifier"),
+        ("a /* x", 2, "unterminated comment"),
+        ("a = #", 4, "unexpected character '#'"),
+        ("a = $", 4, "expected a number after '$'"),
+        ("a = $0", 4, "numbered from $1"),
+        ("12abc", 0, "invalid number"),
+        ("1.2.3", 0, "invalid number"),
+        ('""', 0, "zero-length"),
+    ],
+)
+def test_errors_carry_position(sql: str, position: int, fragment: str) -> None:
+    with pytest.raises(SqlSyntaxError) as caught:
+        tokenize(sql)
+    error = caught.value
+    assert isinstance(error, PipeDBError)
+    assert error.code == "SQL_SYNTAX"
+    assert error.position == position
+    assert fragment in error.message
+    assert f"at position {position}" in str(error)
