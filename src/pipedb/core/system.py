@@ -449,3 +449,11 @@ class SystemTables:
             for record in self.parts._records.values()
             if record.get("op_id") == op_id
         ]
+
+    def active_parts(self, table: str) -> list[dict]:
+        """Return copies of the Table's Active Parts in Part ID order."""
+        return [
+            deepcopy(record)
+            for _, record in sorted(self.parts._records.items())
+            if record.get("table") == table and record.get("active") is True
+        ]

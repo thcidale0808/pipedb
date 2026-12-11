@@ -1,6 +1,6 @@
 """Open a Database and hold its data directory lock."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from os import PathLike
 from pathlib import Path
 from threading import Lock
@@ -8,8 +8,9 @@ from types import TracebackType
 from typing import Self
 
 from pipedb.core.create import create_table
-from pipedb.core.insert import insert_from_file, insert_from_statement
+from pipedb.core.insert import _get_table, insert_from_file, insert_from_statement
 from pipedb.core.lock import DirLock
+from pipedb.core.scan import scan_parts
 from pipedb.core.system import SystemTables
 from pipedb.errors import LockedError
 
@@ -69,6 +70,31 @@ class Database:
             return insert_from_file(
                 self._data_dir, self._system, table_name, Path(path), file_type, chunk_size
             )
+
+    def scan(
+        self, table_name: str, columns: Sequence[str] | None = None
+    ) -> Iterator[tuple[int | float | str | bool, ...]]:
+        """Capture the Active Parts and return their rows lazily in Sort Key order."""
+        with self._operation_lock:
+            self._check_open()
+            table = _get_table(self._system, table_name)
+            snapshot = self._system.active_parts(table_name)
+            rows = scan_parts(self._data_dir, table, snapshot, columns)
+
+        def rows_while_open() -> Iterator[tuple[int | float | str | bool, ...]]:
+            while True:
+                self._check_open()
+                row = next(rows, None)
+                if row is None:
+                    return
+                self._check_open()
+                yield row
+
+        return rows_while_open()
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise LockedError(f"Database is closed: {self._data_dir}")
 
     def close(self) -> None:
         """Release the data directory lock."""
