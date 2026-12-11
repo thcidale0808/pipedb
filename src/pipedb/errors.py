@@ -83,3 +83,16 @@ class SqlSyntaxError(PipeDBError):
     def __init__(self, message: str, *, position: int, code: str | None = None) -> None:
         super().__init__(f"{message} at position {position}", code=code)
         self.position = position
+
+
+class SqlUnsupportedError(PipeDBError):
+    """SQL text is valid SQL but uses a feature pipedb does not support, such as ``JOIN``.
+
+    ``position`` is the 0-based character offset of the unsupported construct.
+    """
+
+    code = "SQL_UNSUPPORTED"
+
+    def __init__(self, message: str, *, position: int, code: str | None = None) -> None:
+        super().__init__(f"{message} at position {position}", code=code)
+        self.position = position
