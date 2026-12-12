@@ -52,14 +52,48 @@ class Comparison:
     right: Expr
 
 
-@dataclass(frozen=True, slots=True)
-class And:
+class _Chain:
+    """Shared methods of ``And`` and ``Or`` that do not recurse into ``left``.
+
+    The parser nests ``a AND b AND ...`` to the left without limit, so the methods a dataclass
+    generates would exceed Python's recursion limit on a long chain.
+    """
+
+    __slots__ = ()
+
+    def operands(self) -> list[Expr]:
+        """Return ``[a, b, c]`` for ``a AND b AND c``, or the same with ``OR``."""
+        operands = []
+        node = self
+        while type(node) is type(self):
+            operands.append(node.right)
+            node = node.left
+        operands.append(node)
+        operands.reverse()
+        return operands
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not type(self):
+            return NotImplemented
+        return self.operands() == other.operands()
+
+    def __hash__(self) -> int:
+        return hash((type(self), *self.operands()))
+
+    def __repr__(self) -> str:
+        first, *rest = self.operands()
+        opening = f"{type(self).__name__}(left=" * len(rest)
+        return opening + repr(first) + "".join([f", right={operand!r})" for operand in rest])
+
+
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class And(_Chain):
     left: Expr
     right: Expr
 
 
-@dataclass(frozen=True, slots=True)
-class Or:
+@dataclass(frozen=True, slots=True, eq=False, repr=False)
+class Or(_Chain):
     left: Expr
     right: Expr
 

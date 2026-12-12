@@ -128,3 +128,15 @@ def test_syntax_errors_report_position(sql: str, position: int) -> None:
         parse_expression(sql)
     assert caught.value.code == "SQL_SYNTAX"
     assert caught.value.position == position
+
+
+def test_and_or_repr_equality_and_hash_follow_the_tree() -> None:
+    chain = parse_expression("a AND b AND c")
+    grouped = parse_expression("a AND (b AND c)")
+    assert repr(chain) == (
+        "And(left=And(left=Column(name='a'), right=Column(name='b')), right=Column(name='c'))"
+    )
+    assert chain == And(And(Column("a"), Column("b")), Column("c"))
+    assert hash(chain) == hash(And(And(Column("a"), Column("b")), Column("c")))
+    assert chain != grouped
+    assert And(Column("a"), Column("b")) != Or(Column("a"), Column("b"))

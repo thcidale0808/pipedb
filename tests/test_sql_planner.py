@@ -1,3 +1,5 @@
+import inspect
+import sys
 from pathlib import Path
 
 import pytest
@@ -5,7 +7,7 @@ import pytest
 import pipedb
 from pipedb.errors import SchemaError, TableNotFoundError, ValidationError
 from pipedb.sql.ast import And, Column, Comparison, Literal, Not, Or, OrderItem, Param
-from pipedb.sql.parser import parse, parse_expression
+from pipedb.sql.parser import MAX_DEPTH, parse, parse_expression
 from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort, format_expr
 from pipedb.sql.planner import plan
 
@@ -249,17 +251,38 @@ def test_describe_quotes_names_and_shows_parameters(db) -> None:
         "c >= 1.5",
         '"Mixed" = "select"',
         "\"true\" = 'it''s'",
+        '"a""b" = 1',
     ],
 )
 def test_format_expr_round_trips(sql: str) -> None:
     assert format_expr(parse_expression(sql)) == sql
 
 
-def test_format_expr_stays_on_one_line() -> None:
-    expr = Comparison("=", Column("b"), Literal("x\ny" + chr(0x2028) + "é"))
-    text = format_expr(expr)
-    assert text == "b = 'x\\ny\\u2028é'"
-    assert len(text.splitlines()) == 1
+@pytest.mark.parametrize(
+    ("value", "text"),
+    [
+        ("x\ny", r"E'x\ny'"),
+        (r"x\ny", r"'x\ny'"),
+        ("\\\n", r"E'\\\n'"),
+        ("it's\t", r"E'it''s\t'"),
+        ("é" + chr(0x2028) + chr(0xE0001), r"E'é\u2028\U000e0001'"),
+    ],
+)
+def test_strings_stay_on_one_line_and_distinct(value: str, text: str) -> None:
+    assert format_expr(Literal(value)) == text
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("a\nb", r'U&"a\000ab"'),
+        ("\\\n", r'U&"\\\000a"'),
+        (chr(0xE0001), r'U&"\+0e0001"'),
+        ("a\\b", r'"a\b"'),
+    ],
+)
+def test_names_stay_on_one_line(name: str, text: str) -> None:
+    assert format_expr(Column(name)) == text
 
 
 @pytest.mark.parametrize(("word", "kind"), [("AND", And), ("OR", Or)])
@@ -268,6 +291,44 @@ def test_long_chains_do_not_hit_the_recursion_limit(db, word: str, kind: type) -
     tree = _plan(db, f"SELECT a FROM t WHERE {where}")
     assert isinstance(tree.child.expr, kind)
     assert tree.child.describe() == f"Filter ({where})"
+
+
+@pytest.mark.parametrize("word", ["AND", "OR"])
+def test_plans_with_long_chains_compare_hash_and_print(db, word: str) -> None:
+    sql = "SELECT a FROM t WHERE " + f" {word} ".join(["a = 1"] * 5000)
+    tree = _plan(db, sql)
+    assert tree == _plan(db, sql)
+    assert tree != _plan(db, sql.replace("a = 1", "a = 2", 1))
+    assert hash(tree) == hash(_plan(db, sql))
+    assert repr(tree).count("Comparison(") == 5000
+
+
+def test_every_node_is_hashable(db) -> None:
+    sql = "SELECT b FROM t WHERE c > 1 ORDER BY d LIMIT 10"
+    node = _plan(db, sql)
+    counts = {node: 1}
+    while not isinstance(node, Scan):
+        node = node.child
+        counts[node] = 1
+    assert len(counts) == 5
+    assert _plan(db, sql) in counts
+
+
+def test_deepest_mixed_nesting_describes_within_few_frames(db) -> None:
+    where = "d"
+    for _ in range(MAX_DEPTH):
+        where = f"({where}) = TRUE AND d OR d"
+    node = _plan(db, f"SELECT a FROM t WHERE {where}").child
+    # The parser drops only the parentheses around the innermost plain column.
+    expected = where.replace("(d)", "d", 1)
+
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(len(inspect.stack()) + 50)
+    try:
+        text = node.describe()
+    finally:
+        sys.setrecursionlimit(limit)
+    assert text == f"Filter ({expected})"
 
 
 def test_deep_nesting_within_the_parser_limit_plans(db) -> None:
