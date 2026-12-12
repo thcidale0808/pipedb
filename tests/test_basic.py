@@ -20,7 +20,7 @@ def test_public_exports() -> None:
 
     assert pipedb.Database is Database
     assert pipedb.errors.PipeDBError is PipeDBError
-    assert set(pipedb.__all__) == {"Database", "errors", "open"}
+    assert set(pipedb.__all__) == {"Database", "connect", "errors", "open"}
     assert not hasattr(pipedb, "Part")
     assert inspect.signature(pipedb.open).return_annotation is Database
 
