@@ -333,3 +333,24 @@ def test_select_stops_after_database_closes(db) -> None:
     with pytest.raises(LockedError, match="Database is closed"):
         next(result)
     assert result.tag is None
+
+
+@pytest.mark.parametrize(
+    ("where", "types"),
+    [
+        ("$1", ["bool"]),
+        ("NOT $1 OR $2", ["bool", "bool"]),
+        ("$1 = 5 AND 1.5 < $2", ["int", "float"]),
+        ("(a = 1) = $1", ["bool"]),
+        ("$1 = $2", ["str", "str"]),
+        ("a = $3", ["str", "str", "int"]),
+        ("a = $1 OR s = $1", ["int"]),
+    ],
+)
+def test_describe_infers_parameter_types(db, where, types) -> None:
+    db.execute("CREATE TABLE typed (a BIGINT, s TEXT) ORDER BY (a)")
+
+    description = db.describe(f"SELECT s FROM typed WHERE {where}")
+
+    assert list(description.param_types) == types
+    assert description.columns == (("s", "str"),)
