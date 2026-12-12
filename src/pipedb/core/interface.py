@@ -5,7 +5,7 @@ from os import PathLike
 from types import TracebackType
 from typing import Protocol, Self
 
-from pipedb.sql.executor import Result
+from pipedb.sql.executor import Description, Result
 
 
 class Database(Protocol):
@@ -54,6 +54,14 @@ class Database(Protocol):
         now and reads its rows lazily; advancing it after the Database closes raises LockedError.
         BEGIN, COMMIT, ROLLBACK and SET do nothing: every INSERT commits at once, so ROLLBACK
         cannot undo it. Missing or extra params raise ValueError.
+        """
+        ...
+
+    def describe(self, sql: str) -> Description:
+        """Return the types of a statement's parameters and output columns without running it.
+
+        Each parameter gets the type of what it is compared with or inserted into. An unknown
+        Table, or an unknown column in a SELECT, raises the same error as ``execute``.
         """
         ...
 

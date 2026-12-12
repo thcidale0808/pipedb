@@ -12,10 +12,11 @@ from pipedb.core.insert import _get_table, insert_from_file, insert_from_stateme
 from pipedb.core.lock import DirLock
 from pipedb.core.scan import scan_parts
 from pipedb.core.system import SystemTables
+from pipedb.core.types import ColumnType
 from pipedb.errors import LockedError, SqlUnsupportedError
 from pipedb.sql import ast
-from pipedb.sql.binding import bind
-from pipedb.sql.executor import Result, output_columns, run
+from pipedb.sql.binding import bind, infer_param_types
+from pipedb.sql.executor import Description, Result, output_columns, run
 from pipedb.sql.parser import parse
 from pipedb.sql.planner import plan
 
@@ -112,6 +113,32 @@ class Database:
                 return Result("SET")
             case ast.Begin() | ast.Commit() | ast.Rollback():
                 return Result(type(statement).__name__.upper())
+
+    def describe(self, sql: str) -> Description:
+        """Return the parameter types and output columns of one SQL statement."""
+        self._check_open()
+        statement = parse(sql)
+        match statement:
+            case ast.Select():
+                with self._operation_lock:
+                    self._check_open()
+                    tree = plan(statement, self._system)
+                leaf = tree
+                while hasattr(leaf, "child"):
+                    leaf = leaf.child
+                # The leaf reads every column that the statement uses.
+                param_types = infer_param_types(statement, dict(output_columns(leaf)))
+                return Description(param_types, tuple(output_columns(tree)))
+            case ast.Insert(table=table_name):
+                with self._operation_lock:
+                    self._check_open()
+                    table = _get_table(self._system, table_name)
+                schema = {name: ColumnType(type_name) for name, type_name in table["columns"]}
+                return Description(infer_param_types(statement, schema))
+            case ast.CreateTable():
+                return Description()
+        # The other statements take no parameters and change nothing, so running one is safe.
+        return Description(columns=self.execute(sql).columns)
 
     def _while_open(self, rows: Iterator[_Row]) -> Iterator[_Row]:
         """Yield ``rows``, raising LockedError once the Database closes."""

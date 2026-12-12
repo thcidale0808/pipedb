@@ -1,11 +1,12 @@
-"""Replace the parameters of a parsed statement with values."""
+"""Find the types of a parsed statement's parameters, and replace them with values."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from functools import reduce
 
+from pipedb.core.types import ColumnType
 from pipedb.errors import ValidationError
 from pipedb.sql import ast
 from pipedb.sql.plan import chain_operands
@@ -23,6 +24,54 @@ def bind(statement: ast.Statement, params: Sequence[object]) -> ast.Statement:
     if binder.expected != len(params):
         raise ValueError(f"Statement takes {binder.expected} parameters, got {len(params)}")
     return bound
+
+
+def infer_param_types(
+    statement: ast.Statement, schema: Mapping[str, ColumnType]
+) -> tuple[ColumnType, ...]:
+    """Return the type each parameter needs, from ``$1`` up to the highest ``$n``.
+
+    ``schema`` has the types of the columns that the statement uses. As in Postgres, the first
+    use of a parameter decides its type, and one that nothing else determines is a str.
+    """
+    types: dict[int, ColumnType] = {}
+
+    def visit(expr: ast.Expr, expected: ColumnType) -> None:
+        match expr:
+            case ast.Param(index):
+                types.setdefault(index, expected)
+            case ast.Comparison(_, left, right):
+                visit(left, _known_type(right, schema) or ColumnType.STR)
+                visit(right, _known_type(left, schema) or ColumnType.STR)
+            case ast.Not(operand):
+                visit(operand, ColumnType.BOOL)
+            case ast.And() | ast.Or():
+                for operand in chain_operands(expr):
+                    visit(operand, ColumnType.BOOL)
+
+    match statement:
+        case ast.Select(where=where, limit=limit):
+            if where is not None:
+                visit(where, ColumnType.BOOL)
+            if isinstance(limit, ast.Param):
+                visit(limit, ColumnType.INT)
+        case ast.Insert(columns=columns, rows=rows):
+            for row in rows:
+                for name, value in zip(columns, row, strict=True):
+                    # The insert itself reports an unknown column.
+                    visit(value, schema.get(name, ColumnType.STR))
+    return tuple(types.get(n, ColumnType.STR) for n in range(1, max(types, default=0) + 1))
+
+
+def _known_type(expr: ast.Expr, schema: Mapping[str, ColumnType]) -> ColumnType | None:
+    match expr:
+        case ast.Literal(value):
+            return ColumnType(type(value).__name__)
+        case ast.Column(name):
+            return schema[name]
+        case ast.Comparison() | ast.Not() | ast.And() | ast.Or():
+            return ColumnType.BOOL
+    return None
 
 
 class _Binder:
