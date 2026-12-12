@@ -107,6 +107,90 @@ def test_planning_opens_no_part(db, data_dir: Path) -> None:
     _plan(db, "SELECT * FROM t WHERE a = 1 ORDER BY c")
 
 
+# -- pruning ---------------------------------------------------------------------------
+
+
+@pytest.fixture
+def ranges(data_dir: Path):
+    """A Table ``r`` sorted by (a, b), with Parts covering a = 0-9, 10-19 and 20-29."""
+    with pipedb.open(data_dir) as db:
+        db.create_table("r", [("b", "int"), ("a", "int")], ["a", "b"])
+        for start in (0, 10, 20):
+            db.insert_from_statement("r", ["a", "b"], [(start, 5), (start + 9, 5)])
+        yield db
+
+
+def _scan_of(db, where: str) -> Scan:
+    node = _plan(db, f"SELECT * FROM r WHERE {where}")
+    while not isinstance(node, Scan):
+        node = node.child
+    return node
+
+
+@pytest.mark.parametrize(
+    ("where", "starts"),
+    [
+        ("a = 10", [10]),
+        ("a = 19", [10]),
+        ("a = 9.5", []),
+        ("a < 10", [0]),
+        ("a <= 10", [0, 10]),
+        ("a > 19", [20]),
+        ("a >= 19", [10, 20]),
+        ("10 > a", [0]),
+        ("10 >= a", [0, 10]),
+        ("19 < a", [20]),
+        ("19 <= a", [10, 20]),
+        ("10 = a", [10]),
+        ("a > 9 AND a < 20", [10]),
+        ("b = 5 AND (b > 1 AND a < 10)", [0]),
+        ("a >= 20 AND (a = 1 OR b = 5)", [20]),
+        ("a > 100", []),
+    ],
+)
+def test_range_on_the_first_sort_key_column_prunes_parts(ranges, where: str, starts) -> None:
+    scan = _scan_of(ranges, where)
+    assert [part["stats"]["min"][0] for part in scan.parts] == starts
+    assert scan.pruned == 3 - len(starts)
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "a = 10 OR a = 100",
+        "a = 100 OR b = 100",
+        "NOT a < 100",
+        "a <> 100",
+        "100 <> a",
+        "b = 100",
+        "a = b",
+        "a = $1",
+        "(a = 100) = FALSE",
+    ],
+)
+def test_other_conditions_prune_nothing(ranges, where: str) -> None:
+    scan = _scan_of(ranges, where)
+    assert (len(scan.parts), scan.pruned) == (3, 0)
+
+
+@pytest.mark.parametrize("legacy", [{}, {"stats": None}])
+def test_parts_without_stats_are_kept(ranges, monkeypatch, legacy: dict) -> None:
+    first, *others = ranges._system.active_parts("r")
+    del first["stats"]
+    first |= legacy
+    monkeypatch.setattr(ranges._system, "active_parts", lambda table: [first, *others])
+
+    scan = _scan_of(ranges, "a > 100")
+    assert (scan.parts, scan.pruned) == ((first,), 2)
+
+
+@pytest.mark.parametrize(
+    ("where", "parts"), [("a = 10", "1 of 3, 2 pruned"), ("a > 100", "0 of 3, 3 pruned")]
+)
+def test_describe_shows_pruned_parts(ranges, where: str, parts: str) -> None:
+    assert _scan_of(ranges, where).describe() == f"Scan r (parts {parts}) cols=[b, a]"
+
+
 # -- sort ------------------------------------------------------------------------------
 
 

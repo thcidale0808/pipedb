@@ -18,6 +18,7 @@ from pipedb.errors import (
     TableNotFoundError,
     ValidationError,
 )
+from pipedb.sql import planner
 
 COLUMNS = ["a", "b", "c", "d"]
 
@@ -152,7 +153,7 @@ def test_limit_one_reads_one_part_when_every_part_starts_equal(db, reads) -> Non
 
 def test_parts_are_read_as_rows_are_pulled(db, reads) -> None:
     _fill(db, 5)
-    result = db.execute("SELECT a FROM t WHERE a >= 10")
+    result = db.execute("SELECT a FROM t WHERE NOT a < 10")  # NOT prunes no Part
     assert not reads
     assert next(result) == (10,)
     assert list(reads) == ["000000000001", "000000000002"]
@@ -200,6 +201,51 @@ def test_error_while_iterating_propagates_and_leaves_no_open_file(db, data_dir) 
     assert len(os.listdir("/dev/fd")) == len(before)
     assert result.tag is None
     db.execute("INSERT INTO t (a, b, c, d) VALUES (1, 'x', 1, TRUE)")
+
+
+# -- pruning Parts ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("where", "params", "opened"),
+    [
+        ("a >= 420 AND a < 450", (), range(43, 46)),
+        ("a > 419 AND a <= 450", (), range(43, 47)),
+        ("a = 425", (), [43]),
+        ("a = ?", (425,), [43]),
+        ("a = 425 AND b = 'x'", (), [43]),
+        ("a < 0", (), []),
+        ("a = 425 OR a = 5", (), range(1, 101)),
+        ("b = 'y'", (), range(1, 101)),
+        ("c > 1", (), range(1, 101)),
+    ],
+)
+def test_query_opens_only_the_parts_that_may_match(db, reads, where, params, opened) -> None:
+    _fill(db, 100)
+    list(db.execute(f"SELECT * FROM t WHERE {where}", params))
+    assert sorted(reads) == [f"{part:012}" for part in opened]
+
+
+def test_pruning_does_not_change_results(db, mixed, monkeypatch) -> None:
+    rng = random.Random(19)
+    for a in range(-12, 13):
+        db.insert_from_statement("t", COLUMNS, [(a, "x", 1, True), (a + 2, "y", 2, False)])
+    values = [*range(-13, 16), -2.5, 0.0, 3.5, float("inf"), float("-inf"), float("nan")]
+    queries = [
+        (f"a {op} ?", [value]) for op in ("=", "<>", "<", "<=", ">", ">=") for value in values
+    ]
+    queries += [(f"? {where[2:-2]} a", params) for where, params in queries]
+    for _ in range(300):
+        (left, first), (right, second) = rng.choices(queries, k=2)
+        word = rng.choice(["AND", "AND", "OR", "AND NOT", "AND d AND"])
+        queries.append((f"{left} {word} {right}", first + second))
+
+    def run_all() -> list[list[tuple]]:
+        return [list(db.execute(f"SELECT * FROM t WHERE {where}", p)) for where, p in queries]
+
+    pruned = run_all()
+    monkeypatch.setattr(planner, "_prune", lambda parts, where, column: tuple(parts))
+    assert pruned == run_all()
 
 
 # -- parameters ------------------------------------------------------------------------
