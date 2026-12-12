@@ -5,8 +5,10 @@ from __future__ import annotations
 import operator
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+from time import perf_counter
 from typing import Self
 
 from pipedb.core.scan import SnapshotScan
@@ -74,8 +76,40 @@ class Result:
         return row
 
 
+@dataclass(slots=True)
+class Measurement:
+    """What one Operator did while its plan ran.
+
+    ``seconds`` includes the time of the Operator's child. ``parts_read`` and ``bytes_read``
+    stay 0 unless the Operator is a Scan.
+    """
+
+    rows: int = 0
+    seconds: float = 0.0
+    parts_read: int = 0
+    bytes_read: int = 0
+
+    def add_part(self, size: int) -> None:
+        self.parts_read += 1
+        self.bytes_read += size
+
+    def measure(self, rows: Iterator[Row]) -> Iterator[Row]:
+        """Yield ``rows``, counting them and the time spent waiting for each."""
+        while True:
+            started = perf_counter()
+            row = next(rows, None)
+            self.seconds += perf_counter() - started
+            if row is None:
+                return
+            self.rows += 1
+            yield row
+
+
 def run(
-    node: PlanNode, data_dir: Path, guard: Callable[[Iterator[Row]], Iterator[Row]]
+    node: PlanNode,
+    data_dir: Path,
+    guard: Callable[[Iterator[Row]], Iterator[Row]],
+    measurements: list[Measurement] | None = None,
 ) -> Iterator[Row]:
     """Return the rows of a Query Plan without parameters or functions, which ``bind`` replaces.
 
@@ -83,22 +117,34 @@ def run(
     needs. The Scan holds its own Snapshot, so the caller needs no lock.
     ``guard`` wraps the rows of the Scan or VirtualScan, and may raise to stop the Query between
     two of them.
+
+    With ``measurements``, append one ``Measurement`` per Operator, from the root to the leaf.
+    They fill in as rows are pulled.
     """
+    measurement = None if measurements is None else Measurement()
+    if measurement is not None:
+        measurements.append(measurement)
+
     match node:
         case Scan(table, columns, parts):
-            return guard(iter(SnapshotScan(data_dir, table, parts, columns)))
-        case VirtualScan(rows=rows):
-            return guard(iter(rows))
+            on_read = None if measurement is None else measurement.add_part
+            rows = guard(iter(SnapshotScan(data_dir, table, parts, columns, on_read)))
+        case VirtualScan(rows=virtual_rows):
+            rows = guard(iter(virtual_rows))
         case Filter(child, expr):
-            return filter(_compile(expr, _positions(child)), run(child, data_dir, guard))
+            test = _compile(expr, _positions(child))
+            rows = filter(test, run(child, data_dir, guard, measurements))
         case Sort(child, keys):
-            return _sort(run(child, data_dir, guard), keys, _positions(child))
+            rows = _sort(run(child, data_dir, guard, measurements), keys, _positions(child))
         case Limit(child, count):
             # islice rejects a stop above sys.maxsize, which no row count can reach.
-            return islice(run(child, data_dir, guard), min(count, sys.maxsize))
+            rows = islice(run(child, data_dir, guard, measurements), min(count, sys.maxsize))
         case Project(child, columns):
             positions = _positions(child)
-            return _project(run(child, data_dir, guard), [positions[name] for name in columns])
+            rows = _project(
+                run(child, data_dir, guard, measurements), [positions[name] for name in columns]
+            )
+    return rows if measurement is None else measurement.measure(rows)
 
 
 def output_columns(node: PlanNode) -> list[tuple[str, ColumnType]]:

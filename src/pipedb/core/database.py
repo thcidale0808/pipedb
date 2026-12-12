@@ -18,6 +18,7 @@ from pipedb.pg.catalog import DEFAULT_SESSION, Session, Settings, VirtualTable
 from pipedb.sql import ast
 from pipedb.sql.binding import bind
 from pipedb.sql.executor import Result, output_columns, run
+from pipedb.sql.explain import Explainer
 from pipedb.sql.parser import Parser
 from pipedb.sql.planner import plan
 
@@ -109,6 +110,16 @@ class Database:
                 # reading, and on every result row, because a Sort yields rows read earlier.
                 rows = self._while_open(run(tree, self._data_dir, self._while_open))
                 return Result(None, output_columns(tree), rows)
+            case ast.Explain(query, analyze):
+                with self._operation_lock:
+                    self._check_open()
+                    explainer = Explainer(query, self._system, session)
+                if analyze:
+                    lines = explainer.analyze(self._data_dir, self._while_open)
+                else:
+                    lines = explainer.explain()
+                rows = self._while_open((line,) for line in lines)
+                return Result("EXPLAIN", Explainer.COLUMNS, rows)
             case ast.SelectFunctions(functions):
                 names = [function.name for function in functions]
                 row = tuple(map(session.call, names))
