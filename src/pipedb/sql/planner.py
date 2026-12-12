@@ -20,6 +20,9 @@ from pipedb.sql.plan import (
 
 _NUMERIC = (ColumnType.INT, ColumnType.FLOAT)
 
+# Each range comparison with its sides swapped: ``5 < a`` is ``a > 5``.
+_SWAPPED = {"=": "=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+
 
 def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:
     """Build the Query Plan for a ``SELECT``, capturing the Table's Active Parts as its Snapshot.
@@ -45,7 +48,9 @@ def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:
         _resolve(item.column, schema, used)
 
     columns = tuple(name for name in schema if name in used)
-    node: PlanNode = Scan(table, columns, tuple(catalog.active_parts(statement.table)))
+    snapshot = catalog.active_parts(statement.table)
+    parts = _prune(snapshot, statement.where, table["sort_key"][0])
+    node: PlanNode = Scan(table, columns, parts, pruned=len(snapshot) - len(parts))
     if statement.where is not None:
         node = Filter(node, statement.where)
     keys = _distinct_keys(statement.order_by)
@@ -54,6 +59,61 @@ def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:
     if statement.limit is not None:
         node = Limit(node, statement.limit)
     return Project(node, output)
+
+
+def _prune(parts: list[dict], where: ast.Expr | None, column: str) -> tuple[dict, ...]:
+    """Keep the Parts that may hold a row matching ``where``, in order.
+
+    ``column`` is the first Sort Key column, the only one whose minimum and maximum the Part
+    Stats give. A Part without stats is always kept.
+    """
+    bounds = [] if where is None else _bounds(where, column)
+
+    def may_match(part: dict) -> bool:
+        stats = part.get("stats")
+        if not stats:
+            return True
+        low, high = stats["min"][0], stats["max"][0]
+        return all(_overlaps(low, high, op, value) for op, value in bounds)
+
+    return tuple(filter(may_match, parts))
+
+
+def _bounds(where: ast.Expr, column: str) -> list[tuple[str, int | float | str | bool]]:
+    """Return the ``column op constant`` conditions that every matching row meets.
+
+    Together they are the range of ``column``. Conditions under ``OR`` or ``NOT`` give none,
+    because a row can match without meeting them.
+    """
+    match where:
+        case ast.And():
+            return [
+                bound for operand in chain_operands(where) for bound in _bounds(operand, column)
+            ]
+        case ast.Comparison(op, ast.Column(name), ast.Literal(value)) if name == column:
+            return [(op, value)] if op in _SWAPPED else []
+        case ast.Comparison(op, ast.Literal(value), ast.Column(name)) if name == column:
+            return [(_SWAPPED[op], value)] if op in _SWAPPED else []
+    return []
+
+
+def _overlaps(
+    low: int | float | str | bool,
+    high: int | float | str | bool,
+    op: str,
+    value: int | float | str | bool,
+) -> bool:
+    """True when some value from ``low`` to ``high`` may satisfy ``op value``."""
+    match op:
+        case "<":
+            return low < value
+        case "<=":
+            return low <= value
+        case ">":
+            return high > value
+        case ">=":
+            return high >= value
+    return low <= value <= high
 
 
 def _resolve(name: str, schema: dict[str, ColumnType], used: set[str]) -> ColumnType:
