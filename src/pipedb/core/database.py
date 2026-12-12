@@ -12,7 +12,14 @@ from pipedb.core.insert import _get_table, insert_from_file, insert_from_stateme
 from pipedb.core.lock import DirLock
 from pipedb.core.scan import scan_parts
 from pipedb.core.system import SystemTables
-from pipedb.errors import LockedError
+from pipedb.errors import LockedError, SqlUnsupportedError
+from pipedb.sql import ast
+from pipedb.sql.binding import bind
+from pipedb.sql.executor import Result, output_columns, run
+from pipedb.sql.parser import parse
+from pipedb.sql.planner import plan
+
+_Row = tuple[int | float | str | bool, ...]
 
 
 class Database:
@@ -71,9 +78,7 @@ class Database:
                 self._data_dir, self._system, table_name, Path(path), file_type, chunk_size
             )
 
-    def scan(
-        self, table_name: str, columns: Sequence[str] | None = None
-    ) -> Iterator[tuple[int | float | str | bool, ...]]:
+    def scan(self, table_name: str, columns: Sequence[str] | None = None) -> Iterator[_Row]:
         """Capture the Active Parts and return their rows lazily in Sort Key order."""
         with self._operation_lock:
             self._check_open()
@@ -81,16 +86,42 @@ class Database:
             snapshot = self._system.active_parts(table_name)
             rows = scan_parts(self._data_dir, table, snapshot, columns)
 
-        def rows_while_open() -> Iterator[tuple[int | float | str | bool, ...]]:
-            while True:
-                self._check_open()
-                row = next(rows, None)
-                if row is None:
-                    return
-                self._check_open()
-                yield row
+        return self._while_open(rows)
 
-        return rows_while_open()
+    def execute(self, sql: str, params: Sequence[object] = ()) -> Result:
+        """Run one SQL statement and return its Result; a SELECT reads its rows lazily."""
+        self._check_open()
+        statement = bind(parse(sql), params)
+        match statement:
+            case ast.Select():
+                with self._operation_lock:
+                    self._check_open()
+                    tree = plan(statement, self._system)
+                rows = self._while_open(run(tree, self._data_dir))
+                return Result(None, output_columns(tree), rows)
+            case ast.CreateTable(table, columns, sort_key):
+                self.create_table(table, list(columns), list(sort_key))
+                return Result("CREATE TABLE")
+            case ast.Insert(table, columns, rows):
+                values = [[literal.value for literal in row] for row in rows]
+                self.insert_from_statement(table, columns, values)
+                return Result(f"INSERT 0 {len(values)}")
+            case ast.Show():
+                raise SqlUnsupportedError("SHOW is not supported", position=0)
+            case ast.Set() | ast.SetTransaction():
+                return Result("SET")
+            case ast.Begin() | ast.Commit() | ast.Rollback():
+                return Result(type(statement).__name__.upper())
+
+    def _while_open(self, rows: Iterator[_Row]) -> Iterator[_Row]:
+        """Yield ``rows``, raising LockedError once the Database closes."""
+        while True:
+            self._check_open()
+            row = next(rows, None)
+            if row is None:
+                return
+            self._check_open()
+            yield row
 
     def _check_open(self) -> None:
         if self._closed:

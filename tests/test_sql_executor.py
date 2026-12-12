@@ -1,0 +1,335 @@
+import os
+import random
+from collections import Counter
+from enum import IntEnum
+
+import pytest
+
+import pipedb
+from pipedb.core import scan
+from pipedb.core.jsonl import JsonlFile
+from pipedb.errors import (
+    CorruptionError,
+    LockedError,
+    SchemaError,
+    SqlSyntaxError,
+    SqlUnsupportedError,
+    TableExistsError,
+    TableNotFoundError,
+    ValidationError,
+)
+
+COLUMNS = ["a", "b", "c", "d"]
+
+
+@pytest.fixture
+def db(data_dir):
+    with pipedb.open(data_dir) as db:
+        db.execute(
+            "CREATE TABLE t (a BIGINT, b TEXT, c DOUBLE PRECISION, d BOOLEAN) ORDER BY (a, b)"
+        )
+        yield db
+
+
+@pytest.fixture
+def mixed(db):
+    """Fill ``t`` with Parts of different sizes whose Sort Key ranges overlap.
+
+    Returns the rows in Sort Key order, with ties in insertion order.
+    """
+    rng = random.Random(27)
+    rows = []
+    for size in (1, 40, 7, 100, 3):
+        part = [
+            (rng.randrange(-9, 10), rng.choice("xyzé"), rng.randrange(8) / 2, rng.random() < 0.5)
+            for _ in range(size)
+        ]
+        db.insert_from_statement("t", COLUMNS, part)
+        rows += sorted(part, key=lambda row: row[:2])
+    return sorted(rows, key=lambda row: row[:2])
+
+
+@pytest.fixture
+def reads(monkeypatch):
+    """Count the column files read from each Part directory."""
+    counts = Counter()
+    read_column = scan.read_column
+
+    def record_read(path):
+        counts[path.parent.name] += 1
+        return read_column(path)
+
+    monkeypatch.setattr(scan, "read_column", record_read)
+    return counts
+
+
+def _fill(db, parts: int) -> None:
+    for start in range(0, parts * 10, 10):
+        rows = [(start + n, "x", 0.5, True) for n in range(10)]
+        db.insert_from_statement("t", COLUMNS, rows)
+
+
+# -- queries against a Python reference ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("where", "params", "expected"),
+    [
+        ("a = 3", (), lambda a, b, c, d: a == 3),
+        ("a <> 3", (), lambda a, b, c, d: a != 3),
+        ("a < 0", (), lambda a, b, c, d: a < 0),
+        ("a <= 0", (), lambda a, b, c, d: a <= 0),
+        ("c > 2", (), lambda a, b, c, d: c > 2),
+        ("c >= 1.5", (), lambda a, b, c, d: c >= 1.5),
+        ("a > c", (), lambda a, b, c, d: a > c),
+        ("b = 'é'", (), lambda a, b, c, d: b == "é"),
+        ("d", (), lambda a, b, c, d: d),
+        ("NOT d AND a > 0", (), lambda a, b, c, d: not d and a > 0),
+        ("a = 1 OR b = 'x' AND d", (), lambda a, b, c, d: a == 1 or b == "x" and d),
+        ("(a = 1 OR b = 'x') AND d", (), lambda a, b, c, d: (a == 1 or b == "x") and d),
+        ("d = (a > 0)", (), lambda a, b, c, d: d == (a > 0)),
+        ("FALSE", (), lambda a, b, c, d: False),
+        ("a >= ? AND b <> ?", (2, "x"), lambda a, b, c, d: a >= 2 and b != "x"),
+        ("b = $2 OR a = $1 OR b = $2", (4, "y"), lambda a, b, c, d: b == "y" or a == 4),
+        ("? OR c = ?", (False, 1), lambda a, b, c, d: c == 1),
+    ],
+)
+def test_where_matches_python(db, mixed, where, params, expected) -> None:
+    result = db.execute(f"SELECT * FROM t WHERE {where}", params)
+    assert list(result) == [row for row in mixed if expected(*row)]
+
+
+@pytest.mark.parametrize(
+    ("order_by", "key"),
+    [
+        ("a", lambda row: 0),
+        ("a, b", lambda row: 0),
+        ("a DESC", lambda row: -row[0]),
+        ("b", lambda row: row[1]),
+        ("c DESC, a", lambda row: (-row[2], row[0])),
+        ("d, a DESC, b", lambda row: (row[3], -row[0], row[1])),
+    ],
+)
+def test_order_by_matches_python_and_keeps_ties_in_scan_order(db, mixed, order_by, key) -> None:
+    assert list(db.execute(f"SELECT * FROM t ORDER BY {order_by}")) == sorted(mixed, key=key)
+
+
+def test_operators_compose(db, mixed) -> None:
+    result = db.execute("SELECT c, a, c FROM t WHERE d ORDER BY b DESC LIMIT 5")
+    expected = sorted((row for row in mixed if row[3]), key=lambda row: row[1], reverse=True)[:5]
+    assert list(result) == [(c, a, c) for a, _, c, _ in expected]
+
+
+@pytest.mark.parametrize("limit", [0, 1, 150, 151, 152, 10**30])
+def test_limit(db, mixed, limit) -> None:
+    assert list(db.execute(f"SELECT * FROM t LIMIT {limit}")) == mixed[:limit]
+    assert list(db.execute("SELECT * FROM t LIMIT ?", [limit])) == mixed[:limit]
+
+
+def test_long_condition_with_parameters(db, mixed) -> None:
+    where = " OR ".join(["a = ?"] * 5000)
+    assert list(db.execute(f"SELECT * FROM t WHERE {where}", [3] * 5000)) == [
+        row for row in mixed if row[0] == 3
+    ]
+
+
+# -- reading Parts ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sql", ["SELECT * FROM t LIMIT 1", "SELECT c FROM t ORDER BY a LIMIT 1"])
+def test_limit_one_reads_one_part(db, reads, sql) -> None:
+    _fill(db, 50)
+    assert len(list(db.execute(sql))) == 1
+    assert list(reads) == ["000000000001"]
+
+
+def test_limit_one_reads_one_part_when_every_part_starts_equal(db, reads) -> None:
+    for c in range(5):
+        db.insert_from_statement("t", COLUMNS, [(1, "x", c, True)])
+    assert list(db.execute("SELECT c FROM t LIMIT 1")) == [(0.0,)]
+    assert list(reads) == ["000000000001"]
+
+
+def test_parts_are_read_as_rows_are_pulled(db, reads) -> None:
+    _fill(db, 5)
+    result = db.execute("SELECT a FROM t WHERE a >= 10")
+    assert not reads
+    assert next(result) == (10,)
+    assert list(reads) == ["000000000001", "000000000002"]
+
+
+def test_limit_zero_reads_no_part(db, reads) -> None:
+    _fill(db, 2)
+    assert list(db.execute("SELECT * FROM t LIMIT 0")) == []
+    assert not reads
+
+
+def test_parts_without_stats_merge_in_order(db, data_dir, mixed) -> None:
+    db.close()
+    registry = data_dir / "_system" / "parts.jsonl"
+    records = list(JsonlFile(registry).iter_records())
+    registry.unlink()
+    for record in records:
+        if record["part_id"] in ("000000000002", "000000000004"):
+            record.pop("stats", None)
+        JsonlFile(registry).append(record)
+
+    with pipedb.open(data_dir) as reopened:
+        assert sum("stats" not in part for part in reopened._system.active_parts("t")) == 2
+        assert list(reopened.execute("SELECT * FROM t")) == mixed
+
+
+def test_select_sees_the_parts_active_when_it_started(db) -> None:
+    _fill(db, 1)
+    result = db.execute("SELECT a FROM t")
+    db.execute("INSERT INTO t (a, b, c, d) VALUES (-1, 'x', 1, TRUE)")
+    assert len(list(result)) == 10
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="needs /dev/fd to count open files")
+def test_error_while_iterating_propagates_and_leaves_no_open_file(db, data_dir) -> None:
+    _fill(db, 3)
+    (data_dir / "tables/t/parts/000000000002/a.col").write_bytes(b"broken")
+    before = os.listdir("/dev/fd")
+
+    result = db.execute("SELECT a FROM t WHERE a >= 0")
+    assert [next(result) for _ in range(10)] == [(n,) for n in range(10)]
+    with pytest.raises(CorruptionError):
+        next(result)
+
+    assert len(os.listdir("/dev/fd")) == len(before)
+    assert result.tag is None
+    db.execute("INSERT INTO t (a, b, c, d) VALUES (1, 'x', 1, TRUE)")
+
+
+# -- parameters ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("sql", "params"),
+    [
+        ("SELECT * FROM t WHERE a = ?", ()),
+        ("SELECT * FROM t WHERE a = ?", (1, 2)),
+        ("SELECT * FROM t WHERE a = $2", (1,)),
+        ("SELECT * FROM t LIMIT ?", ()),
+        ("SELECT * FROM t", (1,)),
+        ("INSERT INTO t (a, b, c, d) VALUES (?, ?, ?, ?)", (1, "x", 1.5)),
+        ("INSERT INTO t (a, b, c, d) VALUES (?, ?, ?, ?)", (1, "x", 1.5, True, 2)),
+        ("BEGIN", (1,)),
+    ],
+)
+def test_wrong_number_of_parameters(db, sql, params) -> None:
+    with pytest.raises(ValueError, match="parameters"):
+        db.execute(sql, params)
+    assert list(db.execute("SELECT * FROM t")) == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "param"),
+    [
+        ("SELECT * FROM t WHERE a = ?", "1"),
+        ("SELECT * FROM t WHERE a = ?", None),
+        ("SELECT * FROM t WHERE b = ?", b"x"),
+        ("SELECT * FROM t WHERE ?", 1),
+        ("SELECT * FROM t LIMIT ?", -1),
+        ("SELECT * FROM t LIMIT ?", 1.0),
+        ("SELECT * FROM t LIMIT ?", True),
+        ("INSERT INTO t (a, b, c, d) VALUES (?, 'x', 1, TRUE)", "1"),
+        ("INSERT INTO t (a, b, c, d) VALUES (?, 'x', 1, TRUE)", 2**63),
+    ],
+)
+def test_parameter_of_the_wrong_type(db, sql, param) -> None:
+    with pytest.raises(ValidationError) as caught:
+        db.execute(sql, [param])
+    assert caught.value.code == "VALUE_INVALID"
+
+
+def test_parameters_may_be_subclasses(db) -> None:
+    class Level(IntEnum):
+        HIGH = 3
+
+    db.execute("INSERT INTO t (a, b, c, d) VALUES (?, 'x', 1, TRUE)", [Level.HIGH])
+    assert list(db.execute("SELECT a FROM t WHERE a = ?", [Level.HIGH])) == [(3,)]
+
+
+# -- results of each statement ---------------------------------------------------------
+
+
+def test_create_insert_select(db) -> None:
+    created = db.execute('CREATE TABLE u ("Id" INT, name TEXT) ORDER BY ("Id")')
+    assert (created.tag, created.columns, list(created)) == ("CREATE TABLE", (), [])
+
+    inserted = db.execute("INSERT INTO u (name, \"Id\") VALUES ('b', 2), (?, ?)", ("a", 1))
+    assert (inserted.tag, inserted.columns, list(inserted)) == ("INSERT 0 2", (), [])
+    assert len(db._system.active_parts("u")) == 1
+
+    selected = db.execute('SELECT name, "Id", name FROM u')
+    assert selected.columns == (("name", "str"), ("Id", "int"), ("name", "str"))
+    assert selected.tag is None
+    assert next(selected) == ("a", 1, "a")
+    assert selected.tag is None
+    assert list(selected) == [("b", 2, "b")]
+    assert selected.tag == "SELECT 2"
+    assert list(selected) == []
+    assert selected.tag == "SELECT 2"
+
+
+def test_select_without_rows(db) -> None:
+    result = db.execute("SELECT d FROM t")
+    assert result.columns == (("d", "bool"),)
+    assert list(result) == []
+    assert result.tag == "SELECT 0"
+
+
+@pytest.mark.parametrize(
+    ("sql", "tag"),
+    [
+        ("BEGIN", "BEGIN"),
+        ("COMMIT;", "COMMIT"),
+        ("ROLLBACK", "ROLLBACK"),
+        ("SET extra_float_digits = 3", "SET"),
+        ("SET TRANSACTION READ ONLY", "SET"),
+    ],
+)
+def test_session_statements_do_nothing(db, data_dir, sql, tag) -> None:
+    def files():
+        return {path: path.read_bytes() for path in data_dir.rglob("*") if path.is_file()}
+
+    before = files()
+    result = db.execute(sql)
+    assert (result.tag, result.columns, list(result)) == (tag, (), [])
+    assert files() == before
+
+
+@pytest.mark.parametrize(
+    ("sql", "error"),
+    [
+        ("SELEC 1", SqlSyntaxError),
+        ("SHOW server_version", SqlUnsupportedError),
+        ("SELECT * FROM nope", TableNotFoundError),
+        ("SELECT nope FROM t", SchemaError),
+        ("SELECT a FROM t WHERE a = 'x'", ValidationError),
+        ("CREATE TABLE t (a INT) ORDER BY (a)", TableExistsError),
+        ("INSERT INTO t (a) VALUES (1)", SchemaError),
+    ],
+)
+def test_errors_are_raised_by_execute_itself(db, sql, error) -> None:
+    with pytest.raises(error):
+        db.execute(sql)
+
+
+@pytest.mark.parametrize("sql", ["SELECT * FROM t", "BEGIN"])
+def test_closed_database(db, sql) -> None:
+    db.close()
+    with pytest.raises(LockedError):
+        db.execute(sql)
+
+
+def test_select_stops_after_database_closes(db) -> None:
+    _fill(db, 1)
+    result = db.execute("SELECT a FROM t")
+    assert next(result) == (0,)
+    db.close()
+    with pytest.raises(LockedError, match="Database is closed"):
+        next(result)
+    assert result.tag is None
