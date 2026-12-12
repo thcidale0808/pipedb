@@ -9,6 +9,8 @@ from pipedb.errors import SchemaError, ValidationError
 from pipedb.sql import ast
 from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort, format_expr
 
+_Value = int | float | str | bool
+
 
 class Planner:
     """Plans one ``SELECT``, which reads exactly one Table.
@@ -42,7 +44,8 @@ class Planner:
 
         # Every column the Query uses is known only after the checks above.
         columns = tuple(name for name in self._schema if name in self._used)
-        node: PlanNode = Scan(self._table, columns, self._parts)
+        parts = PartPruner(select.where, self._table["sort_key"][0]).prune(self._parts)
+        node: PlanNode = Scan(self._table, columns, parts, pruned=len(self._parts) - len(parts))
         if select.where is not None:
             node = Filter(node, select.where)
         keys = self._sort_keys()
@@ -108,6 +111,61 @@ class Planner:
         if left is None or right is None or left is right:
             return True
         return left in self._NUMERIC and right in self._NUMERIC
+
+
+class PartPruner:
+    """Drops the Parts whose Part Stats show that no row can match a ``WHERE`` clause.
+
+    ``column`` is the first Sort Key column, the only one whose minimum and maximum the Part
+    Stats give.
+    """
+
+    # Each range comparison with its sides swapped: ``5 < a`` is ``a > 5``.
+    _SWAPPED = {"=": "=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+
+    def __init__(self, where: ast.Expr | None, column: str) -> None:
+        self._column = column
+        self._bounds = [] if where is None else self._bounds_of(where)
+
+    def prune(self, parts: tuple[dict, ...]) -> tuple[dict, ...]:
+        """Return the Parts that may hold a matching row, in order."""
+        return tuple(part for part in parts if self._may_match(part))
+
+    def _bounds_of(self, expr: ast.Expr) -> list[tuple[str, _Value]]:
+        """Return the ``column op constant`` conditions that every matching row meets.
+
+        Together they are the range of the column. Conditions under ``OR`` or ``NOT`` give
+        none, because a row can match without meeting them.
+        """
+        match expr:
+            case ast.And():
+                return [bound for operand in expr.operands() for bound in self._bounds_of(operand)]
+            case ast.Comparison(op, ast.Column(self._column), ast.Literal(value)):
+                return [(op, value)] if op in self._SWAPPED else []
+            case ast.Comparison(op, ast.Literal(value), ast.Column(self._column)):
+                return [(self._SWAPPED[op], value)] if op in self._SWAPPED else []
+        return []
+
+    def _may_match(self, part: dict) -> bool:
+        stats = part.get("stats")
+        if not stats:
+            return True
+        low, high = stats["min"][0], stats["max"][0]
+        return all(self._overlaps(low, high, op, value) for op, value in self._bounds)
+
+    @staticmethod
+    def _overlaps(low: _Value, high: _Value, op: str, value: _Value) -> bool:
+        """True when some value from ``low`` to ``high`` may satisfy ``op value``."""
+        match op:
+            case "<":
+                return low < value
+            case "<=":
+                return low <= value
+            case ">":
+                return high > value
+            case ">=":
+                return high >= value
+        return low <= value <= high
 
 
 def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:
