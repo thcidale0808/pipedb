@@ -12,10 +12,11 @@ from typing import Any, Self
 from pipedb.core.database import Database
 from pipedb.core.types import ColumnType
 from pipedb.errors import LockedError, PipeDBError, ValidationError
+from pipedb.pg.catalog import VirtualTable
 from pipedb.sql import ast
 from pipedb.sql.binding import bind
 from pipedb.sql.executor import Result, Row
-from pipedb.sql.parser import parse
+from pipedb.sql.parser import Parser
 
 apilevel = "2.0"
 threadsafety = 2  # threads may share a Connection, but not a Cursor
@@ -261,9 +262,13 @@ class Cursor:
         database = self._open_database()
         self._reset()
         with _WrapErrors(self.connection):
-            statement = parse(operation)
+            parser = Parser(operation)
+            start = parser.current.pos
+            statement = parser.parse_statement()
         if not isinstance(statement, ast.Insert):
             raise ProgrammingError("executemany() can only run INSERT")
+        with _WrapErrors(self.connection):
+            VirtualTable.reject_write("INSERT", statement.schema, statement.table, start)
         values = []
         for parameters in seq_of_parameters:  # its own errors are the caller's, so not wrapped
             self._check_parameters(parameters)

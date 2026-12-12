@@ -8,12 +8,14 @@ from pipedb.sql.ast import (
     Commit,
     Comparison,
     CreateTable,
+    Function,
     Insert,
     Literal,
     OrderItem,
     Param,
     Rollback,
     Select,
+    SelectFunctions,
     Set,
     SetTransaction,
     Show,
@@ -225,6 +227,16 @@ def test_comments_and_whitespace_around_statement() -> None:
         ("BEGIN ISOLATION LEVEL READ", 22),
         ("SELECT * FROM t WHERE a = 1 = 2", 28),
         ("SELECT a, FROM t", 10),
+        ("SELECT * FROM a.", 16),
+        ("CREATE TABLE t (id INT, current_user TEXT) ORDER BY (id)", 24),
+        ("CREATE TABLE t (a INT) ORDER BY (session_user)", 33),
+        ("CREATE TABLE current_catalog (a INT) ORDER BY (a)", 13),
+        ("INSERT INTO t (id, current_schema) VALUES (1, 'x')", 19),
+        ("SELECT * FROM current_user", 14),
+        ("SELECT version(),", 17),
+        ("SELECT version(1)", 15),
+        ("SELECT current_user()", 19),
+        ("SELECT current_user.version()", 19),
         ("", 0),
         ("hello", 0),
     ],
@@ -234,6 +246,38 @@ def test_syntax_errors_carry_position(sql: str, position: int) -> None:
         parse(sql)
     assert caught.value.code == "SQL_SYNTAX"
     assert caught.value.position == position
+
+
+# -- schemas and functions -------------------------------------------------------------
+
+
+def test_table_names_may_have_a_schema() -> None:
+    assert parse('SELECT a FROM Public."T"') == Select("T", ("a",), schema="public")
+    assert parse("INSERT INTO s.t (a) VALUES (1)") == Insert(
+        "t", ("a",), ((Literal(1),),), schema="s"
+    )
+
+
+def test_create_table_accepts_the_public_schema() -> None:
+    assert parse("CREATE TABLE public.t (a INT) ORDER BY (a)") == CreateTable(
+        "t", (("a", "int"),), ("a",), schema="public"
+    )
+
+
+def test_functions() -> None:
+    sql = "SELECT version(), pg_catalog.current_database(), CURRENT_USER, current_schema"
+    assert parse(sql) == SelectFunctions(
+        tuple(map(Function, ("version", "current_database", "current_user", "current_schema")))
+    )
+    assert parse("SELECT a FROM t WHERE a = current_schema()").where == Comparison(
+        "=", Column("a"), Function("current_schema")
+    )
+
+
+def test_function_names_can_still_name_columns() -> None:
+    assert parse('SELECT version, "current_user" FROM t') == Select(
+        "t", ("version", "current_user")
+    )
 
 
 # -- unsupported syntax ----------------------------------------------------------------
@@ -325,6 +369,18 @@ def test_syntax_errors_carry_position(sql: str, position: int) -> None:
         ("SELECT a + 1 FROM t", 9),
         ("SELECT a = 1 FROM t", 9),
         ("SELECT *, a FROM t", 8),
+        ("SELECT * FROM a.b.c", 17),
+        ("SELECT version() FROM t", 17),
+        ("SELECT version() LIMIT 1", 17),
+        ("SELECT version() AS v", 17),
+        ("SELECT version() = 'x'", 17),
+        ("SELECT version(), a", 18),
+        ("SELECT a, version() FROM t", 10),
+        ("SELECT * FROM t ORDER BY current_user", 25),
+        ("INSERT INTO t (a) VALUES (current_user)", 26),
+        ("INSERT INTO a.b.c (a) VALUES (1)", 15),
+        ("CREATE TABLE s.t (a INT) ORDER BY (a)", 13),
+        ("CREATE TABLE pg_catalog.pg_type (a INT) ORDER BY (a)", 13),
     ],
 )
 def test_unsupported_syntax(sql: str, position: int) -> None:

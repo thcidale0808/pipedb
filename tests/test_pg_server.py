@@ -155,6 +155,49 @@ def test_startup_trusts_any_user_and_reports_parameters(connect):
     assert parameters["client_encoding"] == "UTF8"
 
 
+def test_startup_parameters_match_show(connect):
+    client = connect(start=False)
+    _, *statuses = client.start()
+    for status in statuses:
+        _, row, complete = client.query(f"SHOW {status.name}")
+        assert row == DataRow((status.value.encode(),))
+        assert complete == CommandComplete("SHOW")
+
+
+@pytest.mark.parametrize(
+    ("parameters", "database"),
+    [((("user", "ann"), ("database", "mydb")), "mydb"), ((("user", "ann"),), "ann")],
+)
+def test_catalog_repeats_the_names_the_client_connected_with(connect, parameters, database):
+    client = connect(start=False)
+    client.start(StartupMessage(parameters))
+    client.query(CREATE)
+    name = database.encode()
+
+    _, row, _ = client.query("SELECT current_database(), current_user")
+    assert row == DataRow((name, b"ann"))
+    _, row, _ = client.query(f"SELECT datname FROM pg_database WHERE datname = '{database}'")
+    assert row == DataRow((name,))
+    _, row, _ = client.query(
+        f"SELECT table_name FROM information_schema.tables WHERE table_catalog = '{database}'"
+    )
+    assert row == DataRow((b"t",))
+
+
+def test_catalog_queries_send_null(connect):
+    client = connect()
+    client.query(CREATE)
+    _, *rows, _ = client.query(
+        "SELECT column_name, numeric_precision FROM information_schema.columns"
+    )
+    assert rows == [
+        DataRow((b"a", b"64")),
+        DataRow((b"b", None)),
+        DataRow((b"c", b"53")),
+        DataRow((b"d", None)),
+    ]
+
+
 def test_encryption_requests_are_refused_then_startup_continues(connect):
     client = connect(start=False)
     for request in (GSSENCRequest(), SSLRequest()):
@@ -303,7 +346,7 @@ def test_error_while_reading_rows_follows_the_rows_already_sent(connect, db, dat
 
 @pytest.mark.parametrize("exception", [OSError, ValueError, ConnectionError])
 def test_unexpected_exception_is_logged_and_hidden(connect, db, monkeypatch, caplog, exception):
-    def fail(sql):
+    def fail(sql, **options):
         raise exception("secret detail")
 
     client = connect()
@@ -480,10 +523,10 @@ def test_closing_the_server_lets_a_statement_finish_but_starts_no_other(db, monk
     entered, release = threading.Event(), threading.Event()
     execute = db.execute
 
-    def slow_execute(sql):
+    def slow_execute(sql, **options):
         entered.set()
         assert release.wait(10)
-        return execute(sql)
+        return execute(sql, **options)
 
     db.execute(CREATE)
     monkeypatch.setattr(db, "execute", slow_execute)

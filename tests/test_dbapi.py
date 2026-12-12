@@ -239,6 +239,17 @@ def test_executemany_does_not_wrap_errors_of_the_callers_iterator(cursor, error)
     assert cursor.fetchall() == []
 
 
+def test_executemany_resolves_the_schema_of_the_table(cursor):
+    cursor.execute("CREATE TABLE tables (a BIGINT) ORDER BY (a)")
+    with pytest.raises(dbapi.NotSupportedError):
+        cursor.executemany("INSERT INTO information_schema.tables (a) VALUES (?)", [(1,)])
+    with pytest.raises(dbapi.ProgrammingError):
+        cursor.executemany("INSERT INTO nope.tables (a) VALUES (?)", [(1,)])
+    cursor.executemany("INSERT INTO public.tables (a) VALUES (?)", [(2,)])
+    cursor.execute("SELECT a FROM tables")
+    assert cursor.fetchall() == [(2,)]
+
+
 def test_executemany_rejects_other_statements(filled):
     with pytest.raises(dbapi.ProgrammingError, match="INSERT"):
         filled.executemany("SELECT a FROM t WHERE a = ?", [(1,)])

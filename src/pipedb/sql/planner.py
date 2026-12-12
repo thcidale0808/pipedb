@@ -6,14 +6,24 @@ from pipedb.core.insert import _get_table
 from pipedb.core.system import SystemTables
 from pipedb.core.types import ColumnType
 from pipedb.errors import SchemaError, ValidationError
+from pipedb.pg.catalog import DEFAULT_SESSION, Session, VirtualTable
 from pipedb.sql import ast
-from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort, format_expr
+from pipedb.sql.plan import (
+    Filter,
+    Limit,
+    PlanNode,
+    Project,
+    Scan,
+    Sort,
+    VirtualScan,
+    format_expr,
+)
 
 _Value = int | float | str | bool
 
 
 class Planner:
-    """Plans one ``SELECT``, which reads exactly one Table.
+    """Plans one ``SELECT``, which reads exactly one Table or virtual table.
 
     The parser rejects joins and several tables in ``FROM`` with ``SqlUnsupportedError``, so
     they never reach the planner.
@@ -24,11 +34,20 @@ class Planner:
 
     _NUMERIC = (ColumnType.INT, ColumnType.FLOAT)
 
-    def __init__(self, select: ast.Select, catalog: SystemTables) -> None:
+    def __init__(self, select: ast.Select, catalog: SystemTables, session: Session) -> None:
         self._select = select
-        self._table = _get_table(catalog, select.table)
-        self._parts = tuple(catalog.active_parts(select.table))
-        self._schema = {name: ColumnType(type_name) for name, type_name in self._table["columns"]}
+        self._catalog = catalog
+        self._session = session
+        self._virtual = VirtualTable.find(select.schema, select.table)
+        self._schema: dict[str, ColumnType]
+        self._sort_key: list[str]
+        if self._virtual is None:
+            self._table = _get_table(catalog, select.table)
+            self._schema = {name: ColumnType(kind) for name, kind in self._table["columns"]}
+            self._sort_key = self._table["sort_key"]
+        else:
+            self._schema = dict(self._virtual.columns)
+            self._sort_key = []  # its rows come in no promised order
         self._used: set[str] = set()
 
     def plan(self) -> PlanNode:
@@ -44,8 +63,7 @@ class Planner:
 
         # Every column the Query uses is known only after the checks above.
         columns = tuple(name for name in self._schema if name in self._used)
-        parts = PartPruner(select.where, self._table["sort_key"][0]).prune(self._parts)
-        node: PlanNode = Scan(self._table, columns, parts, pruned=len(self._parts) - len(parts))
+        node: PlanNode = self._scan(columns)
         if select.where is not None:
             node = Filter(node, select.where)
         keys = self._sort_keys()
@@ -54,6 +72,16 @@ class Planner:
         if select.limit is not None:
             node = Limit(node, select.limit)
         return Project(node, output)
+
+    def _scan(self, columns: tuple[str, ...]) -> Scan | VirtualScan:
+        """Build the leaf that reads ``columns``, with the Snapshot or the rows it yields."""
+        if self._virtual is not None:
+            typed = tuple((name, self._schema[name]) for name in columns)
+            rows = self._virtual.rows(self._catalog.committed_tables(), columns, self._session)
+            return VirtualScan(self._virtual.schema, self._virtual.name, typed, rows)
+        snapshot = tuple(self._catalog.active_parts(self._select.table))
+        parts = PartPruner(self._select.where, self._sort_key[0]).prune(snapshot)
+        return Scan(self._table, columns, parts, pruned=len(snapshot) - len(parts))
 
     # -- sorting -----------------------------------------------------------------------
 
@@ -67,7 +95,7 @@ class Planner:
     def _scan_yields(self, keys: tuple[ast.OrderItem, ...]) -> bool:
         """True when ``keys`` is a prefix of the Sort Key, which is always ascending."""
         return not any(key.descending for key in keys) and (
-            [key.column for key in keys] == self._table["sort_key"][: len(keys)]
+            [key.column for key in keys] == self._sort_key[: len(keys)]
         )
 
     # -- names and types ---------------------------------------------------------------
@@ -86,6 +114,8 @@ class Planner:
                 return ColumnType(type(value).__name__)
             case ast.Column(name):
                 return self._resolve(name)
+            case ast.Function():
+                return ColumnType.STR
             case ast.Param():
                 return None
             case ast.Comparison(op, left, right):
@@ -196,7 +226,9 @@ class _Range:
         return low[0] < high[0] or (low[0] == high[0] and not low[1] and not high[1])
 
 
-def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:
+def plan(
+    statement: ast.Statement, catalog: SystemTables, session: Session = DEFAULT_SESSION
+) -> PlanNode:
     """Build the Query Plan for a ``SELECT``, capturing the Table's Active Parts as its Snapshot.
 
     The caller must hold the Database's operation lock. Only a ``Select`` has a plan; any
@@ -204,4 +236,4 @@ def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:
     """
     if not isinstance(statement, ast.Select):
         raise TypeError(f"{type(statement).__name__} statements have no Query Plan")
-    return Planner(statement, catalog).plan()
+    return Planner(statement, catalog, session).plan()

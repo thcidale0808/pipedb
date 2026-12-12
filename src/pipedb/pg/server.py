@@ -18,6 +18,7 @@ from time import monotonic
 
 from pipedb.core.interface import Database
 from pipedb.errors import LockedError, PipeDBError, SqlSyntaxError, SqlUnsupportedError
+from pipedb.pg.catalog import USER_NAME, Session, Settings
 from pipedb.pg.messages import (
     PROTOCOL_VERSION,
     AuthenticationOk,
@@ -49,17 +50,18 @@ from pipedb.sql.parser import parse
 HOST = "127.0.0.1"
 DEFAULT_PORT = 5432
 
-# Clients read the leading number to decide which Postgres features they can use.
-SERVER_VERSION = "16.0 (pipedb)"
-
-PARAMETERS = (
-    ("server_version", SERVER_VERSION),
-    ("server_encoding", "UTF8"),
-    ("client_encoding", "UTF8"),
-    ("DateStyle", "ISO, MDY"),
-    ("TimeZone", "UTC"),
-    ("integer_datetimes", "on"),
-    ("standard_conforming_strings", "on"),
+# The settings a client is told when it connects; SHOW gives the same values.
+PARAMETERS = tuple(
+    (name, Settings.VALUES[name])
+    for name in (
+        "server_version",
+        "server_encoding",
+        "client_encoding",
+        "DateStyle",
+        "TimeZone",
+        "integer_datetimes",
+        "standard_conforming_strings",
+    )
 )
 
 # pipedb codes to Postgres SQLSTATEs. SCHEMA_INVALID and VALUE_INVALID each cover several
@@ -199,7 +201,9 @@ class TextFormat:
     """The Postgres text format for values."""
 
     @staticmethod
-    def encode(value: int | float | str | bool) -> bytes:
+    def encode(value: int | float | str | bool | None) -> bytes | None:
+        if value is None:
+            return None  # DataRow sends it as NULL
         if isinstance(value, bool):
             return b"t" if value else b"f"
         if isinstance(value, float):
@@ -257,7 +261,11 @@ class _Connection(BaseRequestHandler):
                 ErrorResponse.of(TOO_MANY_CONNECTIONS, "Too many connections", "FATAL")
             )
             return False
-        encoding = dict(message.parameters).get("client_encoding", "UTF8")
+        names = dict(message.parameters)
+        user = names.get("user") or USER_NAME
+        # As in Postgres, the database name defaults to the user name.
+        self._session = Session(names.get("database") or user, user)
+        encoding = names.get("client_encoding", "UTF8")
         if not self._is_utf8(encoding):
             self._send_fatal(
                 ErrorResponse.of(FEATURE_NOT_SUPPORTED, self._encoding_message(encoding), "FATAL")
@@ -324,7 +332,7 @@ class _Connection(BaseRequestHandler):
             if self._is_empty(sql):
                 self._send(EmptyQueryResponse())
                 return
-            result = self.server.db.execute(sql)
+            result = self.server.db.execute(sql, session=self._session)
             if result.tag == "SET":
                 self._check_encoding(sql)
             if result.columns:

@@ -5,6 +5,7 @@ from os import PathLike
 from types import TracebackType
 from typing import Protocol, Self
 
+from pipedb.pg.catalog import DEFAULT_SESSION, Session
 from pipedb.sql.executor import Result
 
 
@@ -47,7 +48,9 @@ class Database(Protocol):
         """
         ...
 
-    def execute(self, sql: str, params: Sequence[object] = ()) -> Result:
+    def execute(
+        self, sql: str, params: Sequence[object] = (), session: Session = DEFAULT_SESSION
+    ) -> Result:
         """Run one SQL statement, with params replacing its ``?`` or ``$n`` parameters.
 
         CREATE TABLE and INSERT finish before this returns. A SELECT captures the Active Parts
@@ -55,6 +58,14 @@ class Database(Protocol):
         BEGIN, COMMIT, ROLLBACK and SET do nothing: every INSERT commits at once, so ROLLBACK
         cannot undo it. Missing or extra params raise ParameterCountError,
         which is also a ValueError.
+
+        The Postgres tables in ``pg_catalog`` and ``information_schema`` describe the Tables.
+        They are read-only, and the only ones whose rows can hold None, for NULL. SHOW gives a
+        setting's fixed value; SET does not change it. ``session`` has the database and user names
+        that these report.
+
+        An unqualified name that a ``pg_catalog`` table has, such as ``pg_type``, means that table.
+        A Table of the same name needs its schema: ``public.pg_type``.
         """
         ...
 
