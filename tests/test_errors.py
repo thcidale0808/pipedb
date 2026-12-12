@@ -68,3 +68,13 @@ def test_sql_syntax_error_carries_position() -> None:
     assert error.code == "SQL_SYNTAX"
     assert error.position == 7
     assert str(error) == "[SQL_SYNTAX] unexpected character '#' at position 7"
+
+
+def test_sql_unsupported_error_carries_code_and_position() -> None:
+    from pipedb.errors import SqlUnsupportedError
+
+    error = SqlUnsupportedError("JOIN is not supported", position=16)
+    assert isinstance(error, PipeDBError)
+    assert error.code == "SQL_UNSUPPORTED"
+    assert error.position == 16
+    assert str(error) == "[SQL_UNSUPPORTED] JOIN is not supported at position 16"
