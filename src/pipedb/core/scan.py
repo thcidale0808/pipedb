@@ -1,6 +1,6 @@
 """Read a Snapshot of Parts in Sort Key order."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from heapq import heapify, heappop, heapreplace
 from pathlib import Path
 
@@ -11,12 +11,17 @@ _Row = tuple[int | float | str | bool, ...]
 
 
 def scan_parts(
-    data_dir: Path, table: dict, snapshot: Sequence[dict], columns: Sequence[str] | None
+    data_dir: Path,
+    table: dict,
+    snapshot: Sequence[dict],
+    columns: Sequence[str] | None,
+    on_read: Callable[[int], None] | None = None,
 ) -> Iterator[_Row]:
     """Validate the projection immediately and defer reading the Snapshot.
 
     A Part is read whole, but only once the merge reaches its first row. A Part without stats
-    is read before the first row, because its first Sort Key is unknown.
+    is read before the first row, because its first Sort Key is unknown. ``on_read`` is called
+    after each Part is read, with the size in bytes of the column files read from it.
     """
     schema = [name for name, _ in table["columns"]]
     projection = tuple(schema if columns is None else columns)
@@ -33,7 +38,7 @@ def scan_parts(
     parts = [
         (
             tuple(part["stats"]["min"]) if part.get("stats") else None,
-            _read_rows(data_dir / part["path"], needed, part["row_count"]),
+            _read_rows(data_dir / part["path"], needed, part["row_count"], on_read),
         )
         for part in snapshot
     ]
@@ -75,7 +80,12 @@ def _merge_parts(parts: list[tuple[_Row | None, Iterator[_Row]]], key_width: int
         yield from parts[index][1]
 
 
-def _read_rows(path: Path, columns: tuple[str, ...], row_count: int) -> Iterator[_Row]:
+def _read_rows(
+    path: Path,
+    columns: tuple[str, ...],
+    row_count: int,
+    on_read: Callable[[int], None] | None,
+) -> Iterator[_Row]:
     values = []
     for name in columns:
         column_path = path / f"{name}.col"
@@ -87,4 +97,6 @@ def _read_rows(path: Path, columns: tuple[str, ...], row_count: int) -> Iterator
         if len(column) != row_count:
             raise CorruptionError(f"Column row count does not match the Part in {column_path}")
         values.append(column)
+    if on_read is not None:
+        on_read(sum((path / f"{name}.col").stat().st_size for name in columns))
     yield from zip(*values, strict=True)

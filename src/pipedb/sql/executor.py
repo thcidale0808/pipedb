@@ -5,8 +5,10 @@ from __future__ import annotations
 import operator
 import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
+from time import perf_counter
 from typing import Self
 
 from pipedb.core.scan import scan_parts
@@ -59,25 +61,77 @@ class Result:
         return row
 
 
-def run(node: PlanNode, data_dir: Path) -> Iterator[Row]:
+@dataclass(slots=True)
+class Measurement:
+    """What one Operator did while its plan ran.
+
+    ``seconds`` includes the time of the Operator's child. ``parts_read`` and ``bytes_read``
+    are ``None`` unless the Operator is a Scan.
+    """
+
+    rows: int = 0
+    seconds: float = 0.0
+    parts_read: int | None = None
+    bytes_read: int | None = None
+
+    def add_part(self, size: int) -> None:
+        self.parts_read += 1
+        self.bytes_read += size
+
+    def measure(self, rows: Iterator[Row]) -> Iterator[Row]:
+        """Yield ``rows``, counting them and the time spent waiting for each."""
+        while True:
+            started = perf_counter()
+            row = next(rows, None)
+            self.seconds += perf_counter() - started
+            if row is None:
+                return
+            self.rows += 1
+            yield row
+
+
+def run(
+    node: PlanNode, data_dir: Path, measurements: list[Measurement] | None = None
+) -> Iterator[Row]:
     """Return the rows of a Query Plan without parameters.
 
     No Part is read before the first row is pulled, and each Operator pulls only the rows it
     needs. The Scan holds its own Snapshot, so the caller needs no lock.
+
+    With ``measurements``, append one ``Measurement`` per Operator, from the root to the Scan.
+    They fill in as rows are pulled.
     """
+    if measurements is None:
+        return _run(node, data_dir, None, None)
+    measurement = Measurement()
+    measurements.append(measurement)
+    return measurement.measure(_run(node, data_dir, measurements, measurement))
+
+
+def _run(
+    node: PlanNode,
+    data_dir: Path,
+    measurements: list[Measurement] | None,
+    measurement: Measurement | None,
+) -> Iterator[Row]:
     match node:
         case Scan(table, columns, parts):
-            return scan_parts(data_dir, table, parts, columns)
+            if measurement is None:
+                return scan_parts(data_dir, table, parts, columns)
+            measurement.parts_read = measurement.bytes_read = 0
+            return scan_parts(data_dir, table, parts, columns, measurement.add_part)
         case Filter(child, expr):
-            return filter(_compile(expr, _positions(child)), run(child, data_dir))
+            return filter(_compile(expr, _positions(child)), run(child, data_dir, measurements))
         case Sort(child, keys):
-            return _sort(run(child, data_dir), keys, _positions(child))
+            return _sort(run(child, data_dir, measurements), keys, _positions(child))
         case Limit(child, count):
             # islice rejects a stop above sys.maxsize, which no row count can reach.
-            return islice(run(child, data_dir), min(count, sys.maxsize))
+            return islice(run(child, data_dir, measurements), min(count, sys.maxsize))
         case Project(child, columns):
             positions = _positions(child)
-            return _project(run(child, data_dir), [positions[name] for name in columns])
+            return _project(
+                run(child, data_dir, measurements), [positions[name] for name in columns]
+            )
 
 
 def output_columns(node: PlanNode) -> list[tuple[str, ColumnType]]:

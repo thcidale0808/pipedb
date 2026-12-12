@@ -98,6 +98,14 @@ class Select:
 
 
 @dataclass(frozen=True, slots=True)
+class Explain:
+    """``EXPLAIN [ANALYZE] query``; ``analyze`` also runs the query."""
+
+    query: Select
+    analyze: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class CreateTable:
     """``CREATE TABLE name (col TYPE, ...) ORDER BY (cols)``; types are pipedb type names."""
 
@@ -166,4 +174,15 @@ class Rollback:
     pass
 
 
-Statement = Select | CreateTable | Insert | Set | SetTransaction | Show | Begin | Commit | Rollback
+Statement = (
+    Select
+    | Explain
+    | CreateTable
+    | Insert
+    | Set
+    | SetTransaction
+    | Show
+    | Begin
+    | Commit
+    | Rollback
+)
