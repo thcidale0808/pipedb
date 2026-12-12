@@ -6,16 +6,19 @@ Expression grammar, lowest precedence first::
     and_expr   := not_expr ("AND" not_expr)*
     not_expr   := "NOT" not_expr | comparison
     comparison := operand [("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") operand]
-    operand    := literal | column | param | "-" number | "(" expr ")"
+    operand    := literal | column | param | ("-" | "+") number | "(" expr ")"
 """
 
 from __future__ import annotations
 
 from pipedb.errors import SqlSyntaxError
 from pipedb.sql import ast
-from pipedb.sql.lexer import Token, TokenKind, tokenize
+from pipedb.sql.lexer import NON_RESERVED_KEYWORDS, Token, TokenKind, tokenize
 
 COMPARISON_OPS = {"=": "=", "<>": "<>", "!=": "<>", "<": "<", "<=": "<=", ">": ">", ">=": ">="}
+
+# Each level of parentheses uses about five Python frames, and the default limit is 1000.
+MAX_DEPTH = 100
 
 
 class Parser:
@@ -24,6 +27,7 @@ class Parser:
     def __init__(self, sql: str) -> None:
         self.tokens = tokenize(sql)
         self.index = 0
+        self._depth = 0
         self._param_style: str | None = None
         self._next_qmark = 1
 
@@ -49,6 +53,15 @@ class Parser:
         token = self.current if token is None else token
         return SqlSyntaxError(f"{message}, found {describe(token)}", position=token.pos)
 
+    def enter(self) -> None:
+        """Count one more level of nesting at the current token; pair with ``leave``."""
+        if self._depth == MAX_DEPTH:
+            raise SqlSyntaxError("expression is nested too deeply", position=self.current.pos)
+        self._depth += 1
+
+    def leave(self) -> None:
+        self._depth -= 1
+
     def expect_end(self) -> None:
         if self.current.kind is not TokenKind.EOF:
             raise self.error("expected end of input")
@@ -71,8 +84,11 @@ class Parser:
 
     def parse_not(self) -> ast.Expr:
         if self.at_keyword("NOT"):
+            self.enter()
             self.advance()
-            return ast.Not(self.parse_not())
+            operand = self.parse_not()
+            self.leave()
+            return ast.Not(operand)
         return self.parse_comparison()
 
     def parse_comparison(self) -> ast.Expr:
@@ -93,22 +109,27 @@ class Parser:
         if token.kind is TokenKind.IDENT:
             self.advance()
             return ast.Column(token.value)
+        if self.at_keyword(*NON_RESERVED_KEYWORDS):
+            self.advance()
+            return ast.Column(token.value.lower())
         if token.kind is TokenKind.PARAM:
             self.advance()
             return ast.Param(self._param_index(token))
-        if self.at_op("-"):
+        if self.at_op("-", "+"):
             self.advance()
             number = self.current
             if number.kind is not TokenKind.NUMBER:
-                raise self.error("expected a number after '-'")
+                raise self.error(f"expected a number after {token.value!r}")
             self.advance()
-            return ast.Literal(-number.value)
+            return ast.Literal(-number.value if token.value == "-" else number.value)
         if self.at_op("("):
+            self.enter()
             self.advance()
             expr = self.parse_expr()
             if not self.at_op(")"):
                 raise self.error("expected ')'")
             self.advance()
+            self.leave()
             return expr
         raise self.error("expected an expression")
 

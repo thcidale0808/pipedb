@@ -8,11 +8,22 @@ from typing import Literal as _Literal
 ComparisonOp = _Literal["=", "<>", "<", "<=", ">", ">="]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class Literal:
-    """A constant: an int, float, str or bool."""
+    """A constant: an int, float, str or bool.
+
+    Equality includes the type, because Python treats ``1``, ``1.0`` and ``True`` as equal.
+    """
 
     value: int | float | str | bool
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Literal):
+            return NotImplemented
+        return type(self.value) is type(other.value) and self.value == other.value
+
+    def __hash__(self) -> int:
+        return hash((type(self.value), self.value))
 
 
 @dataclass(frozen=True, slots=True)

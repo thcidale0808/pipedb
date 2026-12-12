@@ -94,6 +94,25 @@ def test_comments_are_skipped() -> None:
     assert kinds_values(sql) == [(TokenKind.IDENT, "a"), (TokenKind.IDENT, "b")]
 
 
+@pytest.mark.parametrize("newline", ["\n", "\r", "\r\n"])
+def test_line_comment_ends_at_any_newline(newline: str) -> None:
+    sql = f"a -- comment{newline}b"
+    assert kinds_values(sql) == [(TokenKind.IDENT, "a"), (TokenKind.IDENT, "b")]
+
+
+def test_block_comments_nest() -> None:
+    sql = "a /* x /* y */ z */ b /*/ c */"
+    assert kinds_values(sql) == [(TokenKind.IDENT, "a"), (TokenKind.IDENT, "b")]
+
+
+def test_quoted_identifiers_may_be_non_ascii() -> None:
+    assert kinds_values('"pre\u00e7o"') == [(TokenKind.IDENT, "pre\u00e7o")]
+
+
+def test_largest_parameter_number() -> None:
+    assert kinds_values("$65535") == [(TokenKind.PARAM, 65535)]
+
+
 def test_positions_and_eof() -> None:
     tokens = tokenize("  a = 'x'")
     assert tokens == [
@@ -117,6 +136,16 @@ def test_positions_and_eof() -> None:
         ("12abc", 0, "invalid number"),
         ("1.2.3", 0, "invalid number"),
         ('""', 0, "zero-length"),
+        ("a /* x /* y */", 2, "unterminated comment"),
+        ("a = 1\u00b2", 5, "unexpected character"),
+        ("a = $\u00b2", 4, "expected a number after '$'"),
+        ("a = \u0661", 4, "unexpected character"),
+        ("\u017felect", 0, "unexpected character"),
+        ("\u212a", 0, "unexpected character"),
+        ("a = " + "9" * 5000, 4, "number is too large"),
+        ("a = $" + "9" * 5000, 4, "parameter number is too large"),
+        ("a = $65536", 4, "parameter number is too large"),
+        ("a < 1e999", 4, "out of range"),
     ],
 )
 def test_errors_carry_position(sql: str, position: int, fragment: str) -> None:

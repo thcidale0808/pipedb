@@ -2,7 +2,8 @@ import pytest
 
 from pipedb.errors import SqlSyntaxError
 from pipedb.sql.ast import And, Column, Comparison, Literal, Not, Or, Param
-from pipedb.sql.parser import parse_expression
+from pipedb.sql.lexer import NON_RESERVED_KEYWORDS
+from pipedb.sql.parser import MAX_DEPTH, parse_expression
 
 a, b, c = Column("a"), Column("b"), Column("c")
 
@@ -33,6 +34,33 @@ def test_literals() -> None:
     assert parse_expression("a = TRUE") == eq(a, True)
     assert parse_expression("a > -3") == Comparison(">", a, Literal(-3))
     assert parse_expression("a > - 2.5") == Comparison(">", a, Literal(-2.5))
+    assert parse_expression("a = +5") == eq(a, 5)
+
+
+def test_literal_equality_includes_the_type() -> None:
+    assert len({Literal(1), Literal(1.0), Literal(True)}) == 3
+    assert Literal(1) != Literal(True)
+    assert Literal(1) == Literal(1)
+    assert Literal("1") != Column("1")
+
+
+@pytest.mark.parametrize("name", sorted(NON_RESERVED_KEYWORDS))
+def test_non_reserved_keywords_are_column_names(name: str) -> None:
+    assert parse_expression(f"{name} = 1") == eq(Column(name.lower()), 1)
+
+
+@pytest.mark.parametrize(
+    ("prefix", "suffix", "width"), [("(", ")", 1), ("NOT ", "", 4)], ids=["parens", "not"]
+)
+def test_nesting_is_limited(prefix: str, suffix: str, width: int) -> None:
+    parse_expression(prefix * MAX_DEPTH + "a" + suffix * MAX_DEPTH)
+    with pytest.raises(SqlSyntaxError, match="nested too deeply") as caught:
+        parse_expression(prefix * 250 + "a" + suffix * 250)
+    assert caught.value.position == MAX_DEPTH * width
+
+
+def test_nesting_limit_counts_depth_not_total_parentheses() -> None:
+    parse_expression(" AND ".join(["(NOT a)"] * (MAX_DEPTH + 1)))
 
 
 def test_column_on_both_sides_and_literal_on_left() -> None:
@@ -89,6 +117,8 @@ def test_dollar_parameters_keep_their_number() -> None:
         ("a = 1 b", 6),
         ("a < b < c", 6),
         ("a = - b", 6),
+        ("a = + b", 6),
+        ("order = 1", 0),
         ("AND a = 1", 0),
         ("a = 'x", 4),
     ],

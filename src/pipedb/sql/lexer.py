@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 from enum import Enum
 
@@ -63,8 +65,32 @@ KEYWORDS = frozenset(
     }
 )
 
+# Keywords that Postgres also allows as unquoted column names.
+NON_RESERVED_KEYWORDS = frozenset(
+    {
+        "BEGIN",
+        "BY",
+        "COMMIT",
+        "DELETE",
+        "DROP",
+        "EXPLAIN",
+        "INSERT",
+        "ROLLBACK",
+        "SET",
+        "SHOW",
+        "UPDATE",
+        "VALUES",
+    }
+)
+
+# The Postgres wire protocol counts parameters in 16 bits.
+MAX_PARAM = 65535
+
 # Longest first, so "<=" wins over "<".
 OPERATORS = ("<>", "!=", "<=", ">=", "=", "<", ">", "(", ")", ",", ";", "*", ".", "-", "+")
+
+
+_COMMENT_MARK = re.compile(r"/\*|\*/")
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,12 +108,18 @@ class Token:
     pos: int
 
 
+# ASCII only: str.isdigit() accepts characters int() rejects, such as "\u00b2", and
+# str.upper() maps some non-ASCII letters to ASCII ones. Quoted identifiers may hold any text.
+def _is_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
 def _is_ident_start(ch: str) -> bool:
-    return ch == "_" or ch.isalpha()
+    return ch == "_" or (ch.isascii() and ch.isalpha())
 
 
 def _is_ident_part(ch: str) -> bool:
-    return ch == "_" or ch == "$" or ch.isalnum()
+    return ch == "$" or _is_ident_start(ch) or _is_digit(ch)
 
 
 def tokenize(sql: str) -> list[Token]:
@@ -100,13 +132,10 @@ def tokenize(sql: str) -> list[Token]:
         if ch.isspace():
             i += 1
         elif sql.startswith("--", i):
-            end = sql.find("\n", i)
-            i = n if end == -1 else end + 1
+            while i < n and sql[i] not in "\r\n":
+                i += 1
         elif sql.startswith("/*", i):
-            end = sql.find("*/", i + 2)
-            if end == -1:
-                raise SqlSyntaxError("unterminated comment", position=i)
-            i = end + 2
+            i = _skip_block_comment(sql, i)
         elif ch == "'":
             value, i_next = _read_quoted(sql, i, "'", "string")
             tokens.append(Token(TokenKind.STRING, value, i))
@@ -117,7 +146,7 @@ def tokenize(sql: str) -> list[Token]:
                 raise SqlSyntaxError("zero-length quoted identifier", position=i)
             tokens.append(Token(TokenKind.IDENT, value, i))
             i = i_next
-        elif ch.isdigit() or (ch == "." and i + 1 < n and sql[i + 1].isdigit()):
+        elif _is_digit(ch) or (ch == "." and i + 1 < n and _is_digit(sql[i + 1])):
             value, i_next = _read_number(sql, i)
             tokens.append(Token(TokenKind.NUMBER, value, i))
             i = i_next
@@ -139,13 +168,15 @@ def tokenize(sql: str) -> list[Token]:
         elif ch == "$":
             start = i
             i += 1
-            while i < n and sql[i].isdigit():
+            while i < n and _is_digit(sql[i]):
                 i += 1
             if i == start + 1:
                 raise SqlSyntaxError("expected a number after '$'", position=start)
-            number = int(sql[start + 1 : i])
+            number = _to_int(sql[start + 1 : i], start, "parameter number")
             if number == 0:
                 raise SqlSyntaxError("parameters are numbered from $1", position=start)
+            if number > MAX_PARAM:
+                raise SqlSyntaxError("parameter number is too large", position=start)
             tokens.append(Token(TokenKind.PARAM, number, start))
         else:
             for op in OPERATORS:
@@ -157,6 +188,23 @@ def tokenize(sql: str) -> list[Token]:
                 raise SqlSyntaxError(f"unexpected character {ch!r}", position=i)
     tokens.append(Token(TokenKind.EOF, None, n))
     return tokens
+
+
+def _skip_block_comment(sql: str, start: int) -> int:
+    """Return the offset after the comment at ``start``; comments nest, as in Postgres."""
+    depth = 0
+    for match in _COMMENT_MARK.finditer(sql, start):
+        depth += 1 if match.group() == "/*" else -1
+        if depth == 0:
+            return match.end()
+    raise SqlSyntaxError("unterminated comment", position=start)
+
+
+def _to_int(text: str, start: int, what: str) -> int:
+    try:
+        return int(text)
+    except ValueError as exc:  # Python limits how many digits int() converts
+        raise SqlSyntaxError(f"{what} is too large", position=start) from exc
 
 
 def _read_quoted(sql: str, start: int, quote: str, what: str) -> tuple[str, int]:
@@ -179,23 +227,28 @@ def _read_number(sql: str, start: int) -> tuple[int | float, int]:
     n = len(sql)
     i = start
     is_float = False
-    while i < n and sql[i].isdigit():
+    while i < n and _is_digit(sql[i]):
         i += 1
     if i < n and sql[i] == ".":
         is_float = True
         i += 1
-        while i < n and sql[i].isdigit():
+        while i < n and _is_digit(sql[i]):
             i += 1
     if i < n and sql[i] in "eE":
         j = i + 1
         if j < n and sql[j] in "+-":
             j += 1
-        if j < n and sql[j].isdigit():
+        if j < n and _is_digit(sql[j]):
             is_float = True
             i = j
-            while i < n and sql[i].isdigit():
+            while i < n and _is_digit(sql[i]):
                 i += 1
     if i < n and (_is_ident_part(sql[i]) or sql[i] == "."):
         raise SqlSyntaxError("invalid number", position=start)
     text = sql[start:i]
-    return (float(text) if is_float else int(text)), i
+    if not is_float:
+        return _to_int(text, start, "number"), i
+    value = float(text)
+    if not math.isfinite(value):
+        raise SqlSyntaxError("number is out of range", position=start)
+    return value, i
