@@ -8,6 +8,7 @@ from pipedb.sql.ast import (
     Commit,
     Comparison,
     CreateTable,
+    Explain,
     Insert,
     Literal,
     OrderItem,
@@ -64,6 +65,20 @@ def _set(name: str, *values: object) -> Set:
     ],
 )
 def test_select(sql: str, expected: Select) -> None:
+    assert parse(sql) == expected
+
+
+@pytest.mark.parametrize(
+    ("sql", "expected"),
+    [
+        ("EXPLAIN SELECT a FROM t", Explain(Select("t", ("a",)))),
+        (
+            "explain analyze SELECT * FROM t LIMIT ?;",
+            Explain(Select("t", None, limit=Param(1)), True),
+        ),
+    ],
+)
+def test_explain(sql: str, expected: Explain) -> None:
     assert parse(sql) == expected
 
 
@@ -227,6 +242,10 @@ def test_comments_and_whitespace_around_statement() -> None:
         ("SELECT a, FROM t", 10),
         ("", 0),
         ("hello", 0),
+        ("EXPLAIN", 7),
+        ("EXPLAIN ANALYZE", 15),
+        ("EXPLAIN hello", 8),
+        ("EXPLAIN SELECT a FROM t; SELECT a FROM t", 25),
     ],
 )
 def test_syntax_errors_carry_position(sql: str, position: int) -> None:
@@ -261,7 +280,15 @@ def test_syntax_errors_carry_position(sql: str, position: int) -> None:
         ("UPDATE t SET a = 1", 0),
         ("DELETE FROM t", 0),
         ("DROP TABLE t", 0),
-        ("EXPLAIN SELECT * FROM t", 0),
+        ("EXPLAIN INSERT INTO t (a) VALUES (1)", 8),
+        ("EXPLAIN CREATE TABLE t (a INT) ORDER BY (a)", 8),
+        ("EXPLAIN ANALYZE INSERT INTO t (a) VALUES (1)", 16),
+        ("EXPLAIN ANALYZE CREATE TABLE t (a INT) ORDER BY (a)", 16),
+        ("EXPLAIN DELETE FROM t", 8),
+        ("EXPLAIN WITH x AS (SELECT a FROM t) SELECT a FROM x", 8),
+        ("EXPLAIN VERBOSE SELECT * FROM t", 8),
+        ("EXPLAIN (ANALYZE) SELECT * FROM t", 8),
+        ("EXPLAIN SELECT * FROM t JOIN u ON a = b", 24),
         ("CREATE INDEX i ON t (a)", 7),
         ("INSERT INTO t (a) SELECT a FROM u", 18),
         ("INSERT INTO t (a) VALUES (NULL)", 26),

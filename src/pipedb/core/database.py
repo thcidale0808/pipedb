@@ -12,11 +12,14 @@ from pipedb.core.insert import _get_table, insert_from_file, insert_from_stateme
 from pipedb.core.lock import DirLock
 from pipedb.core.scan import scan_parts
 from pipedb.core.system import SystemTables
+from pipedb.core.types import ColumnType
 from pipedb.errors import LockedError, SqlUnsupportedError
 from pipedb.sql import ast
 from pipedb.sql.binding import bind
-from pipedb.sql.executor import Result, output_columns, run
+from pipedb.sql.executor import Measurement, Result, output_columns, run
+from pipedb.sql.explain import explain, explain_analyze
 from pipedb.sql.parser import parse
+from pipedb.sql.plan import PlanNode
 from pipedb.sql.planner import plan
 
 _Row = tuple[int | float | str | bool, ...]
@@ -94,11 +97,19 @@ class Database:
         statement = bind(parse(sql), params)
         match statement:
             case ast.Select():
-                with self._operation_lock:
-                    self._check_open()
-                    tree = plan(statement, self._system)
+                tree = self._plan(statement)
                 rows = self._while_open(run(tree, self._data_dir))
                 return Result(None, output_columns(tree), rows)
+            case ast.Explain(query, analyze):
+                tree = self._plan(query)
+                if analyze:
+                    measurements: list[Measurement] = []
+                    rows = self._while_open(run(tree, self._data_dir, measurements))
+                    lines = explain_analyze(tree, rows, measurements)
+                else:
+                    lines = explain(tree)
+                columns = [("QUERY PLAN", ColumnType.STR)]
+                return Result("EXPLAIN", columns, [(line,) for line in lines])
             case ast.CreateTable(table, columns, sort_key):
                 self.create_table(table, list(columns), list(sort_key))
                 return Result("CREATE TABLE")
@@ -112,6 +123,11 @@ class Database:
                 return Result("SET")
             case ast.Begin() | ast.Commit() | ast.Rollback():
                 return Result(type(statement).__name__.upper())
+
+    def _plan(self, query: ast.Select) -> PlanNode:
+        with self._operation_lock:
+            self._check_open()
+            return plan(query, self._system)
 
     def _while_open(self, rows: Iterator[_Row]) -> Iterator[_Row]:
         """Yield ``rows``, raising LockedError once the Database closes."""

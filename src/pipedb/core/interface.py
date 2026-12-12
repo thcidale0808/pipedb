@@ -52,6 +52,8 @@ class Database(Protocol):
 
         CREATE TABLE and INSERT finish before this returns. A SELECT captures the Active Parts
         now and reads its rows lazily; advancing it after the Database closes raises LockedError.
+        EXPLAIN returns the Query Plan as one text column, ``QUERY PLAN``, without reading any
+        Part; EXPLAIN ANALYZE also runs the whole Query before this returns.
         BEGIN, COMMIT, ROLLBACK and SET do nothing: every INSERT commits at once, so ROLLBACK
         cannot undo it. Missing or extra params raise ValueError.
         """

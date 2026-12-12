@@ -5,6 +5,7 @@ Statement grammar (one statement, optionally followed by ``;``)::
     select := "SELECT" ("*" | ident ("," ident)*) "FROM" ident
               ["WHERE" expr] ["ORDER" "BY" ident ["ASC" | "DESC"] ("," ...)*]
               ["LIMIT" (integer | param)]
+    explain := "EXPLAIN" ["ANALYZE"] select
     create := "CREATE" "TABLE" ident "(" ident type ("," ident type)* ")"
               "ORDER" "BY" "(" ident ("," ident)* ")"
     insert := "INSERT" "INTO" ident "(" ident ("," ident)* ")"
@@ -55,13 +56,24 @@ TYPE_NAMES = {
     "boolean": ColumnType.BOOL,
 }
 
+SUPPORTED_STATEMENTS = (
+    "SELECT",
+    "EXPLAIN",
+    "CREATE",
+    "INSERT",
+    "SET",
+    "SHOW",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+)
+
 # SQL that pipedb recognises but does not run. The upper-case names are lexer keywords; the
 # lower-case words reach the parser as unquoted identifiers.
 UNSUPPORTED_STATEMENTS = (
     "ANALYZE",
     "DELETE",
     "DROP",
-    "EXPLAIN",
     "TABLE",
     "UPDATE",
     "VALUES",
@@ -247,6 +259,8 @@ class Parser:
         """Parse one statement, an optional ``;`` and the end of input."""
         if self.at_keyword("SELECT"):
             statement = self.parse_select()
+        elif self.at_keyword("EXPLAIN"):
+            statement = self.parse_explain()
         elif self.at_keyword("CREATE"):
             statement = self.parse_create()
         elif self.at_keyword("INSERT"):
@@ -265,6 +279,23 @@ class Parser:
             self.advance()
         self.expect_end()
         return statement
+
+    def parse_explain(self) -> ast.Explain:
+        self.expect_keyword("EXPLAIN")
+        analyze = self.at_keyword("ANALYZE")
+        if analyze:
+            self.advance()
+        if self.at_op("("):
+            raise self.unsupported("parentheses after EXPLAIN are not supported")
+        if self.at_word("verbose"):
+            raise self.unsupported("EXPLAIN VERBOSE is not supported")
+        if self.at_keyword("SELECT"):
+            return ast.Explain(self.parse_select(), analyze)
+        if self.at_keyword(*SUPPORTED_STATEMENTS, *UNSUPPORTED_STATEMENTS) or self.at_word(
+            *UNSUPPORTED_STATEMENT_WORDS
+        ):
+            raise self.unsupported("EXPLAIN supports only SELECT")
+        raise self.error("expected SELECT")
 
     def parse_select(self) -> ast.Select:
         self.expect_keyword("SELECT")

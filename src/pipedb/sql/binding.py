@@ -38,6 +38,8 @@ class _Binder:
                 if isinstance(limit, ast.Param):
                     limit = self._limit(limit)
                 return replace(statement, where=where, limit=limit)
+            case ast.Explain(query=query):
+                return replace(statement, query=self.statement(query))
             case ast.Insert(rows=rows):
                 bound = tuple(tuple(self._value(value) for value in row) for row in rows)
                 return replace(statement, rows=bound)
