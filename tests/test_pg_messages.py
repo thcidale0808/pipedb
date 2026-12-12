@@ -20,11 +20,13 @@ from pipedb.pg.messages import (
     FieldDescription,
     Flush,
     GSSENCRequest,
+    NegotiateProtocolVersion,
     NoData,
     ParameterDescription,
     ParameterStatus,
     Parse,
     ParseComplete,
+    PortalSuspended,
     ProtocolError,
     Query,
     ReadyForQuery,
@@ -40,16 +42,24 @@ from pipedb.pg.messages import (
 
 STARTUP = [
     (
-        StartupMessage({"user": "pg", "database": "db"}),
+        StartupMessage((("user", "pg"), ("database", "db"))),
         b"\x00\x00\x00\x1d"  # length 29
         b"\x00\x03\x00\x00"  # protocol 3.0
         b"user\x00pg\x00database\x00db\x00\x00",
+    ),
+    (
+        StartupMessage((("user", "pg"),), minor_version=2),
+        b"\x00\x00\x00\x11\x00\x03\x00\x02user\x00pg\x00\x00",
     ),
     (SSLRequest(), b"\x00\x00\x00\x08\x04\xd2\x16\x2f"),
     (GSSENCRequest(), b"\x00\x00\x00\x08\x04\xd2\x16\x30"),
     (
         CancelRequest(7, 9),
         b"\x00\x00\x00\x10\x04\xd2\x16\x2e\x00\x00\x00\x07\x00\x00\x00\x09",
+    ),
+    (
+        CancelRequest(7, 2**32 - 1),
+        b"\x00\x00\x00\x10\x04\xd2\x16\x2e\x00\x00\x00\x07\xff\xff\xff\xff",
     ),
 ]
 
@@ -87,6 +97,11 @@ BACKEND = [
         b"S\x00\x00\x00\x19client_encoding\x00UTF8\x00",
     ),
     (BackendKeyData(1234, 5678), b"K\x00\x00\x00\x0c\x00\x00\x04\xd2\x00\x00\x16\x2e"),
+    (BackendKeyData(1, 2**31), b"K\x00\x00\x00\x0c\x00\x00\x00\x01\x80\x00\x00\x00"),
+    (
+        NegotiateProtocolVersion(196608, ("_pq_.x",)),
+        b"v\x00\x00\x00\x13\x00\x03\x00\x00\x00\x00\x00\x01_pq_.x\x00",
+    ),
     (ReadyForQuery("I"), b"Z\x00\x00\x00\x05I"),
     (ReadyForQuery("E"), b"Z\x00\x00\x00\x05E"),
     (
@@ -110,18 +125,20 @@ BACKEND = [
     (CommandComplete("SELECT 3"), b"C\x00\x00\x00\x0dSELECT 3\x00"),
     (CommandComplete("INSERT 0 2"), b"C\x00\x00\x00\x0fINSERT 0 2\x00"),
     (
-        ErrorResponse({"S": "ERROR", "C": "42601", "M": "syntax error"}),
+        ErrorResponse((("S", "ERROR"), ("C", "42601"), ("M", "syntax error"))),
         b"E\x00\x00\x00\x21SERROR\x00C42601\x00Msyntax error\x00\x00",
     ),
     (EmptyQueryResponse(), b"I\x00\x00\x00\x04"),
     (ParseComplete(), b"1\x00\x00\x00\x04"),
     (BindComplete(), b"2\x00\x00\x00\x04"),
     (CloseComplete(), b"3\x00\x00\x00\x04"),
+    (PortalSuspended(), b"s\x00\x00\x00\x04"),
     (NoData(), b"n\x00\x00\x00\x04"),
     (
         ParameterDescription((20, 701)),
         b"t\x00\x00\x00\x0e\x00\x02\x00\x00\x00\x14\x00\x00\x02\xbd",
     ),
+    (ParameterDescription((2**32 - 1,)), b"t\x00\x00\x00\x0a\x00\x01\xff\xff\xff\xff"),
 ]
 
 CASES = (
@@ -173,27 +190,108 @@ def test_frontend_and_backend_share_type_bytes():
     assert decode_backend(b"D\x00\x00\x00\x06\x00\x00")[0] == DataRow(())
 
 
+def test_messages_are_hashable():
+    assert len({message for _, message, _ in CASES}) == len(CASES)
+
+
 @pytest.mark.parametrize(
     ("decode", "raw"),
     [
-        (decode_frontend, b"?\x00\x00\x00\x04"),  # unknown type
-        (decode_frontend, b"Q\x00\x00\x00\x03"),  # length below 4
         (decode_frontend, b"Q\x00\x00\x00\x08abcd"),  # unterminated string
         (decode_frontend, b"S\x00\x00\x00\x05x"),  # trailing bytes
         (decode_frontend, b"D\x00\x00\x00\x06X\x00"),  # unknown describe kind
         (decode_frontend, b"Q\x00\x00\x00\x06\xff\x00"),  # not UTF-8
+        # Bind: 2 parameter formats for 3 parameters
+        (
+            decode_frontend,
+            b"B\x00\x00\x00\x1c\x00\x00\x00\x02\x00\x00\x00\x00\x00\x03"
+            + b"\xff" * 12
+            + b"\x00\x00",
+        ),
+        # Bind: parameter format 2, then result format 2
+        (decode_frontend, b"B\x00\x00\x00\x0e\x00\x00\x00\x01\x00\x02\x00\x00\x00\x00"),
+        (decode_frontend, b"B\x00\x00\x00\x0e\x00\x00\x00\x00\x00\x00\x00\x01\x00\x02"),
         (decode_backend, b"R\x00\x00\x00\x08\x00\x00\x00\x03"),  # cleartext password
         (decode_backend, b"Z\x00\x00\x00\x05Q"),  # unknown status
         (decode_backend, b"D\x00\x00\x00\x0a\x00\x01\xff\xff\xff\xfe"),  # length -2
         (decode_backend, b"D\x00\x00\x00\x0a\x00\x01\x00\x00\x00\x05"),  # value past end
+        (decode_backend, b"D\x00\x00\x00\x06\xff\xff"),  # 65535 values, none present
+        (decode_backend, b"T\x00\x00\x00\x06\xff\xff"),  # 65535 fields, none present
+        (decode_backend, b"E\x00\x00\x00\x08\xe9x\x00\x00"),  # non-ASCII field code
         (decode_startup, b"\x00\x00\x00\x08\x00\x02\x00\x00"),  # protocol 2.0
     ],
 )
-def test_malformed_complete_frame_raises(decode, raw):
-    with pytest.raises(ProtocolError):
+def test_malformed_complete_frame_reports_its_size(decode, raw):
+    with pytest.raises(ProtocolError) as caught:
+        decode(raw + b"next")
+    assert caught.value.consumed == len(raw)
+
+
+def test_decoding_continues_after_a_bad_frame():
+    buffer = b"Q\x00\x00\x00\x06\xff\x00" + Sync().encode()
+    with pytest.raises(ProtocolError) as caught:
+        decode_frontend(buffer)
+    assert decode_frontend(buffer[caught.value.consumed :]) == (Sync(), 5)
+
+
+@pytest.mark.parametrize(
+    ("decode", "raw"),
+    [
+        (decode_frontend, b"?"),  # unknown type, before its length arrives
+        (decode_backend, b"?"),
+        (decode_frontend, b"Q\x00\x00\x00\x03"),  # length below 4
+        (decode_frontend, b"Q\x04\x00\x00\x01"),  # one above 64 MiB
+        (decode_frontend, b"S\x00\x00\x27\x11"),  # 10001 for a small message
+        (decode_startup, b"\x00\x00\x27\x15"),  # 10005
+        (decode_startup, b"GET / HTTP/1.1\r\n"),
+    ],
+)
+def test_unframeable_input_is_fatal_at_once(decode, raw):
+    with pytest.raises(ProtocolError) as caught:
         decode(raw)
+    assert caught.value.consumed is None
 
 
-def test_encode_rejects_nul_in_string():
+def test_largest_allowed_lengths_need_more_data():
+    assert decode_frontend(b"Q\x04\x00\x00\x00") is None
+    assert decode_frontend(b"S\x00\x00\x27\x10") is None
+    assert decode_startup(b"\x00\x00\x27\x14") is None
+    assert decode_backend(b"D\x7f\xff\xff\xff") is None
+
+
+@pytest.mark.parametrize(
+    ("decode", "message"),
+    [
+        (decode_frontend, Bind("", "", (None,) * 65535, (0,) * 65535, (1,) * 65535)),
+        (decode_frontend, Parse("", "", (2**32 - 1,) * 65535)),
+        (decode_backend, DataRow((b"x",) * 65535)),
+        (decode_backend, RowDescription((FieldDescription("c", 2**31, table_oid=2**31),) * 40000)),
+    ],
+    ids=["Bind", "Parse", "DataRow", "RowDescription"],
+)
+def test_large_counts_and_oids_round_trip(decode, message):
+    raw = message.encode()
+    assert decode(raw) == (message, len(raw))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        Query("a\0b"),
+        Query("\ud800"),  # lone surrogate
+        DataRow((None,) * 65536),
+        RowDescription((FieldDescription("c", 25),) * 65536),
+        ParameterDescription((2**32,)),
+        ParameterDescription((-1,)),
+        BackendKeyData(1, 2**100),
+        StartupMessage(minor_version=2**16),
+        ErrorResponse((("é", "x"),)),
+        ErrorResponse((("", "x"),)),
+        Describe("é"),
+        ReadyForQuery("é"),
+    ],
+    ids=lambda message: type(message).__name__,
+)
+def test_encode_rejects_values_that_do_not_fit(message):
     with pytest.raises(ProtocolError):
-        Query("a\0b").encode()
+        message.encode()
