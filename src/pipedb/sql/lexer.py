@@ -142,7 +142,7 @@ def iter_tokens(sql: str) -> Iterator[Token]:
             while i < n and sql[i] not in "\r\n":
                 i += 1
         elif sql.startswith("/*", i):
-            i = _skip_block_comment(sql, i)
+            i = skip_block_comment(sql, i)
         elif ch == "'":
             value, i_next = _read_quoted(sql, i, "'", "string")
             yield Token(TokenKind.STRING, value, i)
@@ -173,18 +173,9 @@ def iter_tokens(sql: str) -> Iterator[Token]:
             yield Token(TokenKind.PARAM, None, i)
             i += 1
         elif ch == "$":
-            start = i
-            i += 1
-            while i < n and _is_digit(sql[i]):
-                i += 1
-            if i == start + 1:
-                raise SqlSyntaxError("expected a number after '$'", position=start)
-            number = _to_int(sql[start + 1 : i], start, "parameter number")
-            if number == 0:
-                raise SqlSyntaxError("parameters are numbered from $1", position=start)
-            if number > MAX_PARAM:
-                raise SqlSyntaxError("parameter number is too large", position=start)
-            yield Token(TokenKind.PARAM, number, start)
+            number, i_next = read_param(sql, i)
+            yield Token(TokenKind.PARAM, number, i)
+            i = i_next
         else:
             for op in OPERATORS:
                 if sql.startswith(op, i):
@@ -196,7 +187,22 @@ def iter_tokens(sql: str) -> Iterator[Token]:
     yield Token(TokenKind.EOF, None, n)
 
 
-def _skip_block_comment(sql: str, start: int) -> int:
+def read_param(sql: str, start: int) -> tuple[int, int]:
+    """Return the number of the ``$n`` parameter at ``start``, and the offset after it."""
+    i = start + 1
+    while i < len(sql) and _is_digit(sql[i]):
+        i += 1
+    if i == start + 1:
+        raise SqlSyntaxError("expected a number after '$'", position=start)
+    number = _to_int(sql[start + 1 : i], start, "parameter number")
+    if number == 0:
+        raise SqlSyntaxError("parameters are numbered from $1", position=start)
+    if number > MAX_PARAM:
+        raise SqlSyntaxError("parameter number is too large", position=start)
+    return number, i
+
+
+def skip_block_comment(sql: str, start: int) -> int:
     """Return the offset after the comment at ``start``; comments nest, as in Postgres."""
     depth = 0
     for match in _COMMENT_MARK.finditer(sql, start):

@@ -34,7 +34,7 @@ _PG_CATALOG_OID = 11
 _USER_SCHEMA_OID = 2200
 _DATABASE_OID = 5
 _INFORMATION_SCHEMA_OID = 13000
-_OWNER_OID = 10
+OWNER_OID = 10
 _FIRST_USER_OID = 16384
 
 
@@ -201,7 +201,7 @@ class PgNamespace(VirtualTable):
             (_USER_SCHEMA_OID, USER_SCHEMA),
             (_INFORMATION_SCHEMA_OID, INFORMATION_SCHEMA),
         ):
-            yield {"oid": oid, "nspname": name, "nspowner": _OWNER_OID}
+            yield {"oid": oid, "nspname": name, "nspowner": OWNER_OID}
 
 
 class PgDatabase(VirtualTable):
@@ -224,7 +224,7 @@ class PgDatabase(VirtualTable):
         yield {
             "oid": _DATABASE_OID,
             "datname": session.database,
-            "datdba": _OWNER_OID,
+            "datdba": OWNER_OID,
             "encoding": 6,  # UTF8
             "datcollate": "C",
             "datctype": "C",
@@ -269,7 +269,7 @@ class PgClass(VirtualTable):
                 "relname": table.name,
                 "relnamespace": _USER_SCHEMA_OID,
                 "reltype": 0,
-                "relowner": _OWNER_OID,
+                "relowner": OWNER_OID,
                 "relam": 0,
                 "reltablespace": 0,
                 "relpages": 0,
@@ -365,7 +365,7 @@ class PgType(VirtualTable):
                 "oid": oid,
                 "typname": pg_type.name,
                 "typnamespace": _PG_CATALOG_OID,
-                "typowner": _OWNER_OID,
+                "typowner": OWNER_OID,
                 "typlen": TYPE_SIZES[oid],
                 "typbyval": pg_type.by_value,
                 "typtype": "b",
