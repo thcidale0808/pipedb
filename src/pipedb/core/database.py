@@ -12,7 +12,9 @@ from pipedb.core.insert import _get_table, insert_from_file, insert_from_stateme
 from pipedb.core.lock import DirLock
 from pipedb.core.scan import scan_parts
 from pipedb.core.system import SystemTables
+from pipedb.core.types import ColumnType
 from pipedb.errors import LockedError, SqlUnsupportedError
+from pipedb.pg.catalog import FUNCTIONS, find_setting, find_table
 from pipedb.sql import ast
 from pipedb.sql.binding import bind
 from pipedb.sql.executor import Result, output_columns, run
@@ -99,15 +101,27 @@ class Database:
                     tree = plan(statement, self._system)
                 rows = self._while_open(run(tree, self._data_dir))
                 return Result(None, output_columns(tree), rows)
+            case ast.SelectFunctions(functions):
+                names = [function.name for function in functions]
+                row = tuple(FUNCTIONS[name] for name in names)
+                return Result(None, [(name, ColumnType.STR) for name in names], [row])
             case ast.CreateTable(table, columns, sort_key):
                 self.create_table(table, list(columns), list(sort_key))
                 return Result("CREATE TABLE")
-            case ast.Insert(table, columns, rows):
+            case ast.Insert(table, columns, rows, schema):
+                if find_table(schema, table) is not None:
+                    raise SqlUnsupportedError(
+                        f"INSERT into the virtual table {table!r} is not supported", position=0
+                    )
                 values = [[literal.value for literal in row] for row in rows]
                 self.insert_from_statement(table, columns, values)
                 return Result(f"INSERT 0 {len(values)}")
-            case ast.Show():
-                raise SqlUnsupportedError("SHOW is not supported", position=0)
+            case ast.Show(name):
+                setting = find_setting(name)
+                if setting is None:
+                    raise SqlUnsupportedError(f"SHOW {name} is not supported", position=0)
+                name, value = setting
+                return Result("SHOW", [(name, ColumnType.STR)], [(value,)])
             case ast.Set() | ast.SetTransaction():
                 return Result("SET")
             case ast.Begin() | ast.Commit() | ast.Rollback():

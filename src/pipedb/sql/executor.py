@@ -11,10 +11,22 @@ from typing import Self
 
 from pipedb.core.scan import scan_parts
 from pipedb.core.types import ColumnType
+from pipedb.pg.catalog import FUNCTIONS
 from pipedb.sql import ast
-from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort, chain_operands
+from pipedb.sql.plan import (
+    Filter,
+    Limit,
+    PlanNode,
+    Project,
+    Scan,
+    Sort,
+    VirtualScan,
+    chain_operands,
+)
 
-Row = tuple[int | float | str | bool, ...]
+# User data has no NULLs. Only the virtual tables hold them, as None.
+Value = int | float | str | bool | None
+Row = tuple[Value, ...]
 
 _COMPARE = {
     "=": operator.eq,
@@ -68,6 +80,8 @@ def run(node: PlanNode, data_dir: Path) -> Iterator[Row]:
     match node:
         case Scan(table, columns, parts):
             return scan_parts(data_dir, table, parts, columns)
+        case VirtualScan(rows=rows):
+            return iter(rows)
         case Filter(child, expr):
             return filter(_compile(expr, _positions(child)), run(child, data_dir))
         case Sort(child, keys):
@@ -83,15 +97,17 @@ def run(node: PlanNode, data_dir: Path) -> Iterator[Row]:
 def output_columns(node: PlanNode) -> list[tuple[str, ColumnType]]:
     """Return the name and type of each column in the node's rows."""
     names = _names(node)
-    while not isinstance(node, Scan):
+    while not isinstance(node, (Scan, VirtualScan)):
         node = node.child
-    types = dict(node.table["columns"])
+    types = dict(node.columns if isinstance(node, VirtualScan) else node.table["columns"])
     return [(name, ColumnType(types[name])) for name in names]
 
 
 def _names(node: PlanNode) -> tuple[str, ...]:
-    while not isinstance(node, (Scan, Project)):
+    while not isinstance(node, (Scan, VirtualScan, Project)):
         node = node.child
+    if isinstance(node, VirtualScan):
+        return tuple(name for name, _ in node.columns)
     return node.columns
 
 
@@ -105,7 +121,14 @@ def _sort(
     ordered = list(rows)
     # Sorts are stable, so sorting by the least significant key first orders by all of them.
     for key in reversed(keys):
-        ordered.sort(key=operator.itemgetter(positions[key.column]), reverse=key.descending)
+        position = positions[key.column]
+        # NULL sorts as the greatest value, as in Postgres.
+        nulls = [row for row in ordered if row[position] is None]
+        if nulls:
+            ordered = [row for row in ordered if row[position] is not None]
+        ordered.sort(key=operator.itemgetter(position), reverse=key.descending)
+        if nulls:
+            ordered = nulls + ordered if key.descending else ordered + nulls
     yield from ordered
 
 
@@ -113,25 +136,50 @@ def _project(rows: Iterator[Row], positions: list[int]) -> Iterator[Row]:
     return (tuple(row[index] for index in positions) for row in rows)
 
 
-def _compile(
-    expr: ast.Expr, positions: dict[str, int]
-) -> Callable[[Row], int | float | str | bool]:
-    """Return a function that computes ``expr`` for a row."""
+def _compile(expr: ast.Expr, positions: dict[str, int]) -> Callable[[Row], Value]:
+    """Return a function that computes ``expr`` for a row.
+
+    A NULL operand makes the result NULL, unless the other operands of an AND or OR decide it.
+    """
     match expr:
         case ast.Literal(value):
             return lambda row: value
         case ast.Column(name):
             return operator.itemgetter(positions[name])
+        case ast.Function(name):
+            constant = FUNCTIONS[name]
+            return lambda row: constant
         case ast.Comparison(op, left, right):
             compare = _COMPARE[op]
             get_left, get_right = _compile(left, positions), _compile(right, positions)
-            return lambda row: compare(get_left(row), get_right(row))
+
+            def compare_values(row: Row) -> bool | None:
+                a, b = get_left(row), get_right(row)
+                return None if a is None or b is None else compare(a, b)
+
+            return compare_values
         case ast.Not(operand):
             test = _compile(operand, positions)
-            return lambda row: not test(row)
+
+            def negate(row: Row) -> bool | None:
+                value = test(row)
+                return None if value is None else not value
+
+            return negate
         case ast.And() | ast.Or():
             tests = [_compile(operand, positions) for operand in chain_operands(expr)]
-            combine = all if isinstance(expr, ast.And) else any
-            return lambda row: combine(test(row) for test in tests)
+            deciding = isinstance(expr, ast.Or)  # one TRUE decides an OR, one FALSE an AND
+
+            def combine(row: Row) -> bool | None:
+                result = not deciding
+                for test in tests:
+                    value = test(row)
+                    if value is deciding:
+                        return deciding
+                    if value is None:
+                        result = None
+                return result
+
+            return combine
         case ast.Param(index):
             raise ValueError(f"Parameter ${index} has no value")

@@ -5,11 +5,16 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from pipedb.core.types import ColumnType
 from pipedb.sql import ast
 from pipedb.sql.lexer import KEYWORDS, NON_RESERVED_KEYWORDS
 
 _PLAIN_NAME = re.compile(r"[a-z_][a-z0-9_]*")
-_QUOTED_WORDS = (KEYWORDS - NON_RESERVED_KEYWORDS) | {"TRUE", "FALSE"}
+_QUOTED_WORDS = (
+    (KEYWORDS - NON_RESERVED_KEYWORDS)
+    | {"TRUE", "FALSE"}
+    | {name.upper() for name in ast.BARE_FUNCTIONS}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,6 +34,25 @@ class Scan:
         """Return one line of text for EXPLAIN."""
         table = _format_name(self.table["table"])
         return f"Scan {table} (parts {len(self.parts)}) cols=[{_format_names(self.columns)}]"
+
+
+@dataclass(frozen=True, slots=True)
+class VirtualScan:
+    """Yield the rows of a virtual table, such as ``pg_catalog.pg_class``.
+
+    ``columns`` holds only the columns the Query uses, with their types, in table order. The
+    planner computes ``rows``, so they are the Catalog as the Query found it.
+    """
+
+    schema: str
+    table: str
+    columns: tuple[tuple[str, ColumnType], ...]
+    rows: tuple[tuple, ...]
+
+    def describe(self) -> str:
+        """Return one line of text for EXPLAIN."""
+        names = _format_names(tuple(name for name, _ in self.columns))
+        return f"Scan {_format_name(self.schema)}.{_format_name(self.table)} cols=[{names}]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +105,7 @@ class Project:
         return f"Project ({_format_names(self.columns)})"
 
 
-PlanNode = Scan | Filter | Sort | Limit | Project
+PlanNode = Scan | VirtualScan | Filter | Sort | Limit | Project
 
 
 def format_expr(expr: ast.Expr) -> str:
@@ -91,10 +115,12 @@ def format_expr(expr: ast.Expr) -> str:
             return _format_literal(value)
         case ast.Column(name):
             return _format_name(name)
+        case ast.Function(name):
+            return name if name in ast.BARE_FUNCTIONS else f"{name}()"
         case ast.Param(index):
             return f"${index}"
         case ast.Comparison(op, left, right):
-            simple = (ast.Literal, ast.Column, ast.Param)
+            simple = (ast.Literal, ast.Column, ast.Function, ast.Param)
             sides = (_format_operand(side, not isinstance(side, simple)) for side in (left, right))
             return f" {op} ".join(sides)
         case ast.Not(operand):

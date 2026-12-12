@@ -33,6 +33,22 @@ class Column:
     name: str
 
 
+# Functions called as ``name()``, and those Postgres also or only accepts as a bare word. A bare
+# word is reserved: a column with that name must be quoted.
+CALLED_FUNCTIONS = ("version", "current_schema", "current_database")
+BARE_FUNCTIONS = ("current_user", "session_user", "current_schema", "current_catalog")
+
+
+@dataclass(frozen=True, slots=True)
+class Function:
+    """A function without arguments that describes the session, such as ``version()``.
+
+    Its value is a constant str.
+    """
+
+    name: str
+
+
 @dataclass(frozen=True, slots=True)
 class Param:
     """A query parameter, numbered from 1.
@@ -69,7 +85,7 @@ class Not:
     operand: Expr
 
 
-Expr = Literal | Column | Param | Comparison | And | Or | Not
+Expr = Literal | Column | Function | Param | Comparison | And | Or | Not
 
 
 # -- statements ------------------------------------------------------------------------
@@ -87,7 +103,8 @@ class OrderItem:
 class Select:
     """``SELECT columns FROM table [WHERE] [ORDER BY] [LIMIT]``.
 
-    ``columns`` is ``None`` for ``*``. ``limit`` is an int, a ``Param`` or ``None``.
+    ``columns`` is ``None`` for ``*``. ``limit`` is an int, a ``Param`` or ``None``. ``schema``
+    is ``None`` when the table name is unqualified.
     """
 
     table: str
@@ -95,6 +112,14 @@ class Select:
     where: Expr | None = None
     order_by: tuple[OrderItem, ...] = ()
     limit: int | Param | None = None
+    schema: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SelectFunctions:
+    """``SELECT function, ...`` without a table, which returns one row."""
+
+    functions: tuple[Function, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +138,7 @@ class Insert:
     table: str
     columns: tuple[str, ...]
     rows: tuple[tuple[Literal | Param, ...], ...]
+    schema: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,4 +192,15 @@ class Rollback:
     pass
 
 
-Statement = Select | CreateTable | Insert | Set | SetTransaction | Show | Begin | Commit | Rollback
+Statement = (
+    Select
+    | SelectFunctions
+    | CreateTable
+    | Insert
+    | Set
+    | SetTransaction
+    | Show
+    | Begin
+    | Commit
+    | Rollback
+)
