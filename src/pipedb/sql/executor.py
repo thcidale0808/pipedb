@@ -31,6 +31,17 @@ _COMPARE = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class Description:
+    """What a statement takes and returns: its parameters' types and its output columns.
+
+    ``columns`` is the same as in the statement's ``Result``.
+    """
+
+    param_types: tuple[ColumnType, ...] = ()
+    columns: tuple[tuple[str, ColumnType], ...] = ()
+
+
 class Result:
     """What a statement returned: an iterator of rows, plus a description of them.
 

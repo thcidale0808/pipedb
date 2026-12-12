@@ -1,12 +1,13 @@
-"""Replace the parameters and functions of a parsed statement with values."""
+"""Infer the types of a parsed statement's parameters, and replace them and functions by values."""
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from functools import reduce
 
+from pipedb.core.types import ColumnType
 from pipedb.errors import ParameterCountError, ValidationError
 from pipedb.pg.catalog import DEFAULT_SESSION, Session
 from pipedb.sql import ast
@@ -30,6 +31,60 @@ def bind(
             f"Statement takes {binder.expected} parameters, got {len(params)}"
         )
     return bound
+
+
+class ParamTypes:
+    """Infers the type each parameter of a statement needs, without its value.
+
+    As in Postgres, the first use of a parameter decides its type, and one that nothing else
+    determines is a str. ``schema`` has the types of the columns that the statement uses.
+    """
+
+    def __init__(self, schema: Mapping[str, ColumnType]) -> None:
+        self._schema = schema
+        self._types: dict[int, ColumnType] = {}
+
+    def infer(self, statement: ast.Statement) -> tuple[ColumnType, ...]:
+        """Return the types from ``$1`` up to the highest ``$n``."""
+        match statement:
+            case ast.Select(where=where, limit=limit):
+                if where is not None:
+                    self._visit(where, ColumnType.BOOL)
+                if isinstance(limit, ast.Param):
+                    self._visit(limit, ColumnType.INT)
+            case ast.Insert(columns=columns, rows=rows):
+                # The insert itself reports an unknown column.
+                expected = [self._schema.get(name, ColumnType.STR) for name in columns]
+                for row in rows:
+                    for value, column_type in zip(row, expected, strict=True):
+                        self._visit(value, column_type)
+        highest = max(self._types, default=0)
+        return tuple(self._types.get(n, ColumnType.STR) for n in range(1, highest + 1))
+
+    def _visit(self, expr: ast.Expr, expected: ColumnType) -> None:
+        match expr:
+            case ast.Param(index):
+                self._types.setdefault(index, expected)
+            case ast.Comparison(_, left, right):
+                self._visit(left, self._known_type(right) or ColumnType.STR)
+                self._visit(right, self._known_type(left) or ColumnType.STR)
+            case ast.Not(operand):
+                self._visit(operand, ColumnType.BOOL)
+            case ast.And() | ast.Or():
+                for operand in expr.operands():
+                    self._visit(operand, ColumnType.BOOL)
+
+    def _known_type(self, expr: ast.Expr) -> ColumnType | None:
+        match expr:
+            case ast.Literal(value):
+                return ColumnType(type(value).__name__)
+            case ast.Column(name):
+                return self._schema[name]
+            case ast.Function():
+                return ColumnType.STR
+            case ast.Comparison() | ast.Not() | ast.And() | ast.Or():
+                return ColumnType.BOOL
+        return None
 
 
 class _Binder:

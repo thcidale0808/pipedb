@@ -8,6 +8,7 @@ from pipedb.sql.ast import (
     Commit,
     Comparison,
     CreateTable,
+    Deallocate,
     Explain,
     Function,
     Insert,
@@ -188,6 +189,10 @@ def test_insert() -> None:
         ("COMMIT", Commit()),
         ("COMMIT WORK", Commit()),
         ("ROLLBACK;", Rollback()),
+        ("DEALLOCATE s", Deallocate("s")),
+        ('deallocate prepare "S";', Deallocate("S")),
+        ("DEALLOCATE ALL", Deallocate(None)),
+        ("DEALLOCATE prepare", Deallocate("prepare")),
     ],
 )
 def test_session_and_transaction_statements(sql: str, expected: object) -> None:

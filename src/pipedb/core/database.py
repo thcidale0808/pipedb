@@ -16,8 +16,8 @@ from pipedb.core.types import ColumnType
 from pipedb.errors import LockedError, SqlUnsupportedError
 from pipedb.pg.catalog import DEFAULT_SESSION, Session, Settings, VirtualTable
 from pipedb.sql import ast
-from pipedb.sql.binding import bind
-from pipedb.sql.executor import Result, output_columns, run
+from pipedb.sql.binding import ParamTypes, bind
+from pipedb.sql.executor import Description, Result, output_columns, run
 from pipedb.sql.explain import Explainer
 from pipedb.sql.parser import Parser
 from pipedb.sql.planner import plan
@@ -145,6 +145,54 @@ class Database:
                 return Result("SET")
             case ast.Begin() | ast.Commit() | ast.Rollback():
                 return Result(type(statement).__name__.upper())
+            case ast.Deallocate(name):
+                # Prepared statements belong to a Server connection, which drops them itself.
+                return Result("DEALLOCATE ALL" if name is None else "DEALLOCATE")
+
+    def describe(self, sql: str) -> Description:
+        """Return the parameter types and output columns of one SQL statement."""
+        self._check_open()
+        parser = Parser(sql)
+        start = parser.current.pos
+        statement = parser.parse_statement()
+        match statement:
+            case ast.Select():
+                return self._describe_select(statement)
+            case ast.Explain(query=query):
+                return Description(self._describe_select(query).param_types, Explainer.COLUMNS)
+            case ast.Insert(table=table_name, schema=schema_name):
+                VirtualTable.reject_write("INSERT", schema_name, table_name, start)
+                with self._operation_lock:
+                    self._check_open()
+                    table = _get_table(self._system, table_name)
+                schema = {name: ColumnType(type_name) for name, type_name in table["columns"]}
+                return Description(ParamTypes(schema).infer(statement))
+            case ast.CreateTable(table=table_name, schema=schema_name):
+                VirtualTable.reject_write("CREATE TABLE", schema_name, table_name, start)
+                return Description()
+            case (
+                ast.SelectFunctions()
+                | ast.Show()
+                | ast.Set()
+                | ast.SetTransaction()
+                | ast.Begin()
+                | ast.Commit()
+                | ast.Rollback()
+                | ast.Deallocate()
+            ):
+                # These take no parameters, read no Part and change nothing, so just run them.
+                return Description(columns=self.execute(sql).columns)
+
+    def _describe_select(self, statement: ast.Select) -> Description:
+        with self._operation_lock:
+            self._check_open()
+            tree = plan(statement, self._system)
+        leaf = tree
+        while hasattr(leaf, "child"):
+            leaf = leaf.child
+        # The leaf reads every column that the statement uses.
+        param_types = ParamTypes(dict(output_columns(leaf))).infer(statement)
+        return Description(param_types, tuple(output_columns(tree)))
 
     def _while_open(self, rows: Iterator[_Row]) -> Iterator[_Row]:
         """Yield ``rows``, raising LockedError once the Database closes."""

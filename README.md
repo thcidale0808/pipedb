@@ -88,7 +88,9 @@ the `public` schema. An unqualified name such as `pg_type` means the
 `pg_catalog` table, so a Table of that name must be written
 `public.pg_type`.
 
-It supports the simple query protocol, with one SQL statement per query.
-`BEGIN`, `COMMIT` and `ROLLBACK` do nothing, because every `INSERT`
-commits at once. Errors carry a Postgres SQLSTATE, such as `42601` for a
+It supports the simple and extended query protocols, with one SQL
+statement per query. Parameters and results use the text format; the
+binary format is refused.
+`BEGIN`, `COMMIT` and `ROLLBACK` undo nothing, because every `INSERT`
+commits at once; a result read in batches stays open between them. Errors carry a Postgres SQLSTATE, such as `42601` for a
 syntax error.
