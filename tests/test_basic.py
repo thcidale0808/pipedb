@@ -64,7 +64,7 @@ def test_public_api_round_trip(tmp_path: Path) -> None:
 
 def test_module_demo() -> None:
     result = subprocess.run(
-        [sys.executable, "-m", "pipedb"], capture_output=True, text=True, check=False
+        [sys.executable, "-m", "pipedb", "demo"], capture_output=True, text=True, check=False
     )
 
     assert result.returncode == 0, result.stderr
