@@ -14,7 +14,7 @@ pip install -e ".[dev]"
 pytest           # run tests
 ruff check .     # lint
 ruff format .    # format
-python -m pipedb # run
+python -m pipedb demo # run the demo
 ```
 
 ## Usage
@@ -61,6 +61,23 @@ Exceptions derived from `pipedb.errors.PipeDBError` expose `code` and
 | `DATA_CORRUPT` | Stored data is corrupt |
 | `PART_WRITE_FAILED` | A CSV Chunk could not be read or committed |
 
-Run `python -m pipedb` to see both insert methods against a temporary
+Run `python -m pipedb demo` to see both insert methods against a temporary
 Database. The demo prints the Operation IDs, the raw records from the
 Catalog, Operation Log and Part Registry, and the recovery marker.
+
+## Server
+
+`python -m pipedb serve DATA_DIR [--port 5432]` serves a Database to
+Postgres clients such as `psql`:
+
+```bash
+python -m pipedb serve data
+psql -h 127.0.0.1 -c "SELECT * FROM events LIMIT 10"
+```
+
+The Server holds the data directory lock until Ctrl-C stops it. It has no
+authentication or TLS, accepts any user and database name, and listens
+only on `127.0.0.1`. It supports the simple query protocol, with one SQL
+statement per query. `BEGIN`, `COMMIT` and `ROLLBACK` do nothing, because
+every `INSERT` commits at once. Errors carry a Postgres SQLSTATE, such as
+`42601` for a syntax error.
