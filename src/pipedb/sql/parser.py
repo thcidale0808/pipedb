@@ -2,13 +2,15 @@
 
 Statement grammar (one statement, optionally followed by ``;``)::
 
-    select := "SELECT" ("*" | ident ("," ident)*) "FROM" ident
+    select := "SELECT" ("*" | ident ("," ident)*) "FROM" table
               ["WHERE" expr] ["ORDER" "BY" ident ["ASC" | "DESC"] ("," ...)*]
               ["LIMIT" (integer | param)]
+            | "SELECT" function ("," function)*
     create := "CREATE" "TABLE" ident "(" ident type ("," ident type)* ")"
               "ORDER" "BY" "(" ident ("," ident)* ")"
-    insert := "INSERT" "INTO" ident "(" ident ("," ident)* ")"
+    insert := "INSERT" "INTO" table "(" ident ("," ident)* ")"
               "VALUES" row ("," row)*        row := "(" value ("," value)* ")"
+    table  := [ident "."] ident
     set    := "SET" ["SESSION" | "LOCAL"] name ("=" | "TO") setting ("," setting)*
             | "SET" ["SESSION" | "LOCAL"] "TIME" "ZONE" setting
             | "SET" "TRANSACTION" modes
@@ -27,7 +29,9 @@ Expression grammar, lowest precedence first::
     and_expr   := not_expr ("AND" not_expr)*
     not_expr   := "NOT" not_expr | comparison
     comparison := operand [("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") operand]
-    operand    := literal | column | param | ("-" | "+") number | "(" expr ")"
+    operand    := literal | column | function | param | ("-" | "+") number | "(" expr ")"
+    function   := ["pg_catalog" "."] ("version" | "current_schema" | "current_database") "(" ")"
+                | "current_user" | "session_user" | "current_schema" | "current_catalog"
 """
 
 from __future__ import annotations
@@ -220,15 +224,27 @@ class Parser:
         return self.advance()
 
     def expect_ident(self, what: str) -> str:
+        name = self._expect_name(what)
+        if self.at_op("."):
+            raise self.unsupported("qualified names are not supported")
+        return name
+
+    def _expect_name(self, what: str) -> str:
         if self.at_keyword(*NON_RESERVED_KEYWORDS):
             name = self.advance().value.lower()
         elif self.current.kind is TokenKind.IDENT:
             name = self.advance().value
         else:
             raise self.error(f"expected {what}")
-        if self.at_op("."):
-            raise self.unsupported("qualified names are not supported")
         return name
+
+    def _expect_table(self) -> tuple[str | None, str]:
+        """Parse a table name and return its schema, or None if unqualified, and the name."""
+        name = self._expect_name("a table name")
+        if not self.at_op("."):
+            return None, name
+        self.advance()
+        return name, self.expect_ident("a table name")
 
     def _not_supported(self) -> SqlUnsupportedError:
         """The error for an unsupported keyword or word at the current token."""
@@ -266,10 +282,12 @@ class Parser:
         self.expect_end()
         return statement
 
-    def parse_select(self) -> ast.Select:
+    def parse_select(self) -> ast.Select | ast.SelectFunctions:
         self.expect_keyword("SELECT")
         if self.at_keyword("DISTINCT", "ALL"):
             raise self.unsupported(f"SELECT {self.current.value} is not supported")
+        if self._at_function():
+            return self._parse_select_functions()
         columns: tuple[str, ...] | None
         if self.at_op("*"):
             self.advance()
@@ -281,7 +299,7 @@ class Parser:
         self.expect_keyword("FROM")
         if self.at_op("("):
             raise self.unsupported("subqueries are not supported")
-        table = self.expect_ident("a table name")
+        schema, table = self._expect_table()
         if self.at_op("("):
             raise self.unsupported("functions are not supported")
         if self.at_op(","):
@@ -305,7 +323,46 @@ class Parser:
             self.advance()
             limit = self._parse_limit()
         self._reject_unsupported_clause()
-        return ast.Select(table, columns, where, order_by, limit)
+        return ast.Select(table, columns, where, order_by, limit, schema)
+
+    def _parse_select_functions(self) -> ast.SelectFunctions:
+        functions = [self._parse_function()]
+        while True:
+            self._reject_expression("only functions and column names can be selected")
+            if self.at_keyword("AS") or self.current.kind is TokenKind.IDENT:
+                raise self.unsupported("column aliases are not supported")
+            if not self.at_op(","):
+                break
+            self.advance()
+            if not self._at_function():
+                token = self.current
+                self._parse_plain_column("only functions and column names can be selected")
+                raise self.unsupported("selecting functions with columns is not supported", token)
+            functions.append(self._parse_function())
+        if self.at_keyword("FROM", "WHERE", "ORDER", "LIMIT"):
+            raise self.unsupported("selecting functions from a table is not supported")
+        self._reject_unsupported_clause()
+        return ast.SelectFunctions(tuple(functions))
+
+    def _at_function(self) -> bool:
+        if self.at_word(*ast.BARE_FUNCTIONS):
+            return True
+        name = self.index
+        if self.at_word("pg_catalog") and _is_op(self.following, "."):
+            name += 2
+        return _is_word(self.tokens[name], *ast.CALLED_FUNCTIONS) and _is_op(
+            self.tokens[name + 1], "("
+        )
+
+    def _parse_function(self) -> ast.Function:
+        if self.at_word("pg_catalog"):
+            self.advance()
+            self.advance()
+        name = self.advance().value
+        if name in ast.CALLED_FUNCTIONS and self.at_op("("):
+            self.advance()
+            self.expect_op(")")
+        return ast.Function(name)
 
     def _parse_select_list(self) -> tuple[str, ...]:
         names = []
@@ -324,15 +381,20 @@ class Parser:
             in (TokenKind.NUMBER, TokenKind.STRING, TokenKind.BOOLEAN, TokenKind.PARAM)
             or self.at_op("-", "+", "(")
             or self.at_keyword("NULL", "NOT")
+            or self._at_function()
         ):
             raise self.unsupported(message)
         name = self.expect_ident("a column name")
         if self.at_op("("):
             raise self.unsupported("functions are not supported")
+        self._reject_expression(message)
+        return name
+
+    def _reject_expression(self, message: str) -> None:
+        """Reject an operator after a plain column or function, reported as ``message``."""
         if self.at_op(*COMPARISON_OPS) or self.at_keyword("AND", "OR"):
             raise self.unsupported(message)
         self._reject_unsupported_operator()
-        return name
 
     def _parse_order_by(self) -> tuple[ast.OrderItem, ...]:
         items = []
@@ -427,7 +489,7 @@ class Parser:
     def parse_insert(self) -> ast.Insert:
         self.expect_keyword("INSERT")
         self.expect_keyword("INTO")
-        table = self.expect_ident("a table name")
+        schema, table = self._expect_table()
         self._reject_insert_source()
         if self.at_keyword("AS"):
             raise self.unsupported("table aliases are not supported")
@@ -445,7 +507,7 @@ class Parser:
             rows.append(self._parse_row(len(columns)))
         if self.at_keyword("ON") or self.at_word("returning"):
             raise self._not_supported()
-        return ast.Insert(table, columns, tuple(rows))
+        return ast.Insert(table, columns, tuple(rows), schema)
 
     def _reject_insert_source(self) -> None:
         if self.at_keyword("SELECT") or self.at_word("with"):
@@ -471,7 +533,7 @@ class Parser:
         token = self.current
         if self.at_word("default"):
             raise self._not_supported()
-        if self.at_op("(") or self.at_keyword("NOT"):
+        if self.at_op("(") or self.at_keyword("NOT") or self._at_function():
             raise self.unsupported("expressions are not supported in VALUES")
         value = self.parse_operand()
         if not isinstance(value, (ast.Literal, ast.Param)):
@@ -667,6 +729,8 @@ class Parser:
             return ast.Literal(token.value)
         if self.at_keyword("NULL"):
             raise self._not_supported()
+        if self._at_function():
+            return self._parse_function()
         if token.kind is TokenKind.IDENT or self.at_keyword(*NON_RESERVED_KEYWORDS):
             name = self.expect_ident("a column name")
             if self.at_op("("):
@@ -714,6 +778,10 @@ def _is_keyword(token: Token, *words: str) -> bool:
 
 def _is_word(token: Token, *words: str) -> bool:
     return token.kind is TokenKind.IDENT and not token.quoted and token.value in words
+
+
+def _is_op(token: Token, op: str) -> bool:
+    return token.kind is TokenKind.OP and token.value == op
 
 
 def describe(token: Token) -> str:

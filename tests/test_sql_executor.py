@@ -305,7 +305,7 @@ def test_session_statements_do_nothing(db, data_dir, sql, tag) -> None:
     ("sql", "error"),
     [
         ("SELEC 1", SqlSyntaxError),
-        ("SHOW server_version", SqlUnsupportedError),
+        ("SHOW nope", SqlUnsupportedError),
         ("SELECT * FROM nope", TableNotFoundError),
         ("SELECT nope FROM t", SchemaError),
         ("SELECT a FROM t WHERE a = 'x'", ValidationError),

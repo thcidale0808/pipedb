@@ -78,6 +78,10 @@ _Avoid_: Execution plan, query tree
 A node in a Query Plan that yields rows as an iterator. A leaf reads from a source, and other Operators pull rows from their child.
 _Avoid_: Stage, step
 
+**Virtual Table**:
+A read-only table, such as `pg_catalog.pg_class`, whose rows are computed from the Catalog when a Query reads it. It describes the Tables to Postgres clients and has no Parts.
+_Avoid_: System table, view, catalog table
+
 **Server**:
 The pipedb process that accepts client connections over the Postgres wire protocol and runs their SQL through the SQL engine.
 _Avoid_: Daemon, backend

@@ -6,6 +6,7 @@ from pipedb.core.insert import _get_table
 from pipedb.core.system import SystemTables
 from pipedb.core.types import ColumnType
 from pipedb.errors import SchemaError, ValidationError
+from pipedb.pg.catalog import find_table
 from pipedb.sql import ast
 from pipedb.sql.plan import (
     Filter,
@@ -14,6 +15,7 @@ from pipedb.sql.plan import (
     Project,
     Scan,
     Sort,
+    VirtualScan,
     chain_operands,
     format_expr,
 )
@@ -33,8 +35,14 @@ def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:
     if not isinstance(statement, ast.Select):
         raise TypeError(f"{type(statement).__name__} statements have no Query Plan")
 
-    table = _get_table(catalog, statement.table)
-    schema = {name: ColumnType(type_name) for name, type_name in table["columns"]}
+    virtual = find_table(statement.schema, statement.table)
+    if virtual is None:
+        table = _get_table(catalog, statement.table)
+        schema = {name: ColumnType(type_name) for name, type_name in table["columns"]}
+        sort_key = table["sort_key"]
+    else:
+        schema = dict(virtual.columns)
+        sort_key = []
     output = tuple(schema) if statement.columns is None else statement.columns
     used = set()
     for name in output:
@@ -45,11 +53,17 @@ def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:
         _resolve(item.column, schema, used)
 
     columns = tuple(name for name in schema if name in used)
-    node: PlanNode = Scan(table, columns, tuple(catalog.active_parts(statement.table)))
+    node: PlanNode
+    if virtual is None:
+        node = Scan(table, columns, tuple(catalog.active_parts(statement.table)))
+    else:
+        rows = virtual.rows(catalog.committed_tables(), columns)
+        typed = tuple((name, schema[name]) for name in columns)
+        node = VirtualScan(virtual.schema, virtual.name, typed, rows)
     if statement.where is not None:
         node = Filter(node, statement.where)
     keys = _distinct_keys(statement.order_by)
-    if not _is_sort_key_prefix(keys, table["sort_key"]):
+    if not _is_sort_key_prefix(keys, sort_key):
         node = Sort(node, keys)
     if statement.limit is not None:
         node = Limit(node, statement.limit)
@@ -86,6 +100,8 @@ def _type_of(expr: ast.Expr, schema: dict[str, ColumnType], used: set[str]) -> C
             return ColumnType(type(value).__name__)
         case ast.Column(name):
             return _resolve(name, schema, used)
+        case ast.Function():
+            return ColumnType.STR
         case ast.Param():
             return None
         case ast.Comparison(op, left, right):
