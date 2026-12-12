@@ -101,11 +101,13 @@ class Token:
     folded to lower case, as Postgres does); the decoded text for STRING; an int or float for
     NUMBER; a bool for BOOLEAN; the operator text for OP; for PARAM, ``None`` for ``?`` and
     the int ``n`` for ``$n``. ``pos`` is the 0-based offset of the token's first character.
+    ``quoted`` is true for a ``"quoted"`` IDENT, which never stands for a bare word like TO.
     """
 
     kind: TokenKind
     value: object
     pos: int
+    quoted: bool = False
 
 
 # ASCII only: str.isdigit() accepts characters int() rejects, such as "\u00b2", and
@@ -144,7 +146,7 @@ def tokenize(sql: str) -> list[Token]:
             value, i_next = _read_quoted(sql, i, '"', "identifier")
             if value == "":
                 raise SqlSyntaxError("zero-length quoted identifier", position=i)
-            tokens.append(Token(TokenKind.IDENT, value, i))
+            tokens.append(Token(TokenKind.IDENT, value, i, quoted=True))
             i = i_next
         elif _is_digit(ch) or (ch == "." and i + 1 < n and _is_digit(sql[i + 1])):
             value, i_next = _read_number(sql, i)

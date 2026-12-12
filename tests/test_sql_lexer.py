@@ -157,3 +157,7 @@ def test_errors_carry_position(sql: str, position: int, fragment: str) -> None:
     assert error.position == position
     assert fragment in error.message
     assert f"at position {position}" in str(error)
+
+
+def test_tokens_record_whether_an_identifier_was_quoted() -> None:
+    assert [token.quoted for token in tokenize('a "a"')] == [False, True, False]

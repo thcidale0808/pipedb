@@ -15,9 +15,15 @@ from pipedb.sql.ast import (
     Rollback,
     Select,
     Set,
+    SetTransaction,
     Show,
 )
 from pipedb.sql.parser import parse
+
+
+def _set(name: str, *values: object) -> Set:
+    return Set(name, tuple(Literal(value) for value in values))
+
 
 # -- round trips -----------------------------------------------------------------------
 
@@ -104,7 +110,9 @@ def test_type_names_map_to_pipedb_types(type_sql: str, type_name: str) -> None:
     assert statement.columns == (("a", type_name),)
 
 
-@pytest.mark.parametrize("type_sql", ["DATE", "DOUBLE", "JSONB", "SERIAL"])
+@pytest.mark.parametrize(
+    "type_sql", ["DATE", "DOUBLE", "JSONB", "SERIAL", '"int"', '"double" "precision"']
+)
 def test_unknown_type_is_schema_error(type_sql: str) -> None:
     with pytest.raises(SchemaError):
         parse(f"CREATE TABLE t (a {type_sql}) ORDER BY (a)")
@@ -125,11 +133,37 @@ def test_insert() -> None:
 @pytest.mark.parametrize(
     ("sql", "expected"),
     [
-        ("SET extra_float_digits = 3", Set("extra_float_digits", 3)),
-        ("SET client_encoding TO 'UTF8'", Set("client_encoding", "UTF8")),
-        ("SET datestyle = ISO", Set("datestyle", "iso")),
-        ("set my.option = -1;", Set("my.option", -1)),
-        ("SET my.option = +1", Set("my.option", 1)),
+        ("SET extra_float_digits = 3", Set("extra_float_digits", (Literal(3),))),
+        ("SET client_encoding TO 'UTF8'", Set("client_encoding", (Literal("UTF8"),))),
+        ("SET datestyle = ISO", Set("datestyle", (Literal("iso"),))),
+        ("set my.option = -1;", Set("my.option", (Literal(-1),))),
+        ("SET my.option = +1", Set("my.option", (Literal(1),))),
+        ('SET search_path = public, "$user"', _set("search_path", "public", "$user")),
+        ("SET datestyle = ISO, MDY", _set("datestyle", "iso", "mdy")),
+        ('SET search_path = "MySchema"', _set("search_path", "MySchema")),
+        ("SET x = ON", _set("x", "on")),
+        ("SET SESSION search_path TO DEFAULT", _set("search_path", "default")),
+        ("SET LOCAL x = 1", Set("x", (Literal(1),), local=True)),
+        ("SET session = 1", _set("session", 1)),
+        ("SET TIME ZONE 'UTC'", _set("timezone", "UTC")),
+        ("SET TRANSACTION READ ONLY", SetTransaction(("read only",))),
+        (
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            SetTransaction(("read write",), session=True),
+        ),
+        (
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED",
+            SetTransaction(("isolation level read committed",), session=True),
+        ),
+        ("SHOW TRANSACTION ISOLATION LEVEL", Show("transaction_isolation")),
+        ("show transaction_read_only", Show("transaction_read_only")),
+        ("SHOW TIME ZONE", Show("timezone")),
+        ("BEGIN READ ONLY", Begin(("read only",))),
+        ("BEGIN ISOLATION LEVEL SERIALIZABLE;", Begin(("isolation level serializable",))),
+        (
+            "BEGIN WORK ISOLATION LEVEL REPEATABLE READ, READ WRITE NOT DEFERRABLE",
+            Begin(("isolation level repeatable read", "read write", "not deferrable")),
+        ),
         ("SHOW server_version", Show("server_version")),
         ("SHOW ALL", Show("all")),
         ("BEGIN", Begin()),
@@ -141,6 +175,19 @@ def test_insert() -> None:
 )
 def test_session_and_transaction_statements(sql: str, expected: object) -> None:
     assert parse(sql) == expected
+
+
+def test_set_distinguishes_value_types() -> None:
+    assert parse("SET x = 1") != parse("SET x = TRUE")
+    assert parse("SET x = 1") != parse("SET x = 1.0")
+
+
+def test_quoted_names_are_not_bare_words() -> None:
+    assert parse('SELECT "is" FROM "cross" WHERE "in" = 1') == Select(
+        "cross", ("is",), Comparison("=", Column("in"), Literal(1))
+    )
+    assert parse("CREATE TABLE t (generated INT) ORDER BY (generated)").sort_key == ("generated",)
+    assert parse('CREATE TABLE t ("primary" INT) ORDER BY ("primary")').sort_key == ("primary",)
 
 
 def test_comments_and_whitespace_around_statement() -> None:
@@ -166,12 +213,18 @@ def test_comments_and_whitespace_around_statement() -> None:
         ("SELECT * FROM t ORDER a", 22),
         ("CREATE TABLE t (a INT)", 22),
         ("CREATE TABLE t (a INT) ORDER BY a", 32),
-        ("INSERT INTO t VALUES (1)", 14),
         ("INSERT INTO t (a, b) VALUES (1)", 28),
         ("INSERT INTO t (a) VALUES (b)", 26),
         ("INSERT INTO t (a) VALUES (begin)", 26),
-        ("INSERT INTO t (a) VALUES (1 = 1)", 28),
         ("SET x", 5),
+        ("SET x = 1,", 10),
+        ('SET x "to" 1', 6),
+        ('BEGIN "work"', 6),
+        ("BEGIN READ", 6),
+        ("BEGIN READ ONLY,", 16),
+        ("BEGIN ISOLATION LEVEL READ", 22),
+        ("SELECT * FROM t WHERE a = 1 = 2", 28),
+        ("SELECT a, FROM t", 10),
         ("", 0),
         ("hello", 0),
     ],
@@ -212,6 +265,66 @@ def test_syntax_errors_carry_position(sql: str, position: int) -> None:
         ("CREATE INDEX i ON t (a)", 7),
         ("INSERT INTO t (a) SELECT a FROM u", 18),
         ("INSERT INTO t (a) VALUES (NULL)", 26),
+        ("ANALYZE t", 0),
+        ("ALTER TABLE t ADD COLUMN b INT", 0),
+        ("TRUNCATE t", 0),
+        ("WITH x AS (SELECT a FROM t) SELECT a FROM x", 0),
+        ("START TRANSACTION", 0),
+        ("END", 0),
+        ("ABORT", 0),
+        ("COPY t FROM STDIN", 0),
+        ("SAVEPOINT PGJDBC_AUTOSAVE", 0),
+        ("VALUES (1)", 0),
+        ("ROLLBACK TO SAVEPOINT s", 9),
+        ("COMMIT AND CHAIN", 7),
+        ("SET ROLE admin", 4),
+        ("SET TRANSACTION SNAPSHOT 'x'", 16),
+        ("SELECT * FROM t WHERE t.a = 1", 23),
+        ("SELECT * FROM t WHERE a IS NULL", 24),
+        ("SELECT * FROM t WHERE a = NULL", 26),
+        ("SELECT * FROM t WHERE a IN (1)", 24),
+        ("SELECT * FROM t WHERE a NOT IN (1)", 24),
+        ("SELECT * FROM t WHERE a LIKE 'x'", 24),
+        ("SELECT * FROM t WHERE a BETWEEN 1 AND 2", 24),
+        ("SELECT * FROM t WHERE lower(a) = 'x'", 27),
+        ("SELECT * FROM t WHERE a + 1 = 2", 24),
+        ("SELECT * FROM t WHERE a = (SELECT 1)", 26),
+        ("SELECT * FROM t ORDER BY lower(a)", 30),
+        ("SELECT * FROM t ORDER BY a NULLS LAST", 27),
+        ("SELECT * FROM t ORDER BY a DESC NULLS LAST", 32),
+        ("SELECT * FROM t ORDER BY -a", 25),
+        ("SELECT * FROM (SELECT a FROM t)", 14),
+        ("CREATE TABLE IF NOT EXISTS t (a INT) ORDER BY (a)", 13),
+        ("CREATE TABLE t (a INT NOT NULL) ORDER BY (a)", 22),
+        ("CREATE TABLE t (a INT DEFAULT 1) ORDER BY (a)", 22),
+        ("CREATE TABLE t (a INT, PRIMARY KEY (a)) ORDER BY (a)", 23),
+        ("CREATE TABLE t AS SELECT * FROM u", 15),
+        ("CREATE TABLE t (a INT) PARTITION BY (a) ORDER BY (a)", 23),
+        ("INSERT INTO t (a) VALUES (1) RETURNING a", 29),
+        ("INSERT INTO t (a) VALUES (1) ON CONFLICT DO NOTHING", 29),
+        ("INSERT INTO t (a) VALUES (DEFAULT)", 26),
+        ("INSERT INTO t DEFAULT VALUES", 14),
+        ("INSERT INTO t SELECT * FROM u", 14),
+        ("INSERT INTO t (SELECT * FROM u)", 15),
+        ("INSERT INTO t VALUES (1)", 14),
+        ("INSERT INTO t (a) VALUES (1 = 1)", 28),
+        ("INSERT INTO t (a) VALUES (1 + 1)", 28),
+        ("INSERT INTO t (a) VALUES (now())", 29),
+        ("SELECT * FROM t CROSS JOIN u", 16),
+        ("SELECT * FROM t FULL JOIN u ON a = b", 16),
+        ("SELECT * FROM t NATURAL JOIN u", 16),
+        ("SELECT a FROM t WHERE a = 1 EXCEPT SELECT a FROM u", 28),
+        ("SELECT a FROM t INTERSECT SELECT a FROM u", 16),
+        ("SELECT a FROM t FETCH FIRST 1 ROWS ONLY", 16),
+        ("SELECT a FROM t LIMIT 1 FOR UPDATE", 24),
+        ("SELECT -1", 7),
+        ("SELECT $1", 7),
+        ("SELECT ?", 7),
+        ("SELECT NULL", 7),
+        ("SELECT (a) FROM t", 7),
+        ("SELECT a + 1 FROM t", 9),
+        ("SELECT a = 1 FROM t", 9),
+        ("SELECT *, a FROM t", 8),
     ],
 )
 def test_unsupported_syntax(sql: str, position: int) -> None:
@@ -219,3 +332,8 @@ def test_unsupported_syntax(sql: str, position: int) -> None:
         parse(sql)
     assert caught.value.code == "SQL_UNSUPPORTED"
     assert caught.value.position == position
+
+
+def test_unsupported_join_is_named_in_the_message() -> None:
+    with pytest.raises(SqlUnsupportedError, match="CROSS is not supported"):
+        parse("SELECT * FROM t CROSS JOIN u")

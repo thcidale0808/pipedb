@@ -117,22 +117,43 @@ class Insert:
 
 @dataclass(frozen=True, slots=True)
 class Set:
-    """``SET name {= | TO} value``; ``value`` is a constant or a bare word."""
+    """``SET [SESSION | LOCAL] name {= | TO} value, ...``.
+
+    A bare word is a string ``Literal``. ``SET TIME ZONE x`` sets ``timezone``.
+    """
 
     name: str
-    value: int | float | str | bool
+    values: tuple[Literal, ...]
+    local: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class SetTransaction:
+    """``SET TRANSACTION modes``, or ``SET SESSION CHARACTERISTICS AS TRANSACTION modes``.
+
+    ``modes`` are lower-case, such as ``"read only"`` or ``"isolation level serializable"``.
+    ``session`` is true for the second form, which sets the default for later transactions.
+    """
+
+    modes: tuple[str, ...]
+    session: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class Show:
-    """``SHOW name``; ``SHOW ALL`` has the name ``all``."""
+    """``SHOW name``; ``SHOW ALL`` has the name ``all``.
+
+    ``SHOW TRANSACTION ISOLATION LEVEL`` has the name ``transaction_isolation``, as in Postgres.
+    """
 
     name: str
 
 
 @dataclass(frozen=True, slots=True)
 class Begin:
-    pass
+    """``BEGIN [modes]``; see ``SetTransaction`` for ``modes``."""
+
+    modes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -145,4 +166,4 @@ class Rollback:
     pass
 
 
-Statement = Select | CreateTable | Insert | Set | Show | Begin | Commit | Rollback
+Statement = Select | CreateTable | Insert | Set | SetTransaction | Show | Begin | Commit | Rollback
