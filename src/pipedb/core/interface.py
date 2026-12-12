@@ -5,6 +5,8 @@ from os import PathLike
 from types import TracebackType
 from typing import Protocol, Self
 
+from pipedb.sql.executor import Result
+
 
 class Database(Protocol):
     """An open Database with exclusive access to its data directory."""
@@ -42,6 +44,16 @@ class Database(Protocol):
         Use the requested column order, or Table order when columns is None.
         An empty projection, duplicate column, or unknown column raises SchemaError.
         Advancing the iterator after the Database closes raises LockedError.
+        """
+        ...
+
+    def execute(self, sql: str, params: Sequence[object] = ()) -> Result:
+        """Run one SQL statement, with params replacing its ``?`` or ``$n`` parameters.
+
+        CREATE TABLE and INSERT finish before this returns. A SELECT captures the Active Parts
+        now and reads its rows lazily; advancing it after the Database closes raises LockedError.
+        BEGIN, COMMIT, ROLLBACK and SET do nothing: every INSERT commits at once, so ROLLBACK
+        cannot undo it. Missing or extra params raise ValueError.
         """
         ...
 
