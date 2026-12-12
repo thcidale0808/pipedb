@@ -1,0 +1,277 @@
+from pathlib import Path
+
+import pytest
+
+import pipedb
+from pipedb.errors import SchemaError, TableNotFoundError, ValidationError
+from pipedb.sql.ast import And, Column, Comparison, Literal, Not, Or, OrderItem, Param
+from pipedb.sql.parser import parse, parse_expression
+from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort, format_expr
+from pipedb.sql.planner import plan
+
+
+@pytest.fixture
+def db(data_dir: Path):
+    """A Table ``t`` with two Active Parts, and an empty Table with a quoted name."""
+    with pipedb.open(data_dir) as db:
+        db.create_table(
+            "t", [("a", "int"), ("b", "str"), ("c", "float"), ("d", "bool")], ["a", "b"]
+        )
+        for a in (1, 2):
+            db.insert_from_statement("t", ["a", "b", "c", "d"], [(a, "x", 1.5, True)])
+        db.create_table("Order", [("Id", "int")], ["Id"])
+        yield db
+
+
+def _plan(db, sql: str) -> PlanNode:
+    return plan(parse(sql), db._system)
+
+
+def _scan(db, *columns: str) -> Scan:
+    table = next(table for table in db._system.committed_tables() if table["table"] == "t")
+    return Scan(table, columns, tuple(db._system.active_parts("t")))
+
+
+def _lines(node: PlanNode) -> list[str]:
+    lines = [node.describe()]
+    while not isinstance(node, Scan):
+        node = node.child
+        lines.append(node.describe())
+    return lines
+
+
+# -- trees -----------------------------------------------------------------------------
+
+
+def test_select_star_scans_every_column(db) -> None:
+    every = ("a", "b", "c", "d")
+    tree = _plan(db, "SELECT * FROM t")
+
+    assert tree == Project(_scan(db, *every), every)
+    assert len(tree.child.parts) == 2
+
+
+def test_full_query_stacks_every_operator(db) -> None:
+    where = Comparison(">", Column("c"), Literal(1))
+    tree = _plan(db, "SELECT b FROM t WHERE c > 1 ORDER BY d DESC LIMIT 10")
+
+    assert tree == Project(
+        Limit(Sort(Filter(_scan(db, "b", "c", "d"), where), (OrderItem("d", True),)), 10),
+        ("b",),
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "columns"),
+    [
+        ("SELECT a FROM t", ("a",)),
+        ("SELECT c FROM t", ("c",)),
+        ("SELECT a FROM t WHERE c > 1", ("a", "c")),
+        ("SELECT a FROM t ORDER BY d", ("a", "d")),
+        ("SELECT d FROM t WHERE NOT (b = 'x' OR c = 1) ORDER BY a", ("a", "b", "c", "d")),
+        ("SELECT c, a, c FROM t", ("a", "c")),
+    ],
+)
+def test_scan_reads_only_the_columns_the_query_uses(db, sql: str, columns) -> None:
+    node = _plan(db, sql)
+    while not isinstance(node, Scan):
+        node = node.child
+    assert node.columns == columns
+
+
+def test_project_keeps_the_select_list_order_and_repeats(db) -> None:
+    assert _plan(db, "SELECT c, a, c FROM t") == Project(_scan(db, "a", "c"), ("c", "a", "c"))
+
+
+@pytest.mark.parametrize("limit", ["0", "$1"])
+def test_limit_keeps_zero_and_parameters(db, limit: str) -> None:
+    count = 0 if limit == "0" else Param(1)
+    assert _plan(db, f"SELECT a FROM t LIMIT {limit}") == Project(
+        Limit(_scan(db, "a"), count), ("a",)
+    )
+
+
+def test_empty_table_has_no_parts(db) -> None:
+    assert _plan(db, 'SELECT * FROM "Order"').child.parts == ()
+
+
+def test_parts_are_a_snapshot(db) -> None:
+    tree = _plan(db, "SELECT a FROM t")
+    db.insert_from_statement("t", ["a", "b", "c", "d"], [(3, "x", 1.5, True)])
+    assert len(tree.child.parts) == 2
+
+
+def test_planning_opens_no_part(db, data_dir: Path) -> None:
+    for path in data_dir.rglob("*.col"):
+        path.unlink()
+    _plan(db, "SELECT * FROM t WHERE a = 1 ORDER BY c")
+
+
+# -- sort ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("order_by", ["a", "a ASC", "a, b", "a, a", "a, a DESC, b"])
+def test_order_by_a_sort_key_prefix_needs_no_sort(db, order_by: str) -> None:
+    assert _plan(db, f"SELECT a, b FROM t ORDER BY {order_by}") == Project(
+        _scan(db, "a", "b"), ("a", "b")
+    )
+
+
+@pytest.mark.parametrize(
+    ("order_by", "keys"),
+    [
+        ("b", (OrderItem("b"),)),
+        ("b, a", (OrderItem("b"), OrderItem("a"))),
+        ("a DESC", (OrderItem("a", True),)),
+        ("a, b DESC", (OrderItem("a"), OrderItem("b", True))),
+        ("a, b, c", (OrderItem("a"), OrderItem("b"), OrderItem("c"))),
+        ("c, c DESC", (OrderItem("c"),)),
+    ],
+)
+def test_any_other_order_by_sorts(db, order_by: str, keys) -> None:
+    tree = _plan(db, f"SELECT a FROM t ORDER BY {order_by}")
+    assert isinstance(tree.child, Sort)
+    assert tree.child.keys == keys
+
+
+# -- errors ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "a = 'x'",
+        "b > 1",
+        "'x' = a",
+        "d = 1",
+        "a = TRUE",
+        "a = b",
+        "1 = 'x'",
+        "(a = 1) = 1",
+        "a = 1 AND b = 2",
+        "a = 1 OR NOT b = 2",
+        "a",
+        "1",
+        "NOT b",
+        "d AND a",
+    ],
+)
+def test_incompatible_types_fail_at_plan_time(db, where: str) -> None:
+    with pytest.raises(ValidationError) as caught:
+        _plan(db, f"SELECT a FROM t WHERE {where}")
+    assert caught.value.code == "VALUE_INVALID"
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        "a = 1.5",
+        "c = 1",
+        "a < c",
+        "b = 'x'",
+        "d",
+        "NOT d",
+        "TRUE",
+        "d = (a = 1)",
+        "a = ?",
+        "? = b",
+        "? = ?",
+        "?",
+        "d AND ?",
+    ],
+)
+def test_compatible_types_are_accepted(db, where: str) -> None:
+    tree = _plan(db, f"SELECT a FROM t WHERE {where}")
+    assert tree.child.expr == parse_expression(where)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT nope FROM t",
+        "SELECT a FROM t WHERE nope = 1",
+        "SELECT a FROM t WHERE d OR nope = ?",
+        "SELECT a FROM t ORDER BY nope",
+        "SELECT a FROM t ORDER BY a, nope",
+        'SELECT "A" FROM t',
+    ],
+)
+def test_unknown_column_is_a_schema_error(db, sql: str) -> None:
+    with pytest.raises(SchemaError, match="Unknown column"):
+        _plan(db, sql)
+
+
+def test_unknown_table(db) -> None:
+    with pytest.raises(TableNotFoundError):
+        _plan(db, "SELECT a FROM nope")
+
+
+def test_only_a_select_has_a_plan(db) -> None:
+    with pytest.raises(TypeError, match="Begin"):
+        _plan(db, "BEGIN")
+
+
+# -- describe --------------------------------------------------------------------------
+
+
+def test_describe_gives_one_line_per_node(db) -> None:
+    assert _lines(
+        _plan(db, "SELECT b FROM t WHERE c > 1 AND b <> 'it''s' ORDER BY d DESC, a LIMIT 10")
+    ) == [
+        "Project (b)",
+        "Limit (10)",
+        "Sort (d DESC, a)",
+        "Filter (c > 1 AND b <> 'it''s')",
+        "Scan t (parts 2) cols=[a, b, c, d]",
+    ]
+
+
+def test_describe_quotes_names_and_shows_parameters(db) -> None:
+    assert _lines(_plan(db, 'SELECT "Id" FROM "Order" LIMIT ?')) == [
+        'Project ("Id")',
+        "Limit ($1)",
+        'Scan "Order" (parts 0) cols=["Id"]',
+    ]
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "a = 1 AND b = 'x' AND d",
+        "a = 1 AND b = 'x' OR d",
+        "(a = 1 OR d) AND b = 'x'",
+        "a = 1 OR (d OR b = 'x')",
+        "a = 1 AND (d AND b = 'x')",
+        "NOT (d OR a = 1)",
+        "NOT NOT a = -1",
+        "(a = 1) = TRUE",
+        "(NOT d) = FALSE",
+        "c >= 1.5",
+        '"Mixed" = "select"',
+        "\"true\" = 'it''s'",
+    ],
+)
+def test_format_expr_round_trips(sql: str) -> None:
+    assert format_expr(parse_expression(sql)) == sql
+
+
+def test_format_expr_stays_on_one_line() -> None:
+    expr = Comparison("=", Column("b"), Literal("x\ny" + chr(0x2028) + "é"))
+    text = format_expr(expr)
+    assert text == "b = 'x\\ny\\u2028é'"
+    assert len(text.splitlines()) == 1
+
+
+@pytest.mark.parametrize(("word", "kind"), [("AND", And), ("OR", Or)])
+def test_long_chains_do_not_hit_the_recursion_limit(db, word: str, kind: type) -> None:
+    where = f" {word} ".join(["a = 1"] * 5000)
+    tree = _plan(db, f"SELECT a FROM t WHERE {where}")
+    assert isinstance(tree.child.expr, kind)
+    assert tree.child.describe() == f"Filter ({where})"
+
+
+def test_deep_nesting_within_the_parser_limit_plans(db) -> None:
+    where = "NOT (" * 50 + "d" + ")" * 50
+    tree = _plan(db, f"SELECT a FROM t WHERE {where}")
+    assert isinstance(tree.child.expr, Not)
+    assert tree.child.describe().startswith("Filter (NOT NOT ")
