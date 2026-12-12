@@ -58,3 +58,13 @@ def test_data_dir_is_fresh_tmp_path(data_dir: Path, tmp_path: Path, case: int) -
     assert data_dir.is_dir()
     assert list(data_dir.iterdir()) == []
     (data_dir / f"marker-{case}").touch()
+
+
+def test_sql_syntax_error_carries_position() -> None:
+    from pipedb.errors import SqlSyntaxError
+
+    error = SqlSyntaxError("unexpected character '#'", position=7)
+    assert isinstance(error, PipeDBError)
+    assert error.code == "SQL_SYNTAX"
+    assert error.position == 7
+    assert str(error) == "[SQL_SYNTAX] unexpected character '#' at position 7"

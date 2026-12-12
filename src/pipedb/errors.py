@@ -70,3 +70,16 @@ class CsvInsertError(PipeDBError):
         self.committed_chunks = len(op_ids)
         self.chunk = chunk
         self.row = row
+
+
+class SqlSyntaxError(PipeDBError):
+    """SQL text could not be tokenized or parsed.
+
+    ``position`` is the 0-based character offset in the SQL text where the problem was found.
+    """
+
+    code = "SQL_SYNTAX"
+
+    def __init__(self, message: str, *, position: int, code: str | None = None) -> None:
+        super().__init__(f"{message} at position {position}", code=code)
+        self.position = position
