@@ -1,6 +1,11 @@
 # pipedb
 
+A small column-oriented database in Python. Use it from Python, through
+its DB-API driver, or from Postgres clients such as `psql` and DBeaver.
+
 ## Setup
+
+pipedb needs Python 3.11 or later and has no other dependencies.
 
 ```bash
 python3 -m venv .venv
@@ -8,73 +13,425 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 ```
 
-## Development
+## Walkthrough
 
-```bash
-pytest           # run tests
-ruff check .     # lint
-ruff format .    # format
-python -m pipedb demo # run the demo
+These steps use one Table, `events`, from every client. Run them in
+order, in an empty directory with the virtual environment active. They
+create the data directory `data` there; delete it to start again.
+
+Only one process can have a data directory open, so each Python step
+closes the Database before the next one opens it.
+
+### Python
+
+`pipedb.open(path)` creates the data directory if needed and locks it
+until the `with` block ends.
+
+```python
+from pathlib import Path
+
+import pipedb
+
+Path("events.csv").write_text("ts,user,score\n3,cam,1.5\n4,ada,4.5\n5,bob,2.0\n")
+
+with pipedb.open("data") as db:
+    db.create_table(
+        "events",
+        columns=[("ts", "int"), ("user", "str"), ("score", "float")],
+        sort_key=["ts"],
+    )
+    db.insert_from_statement(
+        "events", columns=["ts", "user", "score"], values=[(2, "bob", 3.0), (1, "ada", 2.5)]
+    )
+    print(db.insert_from_file("events", "events.csv", chunk_size=2))
+
+    for row in db.scan("events", columns=["ts", "user"]):
+        print(row)
 ```
 
-## Usage
+```text
+[3, 4]
+(1, 'ada')
+(2, 'bob')
+(3, 'cam')
+(4, 'ada')
+(5, 'bob')
+```
 
-Use `pipedb.open(path)` as a context manager. It creates the data directory
-if needed, acquires its lock and releases the lock when the context exits.
+Creating a Table and each insert from a statement return one Operation
+ID. A CSV insert returns one per Chunk of `chunk_size` rows, here 3 and 4.
+Each insert and each Chunk writes one Part, so `events` now has three.
+`db.scan` reads the rows in Sort Key order.
 
-With an `events.csv` file whose header is `ts,user,score`:
+`db.execute` runs [SQL](#sql), with `?` or `$1` for parameters. Its result
+yields the rows and has their `columns`:
 
 ```python
 import pipedb
 
 with pipedb.open("data") as db:
-    create_id = db.create_table(
-        "events",
-        columns=[("ts", "int"), ("user", "str"), ("score", "float")],
-        sort_key=["ts"],
+    result = db.execute(
+        "SELECT user, score FROM events WHERE score >= ? ORDER BY score DESC", [2.5]
     )
-    statement_id = db.insert_from_statement(
-        "events", columns=["ts", "user", "score"], values=[(1, "ada", 2.5)]
-    )
-    csv_ids = db.insert_from_file("events", "events.csv", chunk_size=2)
+    print([name for name, _ in result.columns])
+    print(list(result))
 ```
 
-Table creation and statement inserts each return one Operation ID. A CSV
-insert returns one Operation ID per committed Chunk in file order. If a
-Chunk fails, earlier Chunks stay committed and processing stops.
+```text
+['user', 'score']
+[('ada', 4.5), ('bob', 3.0), ('ada', 2.5)]
+```
+
+### EXPLAIN ANALYZE
+
+`EXPLAIN` shows a Query Plan without reading any Part. `EXPLAIN ANALYZE`
+also runs the Query and shows what each Operator did:
+
+```python
+import pipedb
+
+with pipedb.open("data") as db:
+    for (line,) in db.execute(
+        "EXPLAIN ANALYZE SELECT user FROM events"
+        " WHERE ts >= 3 AND score >= 2 ORDER BY score DESC LIMIT 1"
+    ):
+        print(line)
+```
+
+```text
+Project (user) (actual rows=1 time=0.146 ms)
+  ->  Limit (1) (actual rows=1 time=0.145 ms)
+        ->  Sort (score DESC) (actual rows=1 time=0.145 ms)
+              ->  Filter (ts >= 3 AND score >= 2) (actual rows=2 time=0.142 ms)
+                    ->  Scan events (parts 2 of 3, 1 pruned) cols=[ts, user, score] (actual rows=3 time=0.139 ms parts_read=2 bytes_read=174)
+Planning Time: 0.038 ms
+Execution Time: 0.160 ms
+```
+
+Read it from the bottom up, because each Operator takes rows from the one
+indented under it:
+
+- `Scan` skipped one of the three Parts: its `ts` values are 1 and 2, so
+  it cannot match `ts >= 3`. It read the other two Parts, three rows and
+  174 bytes. `cols` lists the only columns it read.
+- `Filter` kept two of those rows.
+- `Sort` is there because `score` is not the Sort Key. `ORDER BY ts`
+  would need no `Sort`, because the rows already arrive in that order.
+- `Limit` took one row from `Sort`, and `Project` kept the `user` column.
+
+An Operator's time includes the Operators under it.
+
+### DB-API
+
+`pipedb.connect(path)` opens the same data directory with the standard
+Python database interface ([PEP 249](https://peps.python.org/pep-0249/)).
+Parameters are written `?`.
+
+```python
+import pipedb
+from pipedb import dbapi
+
+with pipedb.connect("data") as connection:
+    cursor = connection.cursor()
+    cursor.executemany(
+        "INSERT INTO events (ts, user, score) VALUES (?, ?, ?)",
+        [(6, "cam", 3.5), (7, "ada", 1.0)],
+    )
+    print(cursor.rowcount)
+
+    cursor.execute("SELECT ts, score FROM events WHERE user = ?", ("ada",))
+    print(cursor.fetchall())
+
+    try:
+        cursor.execute("SELECT * FROM missing")
+    except dbapi.ProgrammingError as error:
+        print(error.code, "-", error)
+```
+
+```text
+2
+[(1, 2.5), (4, 4.5), (7, 1.0)]
+TABLE_NOT_FOUND - [TABLE_NOT_FOUND] Table 'missing' does not exist
+```
+
+`executemany` writes all its rows as one Part. Every `INSERT` commits at
+once, so `commit()` does nothing and there is no `rollback()`.
+
+### psql
+
+Start the Server in one terminal:
+
+```bash
+python -m pipedb serve data
+```
+
+Then connect from another. Any Postgres client works the same way:
+
+| Setting | Value |
+| --- | --- |
+| Host | `127.0.0.1` |
+| Port | `5432`, or the one given to `serve` with `--port` |
+| Database and user | any; `pipedb` if the client needs one |
+| Password | any, or none |
+| SSL mode | `prefer` or `disable`; the Server has no TLS |
+
+```bash
+psql -h 127.0.0.1 -c "SELECT * FROM events WHERE ts >= 5"
+```
+
+```text
+ ts | user | score
+----+------+-------
+  5 | bob  |     2
+  6 | cam  |   3.5
+  7 | ada  |     1
+(3 rows)
+```
+
+```bash
+psql -h 127.0.0.1 -c "INSERT INTO events (ts, user, score) VALUES (8, 'dan', 5.0)"
+```
+
+```text
+INSERT 0 1
+```
+
+`psql` commands such as `\d` and `\dt` do not work: they report no
+Tables, because they send catalog queries that pipedb cannot run. List
+the Tables with SQL:
+
+```bash
+psql -h 127.0.0.1 -c "SELECT table_name FROM information_schema.tables"
+```
+
+```text
+ table_name
+------------
+ events
+(1 row)
+```
+
+### DBeaver
+
+With the Server running, create a connection with DBeaver's stock
+PostgreSQL driver: host `127.0.0.1`, port `5432`, database and user
+`pipedb`, any password. The Tables are under `pipedb` > `Schemas` >
+`public` > `Tables`. The navigator shows their columns, and the data grid
+reads, sorts and pages rows. To run a Query, open an SQL editor:
+
+```sql
+SELECT user, score FROM events WHERE ts >= 5 ORDER BY score DESC;
+EXPLAIN ANALYZE SELECT * FROM events WHERE ts >= 5;
+```
+
+DBeaver fills its navigator with joins over the Postgres catalog, which
+pipedb cannot run. `src/pipedb/pg/compat.py` has one rule per query that
+matters. Any other catalog query returns no rows, and the Server logs a
+`No answer for a catalog query` warning with its SQL. To see every query
+a client sends, run `python -m pipedb serve data --log-queries`.
+
+Stop the Server with Ctrl-C in its terminal before opening `data` from
+Python again.
+
+## SQL
+
+pipedb runs one statement at a time, with an optional `;` at the end:
+
+```sql
+CREATE TABLE users (email TEXT, age INT, admin BOOLEAN) ORDER BY (email);
+INSERT INTO users (email, age, admin) VALUES ('ada@example.com', 36, TRUE), ('bob@example.com', 41, FALSE);
+SELECT * FROM users;
+SELECT email, age FROM users WHERE (age > 40 OR admin) AND NOT email = 'x' ORDER BY age DESC, email LIMIT 10;
+EXPLAIN SELECT email FROM users;
+EXPLAIN ANALYZE SELECT email FROM users;
+SELECT version(), current_database(), current_schema(), current_user;
+SHOW server_version;
+SET application_name = 'docs';
+BEGIN;
+COMMIT;
+ROLLBACK;
+DEALLOCATE ALL;
+```
+
+- In `CREATE TABLE`, `ORDER BY` names the Sort Key and is required.
+- `INSERT` needs its column list, with every column of the Table.
+- `WHERE` takes `=`, `<>`, `!=`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`
+  and parentheses.
+- `BEGIN`, `COMMIT`, `ROLLBACK` and `SET` are accepted but do nothing:
+  `ROLLBACK` cannot undo an `INSERT`.
+
+| Type | Also written | Python |
+| --- | --- | --- |
+| `BIGINT` | `INT`, `INTEGER` | `int`, 64 bits |
+| `DOUBLE PRECISION` | `FLOAT`, `REAL` | `float`, finite |
+| `TEXT` | `VARCHAR`, `VARCHAR(n)`; `n` is ignored | `str` |
+| `BOOLEAN` | | `bool` |
+
+No column can hold `NULL`.
+
+### Unsupported SQL
+
+pipedb recognises the SQL below but does not run it, and raises
+`SQL_UNSUPPORTED`. Other text that is not in the grammar raises
+`SQL_SYNTAX`.
+
+Statements that start with `ABORT`, `ALTER`, `ANALYZE`, `CALL`,
+`CHECKPOINT`, `CLOSE`, `CLUSTER`, `COMMENT`, `COPY`, `DECLARE`, `DELETE`,
+`DISCARD`, `DO`, `DROP`, `END`, `EXECUTE`, `FETCH`, `GRANT`, `LISTEN`,
+`LOAD`, `LOCK`, `MERGE`, `MOVE`, `NOTIFY`, `PREPARE`, `REFRESH`,
+`REINDEX`, `RELEASE`, `RESET`, `REVOKE`, `SAVEPOINT`, `START`, `TABLE`,
+`TRUNCATE`, `UNLISTEN`, `UPDATE`, `VACUUM`, `VALUES` or `WITH`.
+
+In a `SELECT`:
+
+- Clauses: `CROSS`, `EXCEPT`, `FETCH`, `FOR`, `FULL`, `GROUP`, `HAVING`,
+  `INNER`, `INTERSECT`, `JOIN`, `LEFT`, `NATURAL`, `OFFSET`, `RIGHT`,
+  `TABLESAMPLE`, `UNION` and `WINDOW`.
+- Predicates: `BETWEEN`, `COLLATE`, `ILIKE`, `IN`, `IS`, `ISNULL`, `LIKE`,
+  `NOTNULL` and `SIMILAR`, also after `NOT`.
+
+In a `CREATE TABLE`:
+
+- Table constraints: `CHECK`, `CONSTRAINT`, `FOREIGN`, `LIKE`, `PRIMARY`
+  and `UNIQUE`.
+- Column constraints: `NULL`, `NOT NULL`, `CHECK`, `COLLATE`,
+  `CONSTRAINT`, `DEFAULT`, `GENERATED`, `PRIMARY`, `REFERENCES` and
+  `UNIQUE`.
+- Table options: `AS`, `ENGINE`, `INHERITS`, `ON`, `PARTITION`,
+  `TABLESPACE`, `USING` and `WITH`.
+
+Every other case has an example here:
+
+```sql
+-- SELECT: what it returns
+SELECT DISTINCT user FROM events;
+SELECT *, ts FROM events;
+SELECT ts + 1 FROM events;
+SELECT ts = 1 FROM events;
+SELECT 1;
+SELECT count(ts) FROM events;
+SELECT ts AS time FROM events;
+SELECT events.ts FROM events;
+
+-- SELECT: the functions that take no Table, such as version()
+SELECT version() AS v;
+SELECT version(), ts FROM events;
+SELECT version() FROM events;
+
+-- SELECT: what it reads
+SELECT * FROM events, users;
+SELECT * FROM events e;
+SELECT * FROM (SELECT ts FROM events);
+SELECT * FROM generate_series(1, 3);
+SELECT * FROM events JOIN users ON user = email;
+
+-- SELECT: WHERE, ORDER BY and LIMIT
+SELECT * FROM events WHERE user = NULL;
+SELECT * FROM events WHERE user IS NULL;
+SELECT * FROM events WHERE user NOT LIKE 'a%';
+SELECT * FROM events WHERE ts + 1 = 2;
+SELECT * FROM events WHERE lower(user) = 'ada';
+SELECT * FROM events WHERE ts = (SELECT 1);
+SELECT * FROM events ORDER BY 1;
+SELECT * FROM events ORDER BY ts NULLS LAST;
+SELECT * FROM events ORDER BY ts USING <;
+SELECT * FROM events LIMIT ALL;
+SELECT * FROM events LIMIT 10 OFFSET 20;
+
+-- EXPLAIN
+EXPLAIN (ANALYZE) SELECT * FROM events;
+EXPLAIN VERBOSE SELECT * FROM events;
+EXPLAIN SELECT version();
+EXPLAIN INSERT INTO events (ts) VALUES (1);
+
+-- CREATE
+CREATE INDEX i ON events (user);
+CREATE TABLE IF NOT EXISTS t (a INT) ORDER BY (a);
+CREATE TABLE other.t (a INT) ORDER BY (a);
+CREATE TABLE t AS SELECT * FROM events;
+CREATE TABLE t (a INT, PRIMARY KEY (a)) ORDER BY (a);
+CREATE TABLE t (a INT NOT NULL) ORDER BY (a);
+CREATE TABLE t (a INT) PARTITION BY (a) ORDER BY (a);
+
+-- INSERT
+INSERT INTO events VALUES (1, 'ada', 2.5);
+INSERT INTO events AS e (ts) VALUES (1);
+INSERT INTO events (ts) SELECT age FROM users;
+INSERT INTO events DEFAULT VALUES;
+INSERT INTO events (ts) OVERRIDING USER VALUE VALUES (1);
+INSERT INTO events (ts) VALUES (DEFAULT);
+INSERT INTO events (ts) VALUES (NULL);
+INSERT INTO events (ts) VALUES (1 + 1);
+INSERT INTO events (ts) VALUES (1 = 1);
+INSERT INTO events (ts) VALUES ((1));
+INSERT INTO events (ts) VALUES (1) RETURNING ts;
+INSERT INTO events (ts) VALUES (1) ON CONFLICT DO NOTHING;
+
+-- SET and transactions
+SET SESSION AUTHORIZATION ada;
+SET CONSTRAINTS ALL DEFERRED;
+SET NAMES 'UTF8';
+SET ROLE ada;
+SET SCHEMA 'public';
+SET TIME ZONE INTERVAL '1' HOUR;
+SET TRANSACTION SNAPSHOT 'x';
+COMMIT AND CHAIN;
+COMMIT PREPARED 'x';
+ROLLBACK TO SAVEPOINT s;
+
+-- SHOW of an unknown setting, and writes to the Postgres catalog
+SHOW work_mem;
+INSERT INTO pg_type (oid) VALUES (1);
+CREATE TABLE pg_type (a INT) ORDER BY (a);
+```
+
+The Server also rejects `SET client_encoding` to anything but UTF8. It
+accepts a few more `SELECT` forms than this list, only so that DBeaver's
+data grid works.
+
+## Errors
+
+Exceptions derived from `pipedb.errors.PipeDBError` expose `code` and
+`message`, and display as `[CODE] message`. The DB-API driver raises the
+matching PEP 249 exception from `pipedb.dbapi`, with the same `code`.
+Postgres clients receive the SQLSTATE; `\errverbose` shows it in `psql`.
+
+| Code | SQLSTATE | DB-API exception | Meaning |
+| --- | --- | --- | --- |
+| `PIPEDB_ERROR` | `XX000` | `DatabaseError` | Base error |
+| `LOCKED` | `57P01` | `OperationalError` | The data directory is locked or the Database is closed |
+| `TABLE_EXISTS` | `42P07` | `ProgrammingError` | A Table with that name already exists |
+| `TABLE_NOT_FOUND` | `42P01` | `ProgrammingError` | The requested Table does not exist |
+| `SCHEMA_INVALID` | `42000` | `ProgrammingError` | Invalid Table definition or mismatched columns, including a CSV header |
+| `VALUE_INVALID` | `22000` | `DataError` | Invalid value, including a bad CSV record |
+| `DATA_CORRUPT` | `XX001` | `InternalError` | Stored data is corrupt |
+| `PART_WRITE_FAILED` | `58030` | `OperationalError` | A CSV Chunk could not be read or committed |
+| `PARAM_COUNT` | `42P02` | `ProgrammingError` | More or fewer values than the statement has parameters |
+| `SQL_SYNTAX` | `42601` | `ProgrammingError` | The SQL is not valid |
+| `SQL_UNSUPPORTED` | `0A000` | `NotSupportedError` | The SQL uses a feature in [Unsupported SQL](#unsupported-sql) |
+
+The Server has more SQLSTATEs for problems with a connection or its
+parameters:
+
+| SQLSTATE | Meaning |
+| --- | --- |
+| `08P01` | The client broke the wire protocol |
+| `0A000` | A parameter is `NULL` or has an unsupported type or format, or the client encoding is not UTF8 |
+| `22003`, `22021`, `22P02`, `22P03` | A parameter is out of range, is not valid text, or does not match its type |
+| `26000`, `34000` | No such prepared statement or portal |
+| `42P05`, `42P03` | That prepared statement or portal already exists |
+| `53300` | 100 connections are already open |
+| `55000` | The portal cannot be run again |
+| `57P01` | The Server is stopping |
+| `XX000` | Internal error; the Server's log has the details |
+
+If a CSV Chunk fails, earlier Chunks stay committed and processing stops.
 `pipedb.errors.CsvInsertError` reports the number of committed Chunks
 (`committed_chunks`), their `op_ids`, the failed zero-based `chunk`, and
 the one-based data-record `row` when a specific row failed. The CSV
 header is excluded from row numbering.
 
-Exceptions derived from `pipedb.errors.PipeDBError` expose `code` and
-`message`, and display as `[CODE] message`.
-
-| Code | Meaning |
-| --- | --- |
-| `PIPEDB_ERROR` | Base error |
-| `LOCKED` | The data directory is locked or the Database is closed |
-| `TABLE_EXISTS` | A Table with that name already exists |
-| `TABLE_NOT_FOUND` | The requested Table does not exist |
-| `SCHEMA_INVALID` | Invalid Table definition or mismatched columns, including a CSV header |
-| `VALUE_INVALID` | Invalid value, including a bad CSV record |
-| `DATA_CORRUPT` | Stored data is corrupt |
-| `PART_WRITE_FAILED` | A CSV Chunk could not be read or committed |
-| `PARAM_COUNT` | More or fewer values than the statement has parameters |
-
-Run `python -m pipedb demo` to see both insert methods against a temporary
-Database. The demo prints the Operation IDs, the raw records from the
-Catalog, Operation Log and Part Registry, and the recovery marker.
-
 ## Server
-
-`python -m pipedb serve DATA_DIR [--port 5432]` serves a Database to
-Postgres clients such as `psql`:
-
-```bash
-python -m pipedb serve data
-psql -h 127.0.0.1 -c "SELECT * FROM events LIMIT 10"
-```
 
 The Server holds the data directory lock until Ctrl-C stops it, after
 statements in progress finish (for up to 10 seconds). It has no
@@ -92,18 +449,20 @@ It supports the simple and extended query protocols, with one SQL
 statement per query. Parameters and results use the text or the binary
 format, except that `numeric` parameters must be text.
 `BEGIN`, `COMMIT` and `ROLLBACK` undo nothing, because every `INSERT`
-commits at once; a result read in batches stays open between them. Errors carry a Postgres SQLSTATE, such as `42601` for a
-syntax error.
+commits at once; a result read in batches stays open between them.
 
-### DBeaver
+## Development
 
-DBeaver connects with its stock PostgreSQL driver: host `127.0.0.1`, the
-Server's port, database and user `pipedb`, any password. The navigator
-shows the Tables and their columns, and the data grid reads, sorts and
-pages rows.
+```bash
+pytest           # run tests
+ruff check .     # lint
+ruff format .    # format
+python -m pipedb demo # run the demo
+```
 
-DBeaver fills its navigator with joins over the Postgres catalog, which
-pipedb cannot run. `src/pipedb/pg/compat.py` has one rule per query that
-matters. Any other catalog query returns no rows, and the Server logs a
-`No answer for a catalog query` warning with its SQL. To see every query
-a client sends, run `python -m pipedb serve data --log-queries`.
+The demo inserts rows with both insert methods into a temporary Database.
+It prints the Operation IDs, the raw records from the Catalog, Operation
+Log and Part Registry, and the recovery marker.
+
+`tests/test_readme.py` runs this README's Python, SQL and `psql` snippets
+and checks the output shown.
