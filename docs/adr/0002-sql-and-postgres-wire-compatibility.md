@@ -43,7 +43,7 @@ Joins, aggregates, `GROUP BY`, `UPDATE`, `DELETE`, `DROP`, transactions, authent
 
 ## Provisional
 
-- **Snapshot reads (T15).** A Query sees the Active Parts at the moment it starts. Part immutability lets a Scan proceed without a lock once it has its Snapshot. Each Part is already sorted, so the Scan uses `heapq.merge` to produce rows in Sort Key order.
+- **Snapshot reads (T15).** A Query sees the Active Parts at the moment it starts. Part immutability lets a Scan proceed without a lock once it has its Snapshot. Each Part is already sorted, so the Scan merges them to produce rows in Sort Key order, and reads a Part only once the merge reaches its first row, which it knows from the Part Stats.
   ```mermaid
   sequenceDiagram
       participant Query
@@ -57,7 +57,7 @@ Joins, aggregates, `GROUP BY`, `UPDATE`, `DELETE`, `DROP`, transactions, authent
       Registry-->>Query: Snapshot
       Query->>Lock: Release
       par Scan
-          Query->>Query: Merge Parts in the Snapshot with heapq.merge
+          Query->>Query: Merge Parts in the Snapshot in Sort Key order
       and Concurrent insert
           Insert->>Lock: Acquire
           Insert->>Registry: Commit a new Active Part
