@@ -319,6 +319,78 @@ def test_empty_query(connect, sql):
     assert connect().query(sql) == [EmptyQueryResponse()]
 
 
+def test_several_statements_in_one_query(loaded):
+    begin, description, *rows, complete = loaded.query("BEGIN; SELECT a FROM t")
+
+    assert begin == CommandComplete("BEGIN")
+    assert [field.name for field in description.fields] == ["a"]
+    assert numbers(rows) == [0, 1, 2, 3, 4]
+    assert complete == CommandComplete("SELECT 5")
+    assert loaded.status == "T"
+    # A second ReadyForQuery would come before this reply.
+    assert loaded.query(";COMMIT;; ROLLBACK; -- end") == [
+        CommandComplete("COMMIT"),
+        CommandComplete("ROLLBACK"),
+    ]
+    assert loaded.status == "I"
+
+
+@pytest.mark.parametrize(
+    ("bad", "sqlstate", "position"),
+    [
+        ("SELECT * FORM t", "42601", 10),
+        ("#", "42601", 1),
+        ("~", "0A000", 1),
+        ("SELECT 'open; COMMIT", "42601", 8),
+        ("COMMIT /* open; COMMIT", "42601", 8),
+        ("DELETE FROM t", "0A000", 1),
+        ("SELECT a FROM missing", "42P01", None),
+    ],
+)
+def test_error_skips_the_remaining_statements(connect, db, bad, sqlstate, position):
+    client = connect()
+    client.query(CREATE)
+    before = f"{INSERT}; "
+
+    inserted, error = client.query(f"{before}{bad}; CREATE TABLE u (a INT) ORDER BY (a)")
+
+    assert inserted == CommandComplete("INSERT 0 2")
+    assert error.sqlstate == sqlstate
+    expected = None if position is None else str(len(before) + position)
+    assert dict(error.fields).get("P") == expected
+    assert len(list(db.scan("t"))) == 2
+    assert only_error(client.query("SELECT a FROM u")).sqlstate == "42P01"
+
+
+def test_semicolons_in_strings_and_comments_do_not_split(connect, db):
+    client = connect()
+    client.query(CREATE)
+
+    assert client.query(
+        "INSERT INTO t (a, b, c, d) /* ; /* ; */ ; */ VALUES -- ; '\n"
+        " (1, 'x;''; y', 0.5, TRUE); COMMIT"
+    ) == [CommandComplete("INSERT 0 1"), CommandComplete("COMMIT")]
+    assert [row[1] for row in db.execute("SELECT * FROM t")] == ["x;'; y"]
+
+
+def test_catalog_query_beyond_the_engine_among_several_statements(connect):
+    sql = "SELECT 'a;b'::regclass FROM pg_catalog.pg_class c; COMMIT"
+    description, *complete = connect().query(sql)
+    assert isinstance(description, RowDescription)
+    assert complete == [CommandComplete("SELECT 0"), CommandComplete("COMMIT")]
+
+
+def test_parse_takes_one_statement(loaded):
+    assert only_error(loaded.batch(Parse("", "BEGIN; SELECT a FROM t"))).sqlstate == "42601"
+
+
+def test_portals_end_with_their_block_inside_a_query(loaded):
+    loaded.query("BEGIN")
+    loaded.batch(Parse("s", "SELECT a FROM t"), Bind("p", "s"), Execute("p", 1))
+    loaded.query("COMMIT; BEGIN")
+    assert only_error(loaded.batch(Execute("p"))).sqlstate == "34000"
+
+
 def test_syntax_error_keeps_the_connection_usable(connect):
     client = connect()
 
@@ -1000,7 +1072,8 @@ def test_closing_the_server_disconnects_idle_clients(db):
     assert_fatal(silent, "57P01")
 
 
-def test_closing_the_server_lets_a_statement_finish_but_starts_no_other(db, monkeypatch):
+@pytest.mark.parametrize("queries", [[INSERT, INSERT], [f"{INSERT}; {INSERT}"]])
+def test_closing_the_server_lets_a_statement_finish_but_starts_no_other(db, monkeypatch, queries):
     entered, release = threading.Event(), threading.Event()
     execute = db.execute
 
@@ -1014,12 +1087,14 @@ def test_closing_the_server_lets_a_statement_finish_but_starts_no_other(db, monk
     with running(Server(db, port=0)) as server:
         client = Client(server.server_address[1])
         client.start()
-        client.send(Query(INSERT), Query(INSERT))
+        client.send(*map(Query, queries))
         assert entered.wait(10)
         # Let the INSERT go on only once the Server is closing.
         threading.Thread(target=lambda: (wait_until(lambda: server.closing), release.set())).start()
 
-    assert client.until_ready() == [CommandComplete("INSERT 0 2")]
+    assert client.receive() == CommandComplete("INSERT 0 2")
+    if len(queries) == 2:
+        assert client.receive() == ReadyForQuery("I")
     assert_fatal(client, "57P01")
     assert len(list(db.scan("t"))) == 2
 

@@ -235,7 +235,8 @@ Python again.
 
 ## SQL
 
-pipedb runs one statement at a time, with an optional `;` at the end:
+`db.execute` and the DB-API take one statement at a time, with an optional
+`;` at the end. A client of the [Server](#server) can send several at once:
 
 ```sql
 CREATE TABLE users (email TEXT, age INT, admin BOOLEAN) ORDER BY (email);
@@ -451,9 +452,12 @@ the `public` schema. An unqualified name such as `pg_type` means the
 `pg_catalog` table, so a Table of that name must be written
 `public.pg_type`.
 
-It supports the simple and extended query protocols, with one SQL
-statement per query. Parameters and results use the text or the binary
-format, except that `numeric` parameters must be text.
+It supports the simple and extended query protocols. A simple query, such
+as `psql -c "BEGIN; SELECT ts FROM events"`, can hold several statements
+separated by `;`. They run in order, and an error skips the rest but,
+unlike in Postgres, does not undo the `INSERT`s before it. The extended
+protocol takes one statement per `Parse`. Parameters and results use the
+text or the binary format, except that `numeric` parameters must be text.
 `BEGIN`, `COMMIT` and `ROLLBACK` undo nothing, because every `INSERT`
 commits at once; a result read in batches stays open between them.
 
