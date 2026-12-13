@@ -2,6 +2,7 @@
 
 import math
 import re
+from collections.abc import Mapping
 from enum import StrEnum
 
 from pipedb.errors import SchemaError, ValidationError
@@ -46,6 +47,17 @@ def validate(value: object, column_type: ColumnType) -> int | float | str | bool
         return value
 
     raise ValidationError(f"Expected {column_type}, got {type(value).__name__}")
+
+
+def is_row(value: object) -> bool:
+    """Tell whether ``value`` can hold one value per column or parameter, as a tuple does.
+
+    Any object with a length and indexing can, such as a NumPy array. A string or binary data
+    cannot: passing one means a forgotten ``(value,)``, not one value per character or byte.
+    """
+    if isinstance(value, (str, bytes, bytearray, memoryview, Mapping)):
+        return False
+    return hasattr(type(value), "__len__") and hasattr(type(value), "__getitem__")
 
 
 def validate_identifier(name: object) -> None:

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from pipedb.core.part import Part
 from pipedb.core.system import SystemTables
-from pipedb.core.types import ColumnType, validate
+from pipedb.core.types import ColumnType, is_row, validate
 from pipedb.errors import CsvInsertError, SchemaError, TableNotFoundError, ValidationError
 
 
@@ -27,6 +27,8 @@ def insert_from_statement(
 
     rows = []
     for row in values:
+        if not is_row(row):
+            raise ValidationError(f"Row must be a tuple or list, got {type(row).__name__}")
         if len(row) != len(columns):
             raise ValidationError("Row width does not match the insert columns")
         rows.append(

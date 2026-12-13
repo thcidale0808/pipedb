@@ -61,6 +61,27 @@ def test_invalid_insert_leaves_system_files_unchanged(events_db, data_dir, colum
     assert [path.read_bytes() for path in paths] == before
 
 
+@pytest.mark.parametrize(
+    ("column_type", "row"),
+    [
+        ("str", "xy"),
+        ("int", b"xy"),
+        ("int", bytearray(b"xy")),
+        ("int", memoryview(b"xy")),
+        ("int", {0: 1, 1: 2}),
+        ("int", {1, 2}),
+        ("int", None),
+    ],
+)
+def test_row_that_is_not_a_tuple_or_list_inserts_nothing(events_db, column_type, row):
+    # Each character or byte fits its column, so only the type of the row is wrong.
+    events_db.create_table("pair", [("a", column_type), ("b", column_type)], ["a"])
+    good = ("a", "b") if column_type == "str" else (1, 2)
+    with pytest.raises(ValidationError, match="must be a tuple or list"):
+        events_db.insert_from_statement("pair", ["a", "b"], [good, row])
+    assert list(events_db.scan("pair")) == []
+
+
 def test_insert_commits_one_part_in_stable_sort_order(events_db, data_dir):
     op_id = events_db.insert_from_statement(
         "events", ["user", "score", "ts"], [("alice", 2, 3), ["bob", 1, 1], ("carol", 3, 3)]
