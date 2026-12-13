@@ -11,6 +11,7 @@ from typing import Self
 
 from pipedb.core.scan import SnapshotScan
 from pipedb.core.types import ColumnType
+from pipedb.errors import PipeDBError
 from pipedb.sql import ast
 from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort
 
@@ -33,6 +34,7 @@ class Result:
     returns no rows. ``tag`` is the Postgres command tag, such as ``INSERT 0 2``. The tag of a
     ``SELECT`` counts its rows, so it is ``None`` until the last row has been read. If reading a
     row fails, every later read raises the same error, so a partial result never looks complete.
+    After an interrupted read, such as by Ctrl-C, later reads raise ``PipeDBError``.
     """
 
     def __init__(
@@ -61,7 +63,10 @@ class Result:
             raise
         except BaseException as exc:
             # The iterator is finished now, and would report a normal end from here on.
-            self._error = exc
+            if isinstance(exc, Exception):
+                self._error = exc
+            else:
+                self._error = PipeDBError("Reading the rows was interrupted")
             raise
         self._count += 1
         return row

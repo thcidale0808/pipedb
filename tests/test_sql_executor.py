@@ -8,9 +8,11 @@ import pytest
 import pipedb
 from pipedb.core import scan
 from pipedb.core.jsonl import JsonlFile
+from pipedb.core.types import ColumnType
 from pipedb.errors import (
     CorruptionError,
     LockedError,
+    PipeDBError,
     SchemaError,
     SqlSyntaxError,
     SqlUnsupportedError,
@@ -19,6 +21,7 @@ from pipedb.errors import (
     ValidationError,
 )
 from pipedb.sql import planner
+from pipedb.sql.executor import Result
 
 COLUMNS = ["a", "b", "c", "d"]
 
@@ -412,6 +415,21 @@ def test_sorted_rows_are_not_returned_after_the_database_closes(db) -> None:
     db.close()
     with pytest.raises(LockedError):
         next(result)
+
+
+def test_reading_after_an_interrupt_raises_an_ordinary_error() -> None:
+    def rows():
+        yield (1,)
+        raise KeyboardInterrupt
+
+    result = Result(None, [("a", ColumnType.INT)], rows())
+    assert next(result) == (1,)
+    with pytest.raises(KeyboardInterrupt):
+        next(result)
+    for _ in range(2):
+        with pytest.raises(PipeDBError, match="interrupted"):
+            next(result)
+    assert result.tag is None
 
 
 def test_show_error_points_at_the_statement(db) -> None:
