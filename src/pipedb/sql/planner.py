@@ -9,6 +9,8 @@ from pipedb.errors import SchemaError, ValidationError
 from pipedb.sql import ast
 from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort, format_expr
 
+_Value = int | float | str | bool
+
 
 class Planner:
     """Plans one ``SELECT``, which reads exactly one Table.
@@ -42,7 +44,8 @@ class Planner:
 
         # Every column the Query uses is known only after the checks above.
         columns = tuple(name for name in self._schema if name in self._used)
-        node: PlanNode = Scan(self._table, columns, self._parts)
+        parts = PartPruner(select.where, self._table["sort_key"][0]).prune(self._parts)
+        node: PlanNode = Scan(self._table, columns, parts, pruned=len(self._parts) - len(parts))
         if select.where is not None:
             node = Filter(node, select.where)
         keys = self._sort_keys()
@@ -108,6 +111,89 @@ class Planner:
         if left is None or right is None or left is right:
             return True
         return left in self._NUMERIC and right in self._NUMERIC
+
+
+class PartPruner:
+    """Drops the Parts whose Part Stats show that no row can match a ``WHERE`` clause.
+
+    ``column`` is the first Sort Key column, the only one whose minimum and maximum the Part
+    Stats give.
+    """
+
+    # Each range comparison with its sides swapped: ``5 < a`` is ``a > 5``.
+    _SWAPPED = {"=": "=", "<": ">", "<=": ">=", ">": "<", ">=": "<="}
+
+    def __init__(self, where: ast.Expr | None, column: str) -> None:
+        self._column = column
+        self._range = _Range()
+        if where is not None:
+            self._narrow(where)
+
+    def prune(self, parts: tuple[dict, ...]) -> tuple[dict, ...]:
+        """Return the Parts that may hold a matching row, in order."""
+        return tuple(part for part in parts if self._may_match(part))
+
+    def _narrow(self, condition: ast.Expr) -> None:
+        """Narrow the range by a condition that every matching row meets.
+
+        A row can match without meeting a condition under ``OR`` or ``NOT``, so those change
+        nothing. The exception is ``NOT column`` on a bool column, which means ``= FALSE``.
+        """
+        match condition:
+            case ast.And():
+                for operand in condition.operands():
+                    self._narrow(operand)
+            case ast.Column(self._column):
+                self._range.narrow("=", True)
+            case ast.Not(ast.Column(self._column)):
+                self._range.narrow("=", False)
+            case ast.Comparison(op, ast.Column(self._column), ast.Literal(value)):
+                if op in self._SWAPPED:
+                    self._range.narrow(op, value)
+            case ast.Comparison(op, ast.Literal(value), ast.Column(self._column)):
+                if op in self._SWAPPED:
+                    self._range.narrow(self._SWAPPED[op], value)
+
+    def _may_match(self, part: dict) -> bool:
+        stats = part.get("stats")
+        return not stats or self._range.overlaps(stats["min"][0], stats["max"][0])
+
+
+class _Range:
+    """The values that satisfy every comparison given to ``narrow``; at first, all values."""
+
+    def __init__(self) -> None:
+        # Each bound is (value, whether the value itself is excluded), or None for no bound.
+        self._low: tuple[_Value, bool] | None = None
+        self._high: tuple[_Value, bool] | None = None
+
+    def narrow(self, op: str, value: _Value) -> None:
+        """Keep only the values ``x`` for which ``x op value`` is true."""
+        bound = (value, op in ("<", ">"))
+        if op in ("=", ">", ">="):
+            # At equal values the excluding bound is tighter, and True sorts after False.
+            self._low = bound if self._low is None else max(self._low, bound)
+        if op in ("=", "<", "<="):
+            self._high = (
+                bound
+                if self._high is None
+                else min(self._high, bound, key=lambda bound: (bound[0], not bound[1]))
+            )
+
+    def overlaps(self, low: _Value, high: _Value) -> bool:
+        """True when the range is not empty and shares values with ``low`` to ``high``."""
+        return (
+            self._ordered(self._low, self._high)
+            and self._ordered(self._low, (high, False))
+            and self._ordered((low, False), self._high)
+        )
+
+    @staticmethod
+    def _ordered(low: tuple[_Value, bool] | None, high: tuple[_Value, bool] | None) -> bool:
+        """True unless ``low`` is above ``high``, or they meet at a value that one excludes."""
+        if low is None or high is None:
+            return True
+        return low[0] < high[0] or (low[0] == high[0] and not low[1] and not high[1])
 
 
 def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:

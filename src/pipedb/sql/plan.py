@@ -19,12 +19,14 @@ class Scan:
 
     ``table`` is the Table's Catalog record and ``parts`` the Part Registry records of the
     Snapshot, so running the Scan needs no further lookup in the System Tables. ``columns``
-    holds only the columns the Query uses, in Table order.
+    holds only the columns the Query uses, in Table order. ``pruned`` counts the Active Parts
+    left out of ``parts`` because their Part Stats cannot match the Query.
     """
 
     table: dict
     columns: tuple[str, ...]
     parts: tuple[dict, ...]
+    pruned: int = 0
 
     def __hash__(self) -> int:
         # The records are dicts, so hash what identifies them. This makes every node hashable.
@@ -34,7 +36,10 @@ class Scan:
     def describe(self) -> str:
         """Return one line of text for EXPLAIN."""
         table = _format_name(self.table["table"])
-        return f"Scan {table} (parts {len(self.parts)}) cols=[{_format_names(self.columns)}]"
+        parts = str(len(self.parts))
+        if self.pruned:
+            parts += f" of {len(self.parts) + self.pruned}, {self.pruned} pruned"
+        return f"Scan {table} (parts {parts}) cols=[{_format_names(self.columns)}]"
 
 
 @dataclass(frozen=True, slots=True)
