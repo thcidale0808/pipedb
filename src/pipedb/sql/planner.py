@@ -125,47 +125,75 @@ class PartPruner:
 
     def __init__(self, where: ast.Expr | None, column: str) -> None:
         self._column = column
-        self._bounds = [] if where is None else self._bounds_of(where)
+        self._range = _Range()
+        if where is not None:
+            self._narrow(where)
 
     def prune(self, parts: tuple[dict, ...]) -> tuple[dict, ...]:
         """Return the Parts that may hold a matching row, in order."""
         return tuple(part for part in parts if self._may_match(part))
 
-    def _bounds_of(self, expr: ast.Expr) -> list[tuple[str, _Value]]:
-        """Return the ``column op constant`` conditions that every matching row meets.
+    def _narrow(self, condition: ast.Expr) -> None:
+        """Narrow the range by a condition that every matching row meets.
 
-        Together they are the range of the column. Conditions under ``OR`` or ``NOT`` give
-        none, because a row can match without meeting them.
+        A row can match without meeting a condition under ``OR`` or ``NOT``, so those change
+        nothing. The exception is ``NOT column`` on a bool column, which means ``= FALSE``.
         """
-        match expr:
+        match condition:
             case ast.And():
-                return [bound for operand in expr.operands() for bound in self._bounds_of(operand)]
+                for operand in condition.operands():
+                    self._narrow(operand)
+            case ast.Column(self._column):
+                self._range.narrow("=", True)
+            case ast.Not(ast.Column(self._column)):
+                self._range.narrow("=", False)
             case ast.Comparison(op, ast.Column(self._column), ast.Literal(value)):
-                return [(op, value)] if op in self._SWAPPED else []
+                if op in self._SWAPPED:
+                    self._range.narrow(op, value)
             case ast.Comparison(op, ast.Literal(value), ast.Column(self._column)):
-                return [(self._SWAPPED[op], value)] if op in self._SWAPPED else []
-        return []
+                if op in self._SWAPPED:
+                    self._range.narrow(self._SWAPPED[op], value)
 
     def _may_match(self, part: dict) -> bool:
         stats = part.get("stats")
-        if not stats:
-            return True
-        low, high = stats["min"][0], stats["max"][0]
-        return all(self._overlaps(low, high, op, value) for op, value in self._bounds)
+        return not stats or self._range.overlaps(stats["min"][0], stats["max"][0])
+
+
+class _Range:
+    """The values that satisfy every comparison given to ``narrow``; at first, all values."""
+
+    def __init__(self) -> None:
+        # Each bound is (value, whether the value itself is excluded), or None for no bound.
+        self._low: tuple[_Value, bool] | None = None
+        self._high: tuple[_Value, bool] | None = None
+
+    def narrow(self, op: str, value: _Value) -> None:
+        """Keep only the values ``x`` for which ``x op value`` is true."""
+        bound = (value, op in ("<", ">"))
+        if op in ("=", ">", ">="):
+            # At equal values the excluding bound is tighter, and True sorts after False.
+            self._low = bound if self._low is None else max(self._low, bound)
+        if op in ("=", "<", "<="):
+            self._high = (
+                bound
+                if self._high is None
+                else min(self._high, bound, key=lambda bound: (bound[0], not bound[1]))
+            )
+
+    def overlaps(self, low: _Value, high: _Value) -> bool:
+        """True when the range is not empty and shares values with ``low`` to ``high``."""
+        return (
+            self._ordered(self._low, self._high)
+            and self._ordered(self._low, (high, False))
+            and self._ordered((low, False), self._high)
+        )
 
     @staticmethod
-    def _overlaps(low: _Value, high: _Value, op: str, value: _Value) -> bool:
-        """True when some value from ``low`` to ``high`` may satisfy ``op value``."""
-        match op:
-            case "<":
-                return low < value
-            case "<=":
-                return low <= value
-            case ">":
-                return high > value
-            case ">=":
-                return high >= value
-        return low <= value <= high
+    def _ordered(low: tuple[_Value, bool] | None, high: tuple[_Value, bool] | None) -> bool:
+        """True unless ``low`` is above ``high``, or they meet at a value that one excludes."""
+        if low is None or high is None:
+            return True
+        return low[0] < high[0] or (low[0] == high[0] and not low[1] and not high[1])
 
 
 def plan(statement: ast.Statement, catalog: SystemTables) -> PlanNode:

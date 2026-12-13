@@ -148,6 +148,14 @@ def _scan_of(db, where: str) -> Scan:
         ("b = 5 AND (b > 1 AND a < 10)", [0]),
         ("a >= 20 AND (a = 1 OR b = 5)", [20]),
         ("a > 100", []),
+        ("a = 3 AND a = 7", []),
+        ("a > 5 AND a < 3", []),
+        ("a > 5 AND a <= 5", []),
+        ("a >= 5 AND a < 5", []),
+        ("a >= 5 AND a <= 5", [0]),
+        ("a >= 9 AND a > 9 AND a < 20 AND a <= 20", [10]),
+        ("a > 9 AND a >= 9 AND a <= 20 AND a < 20", [10]),
+        ("a > 3 AND a > 15 AND a < 100 AND a < 18", [10]),
     ],
 )
 def test_range_on_the_first_sort_key_column_prunes_parts(ranges, where: str, starts) -> None:
@@ -175,6 +183,27 @@ def test_other_conditions_prune_nothing(ranges, where: str) -> None:
     assert (len(scan.parts), scan.pruned) == (3, 0)
 
 
+@pytest.mark.parametrize(
+    ("where", "kept"),
+    [
+        ("d", [True]),
+        ("d = TRUE", [True]),
+        ("NOT d", [False]),
+        ("d = FALSE", [False]),
+        ("d AND a = 1", [True]),
+        ("d AND NOT d", []),
+        ("d OR a = 1", [False, True]),
+        ("NOT (d AND a = 1)", [False, True]),
+    ],
+)
+def test_bool_column_is_a_condition(db, where: str, kept) -> None:
+    db.create_table("u", [("d", "bool"), ("a", "int")], ["d"])
+    for d in (False, True):
+        db.insert_from_statement("u", ["d", "a"], [(d, 1)])
+    scan = _plan(db, f"SELECT * FROM u WHERE {where}").child.child
+    assert [part["stats"]["min"][0] for part in scan.parts] == kept
+
+
 @pytest.mark.parametrize("legacy", [{}, {"stats": None}])
 def test_parts_without_stats_are_kept(ranges, monkeypatch, legacy: dict) -> None:
     first, *others = ranges._system.active_parts("r")
@@ -182,8 +211,9 @@ def test_parts_without_stats_are_kept(ranges, monkeypatch, legacy: dict) -> None
     first |= legacy
     monkeypatch.setattr(ranges._system, "active_parts", lambda table: [first, *others])
 
-    scan = _scan_of(ranges, "a > 100")
-    assert (scan.parts, scan.pruned) == ((first,), 2)
+    for where in ("a > 100", "a > 5 AND a < 3"):
+        scan = _scan_of(ranges, where)
+        assert (scan.parts, scan.pruned) == ((first,), 2)
 
 
 @pytest.mark.parametrize(
