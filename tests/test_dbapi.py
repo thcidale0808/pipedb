@@ -287,13 +287,29 @@ def test_every_pipedb_error_code_is_mapped():
 
 
 @pytest.mark.parametrize(
-    "parameters", [(), (1, 2), {"a": 1}, {1}, None, "7", b"7", bytearray(b"7"), memoryview(b"7")]
+    ("column_type", "parameters", "message"),
+    [
+        ("BIGINT", (), "takes 1 parameters, got 0"),
+        ("BIGINT", (1, 2), "takes 1 parameters, got 2"),
+        ("BIGINT", {0: 1}, "must be a tuple or list, got dict"),
+        ("BIGINT", {1}, "must be a tuple or list, got set"),
+        ("BIGINT", None, "must be a tuple or list, got NoneType"),
+        ("TEXT", "7", "must be a tuple or list, got str"),
+        ("BIGINT", b"7", "must be a tuple or list, got bytes"),
+        ("BIGINT", bytearray(b"7"), "must be a tuple or list, got bytearray"),
+        ("BIGINT", memoryview(b"7"), "must be a tuple or list, got memoryview"),
+    ],
 )
-def test_wrong_parameters(cursor, parameters):
-    with pytest.raises(dbapi.ProgrammingError):
-        cursor.execute("SELECT a FROM t WHERE a = ?", parameters)
-    with pytest.raises(dbapi.ProgrammingError):
-        cursor.executemany("INSERT INTO t (a) VALUES (?)", [parameters])
+def test_wrong_parameters(cursor, column_type, parameters, message):
+    # The character or byte fits the only column, so nothing else is wrong with the INSERT.
+    cursor.execute(f"CREATE TABLE one (a {column_type}) ORDER BY (a)")
+    insert = "INSERT INTO one (a) VALUES (?)"
+    with pytest.raises(dbapi.ProgrammingError, match=message):
+        cursor.execute(insert, parameters)
+    with pytest.raises(dbapi.ProgrammingError, match=message):
+        cursor.executemany(insert, [parameters])
+    cursor.execute("SELECT a FROM one")
+    assert cursor.fetchall() == []
 
 
 def test_locked_data_directory(data_dir, connection):

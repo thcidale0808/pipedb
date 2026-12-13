@@ -24,7 +24,10 @@ class Database(Protocol):
     def insert_from_statement(
         self, table_name: str, columns: Sequence[str], values: Sequence[Sequence[object]]
     ) -> int:
-        """Insert rows as one Part and return the Operation ID."""
+        """Insert rows as one Part and return the Operation ID.
+
+        A row that is not a tuple, list or similar, such as a bare string, raises ValidationError.
+        """
         ...
 
     def insert_from_file(
@@ -59,8 +62,9 @@ class Database(Protocol):
         Part; EXPLAIN ANALYZE also runs the whole Query before this returns.
         BEGIN, COMMIT, ROLLBACK and SET do nothing: every INSERT commits at once, so ROLLBACK
         cannot undo it. Missing or extra params raise ParameterCountError,
-        which is also a ValueError. DEALLOCATE does nothing here, because only a connection to the
-        Server has prepared statements.
+        which is also a ValueError. Params that are not a row of values, such as a bare
+        string or a dict, raise a plain ValueError. DEALLOCATE does nothing here,
+        because only a connection to the Server has prepared statements.
 
         The Postgres tables in ``pg_catalog`` and ``information_schema`` describe the Tables.
         They are read-only, and the only ones whose rows can hold None, for NULL. SHOW gives a

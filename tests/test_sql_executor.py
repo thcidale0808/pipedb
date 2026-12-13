@@ -286,6 +286,39 @@ def test_wrong_number_of_parameters(db, sql, params) -> None:
 
 
 @pytest.mark.parametrize(
+    ("column_type", "params"),
+    [
+        ("TEXT", "xy"),
+        ("BIGINT", b"xy"),
+        ("BIGINT", bytearray(b"xy")),
+        ("BIGINT", memoryview(b"xy")),
+        ("BIGINT", {0: 1, 1: 2}),
+        ("BIGINT", {1, 2}),
+        ("BIGINT", None),
+    ],
+)
+def test_params_that_are_not_a_tuple_or_list(db, column_type, params) -> None:
+    # Each character or byte fits its column, so only the type of ``params`` is wrong.
+    db.execute(f"CREATE TABLE pair (a {column_type}, b {column_type}) ORDER BY (a)")
+    with pytest.raises(ValueError, match="must be a tuple or list"):
+        db.execute("INSERT INTO pair (a, b) VALUES (?, ?)", params)
+    assert list(db.execute("SELECT * FROM pair")) == []
+
+
+def test_params_need_only_a_length_and_indexing(db) -> None:
+    class Row:  # like a NumPy array, which is not registered as a Sequence
+        def __len__(self):
+            return 4
+
+        def __getitem__(self, index):
+            return (1, "x", 0.5, True)[index]
+
+    db.execute("INSERT INTO t (a, b, c, d) VALUES (?, ?, ?, ?)", Row())
+    db.insert_from_statement("t", COLUMNS, [Row()])
+    assert list(db.execute("SELECT * FROM t")) == [(1, "x", 0.5, True)] * 2
+
+
+@pytest.mark.parametrize(
     ("sql", "param"),
     [
         ("SELECT * FROM t WHERE a = ?", "1"),

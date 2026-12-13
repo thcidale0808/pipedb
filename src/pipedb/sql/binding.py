@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from functools import reduce
 
-from pipedb.core.types import ColumnType
+from pipedb.core.types import ColumnType, is_row
 from pipedb.errors import ParameterCountError, ValidationError
 from pipedb.pg.catalog import DEFAULT_SESSION, Session
 from pipedb.sql import ast
@@ -21,9 +21,12 @@ def bind(
     Each ``Function`` in a condition is replaced by its value for ``session``.
 
     Raises ``ParameterCountError`` unless ``params`` has exactly one value per parameter; ``$n``
-    parameters need values up to the highest ``n``. The planner and the insert then check the
+    parameters need values up to the highest ``n``. Raises a plain ``ValueError`` if ``params`` is
+    not a row of values, such as a bare string or a dict. The planner and the insert then check the
     values' types as they do for constants in the SQL text.
     """
+    if not is_row(params):
+        raise ValueError(f"Parameters must be a tuple or list, got {type(params).__name__}")
     binder = _Binder(params, session)
     bound = binder.statement(statement)
     if binder.expected != len(params):

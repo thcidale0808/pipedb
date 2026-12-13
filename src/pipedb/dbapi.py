@@ -110,7 +110,7 @@ class _WrapErrors:
                 raise error(str(exc_value), code=code) from exc_value
             case OSError():
                 raise OperationalError(str(exc_value)) from exc_value
-            case ValueError():  # such as a path with a NUL character
+            case ValueError():  # such as a bare string as parameters, or a NUL in a path
                 raise ProgrammingError(str(exc_value)) from exc_value
 
 
@@ -242,7 +242,6 @@ class Cursor:
         """
         database = self._open_database()
         self._reset()
-        self._check_parameters(parameters)
         with _WrapErrors(self.connection):
             result = database.execute(operation, parameters)
         self.rowcount = self._row_count(result)
@@ -271,7 +270,6 @@ class Cursor:
             VirtualTable.reject_write("INSERT", statement.schema, statement.table, start)
         values = []
         for parameters in seq_of_parameters:  # its own errors are the caller's, so not wrapped
-            self._check_parameters(parameters)
             with _WrapErrors(self.connection):
                 bound = bind(statement, parameters)
             values += [[literal.value for literal in row] for row in bound.rows]
@@ -344,16 +342,6 @@ class Cursor:
             raise
         self.rowcount = self._row_count(result)
         return rows
-
-    @staticmethod
-    def _check_parameters(parameters: object) -> None:
-        # A string is a sequence too, but passing one means a forgotten ``(value,)``.
-        if not isinstance(parameters, Sequence) or isinstance(
-            parameters, (str, bytes, bytearray, memoryview)
-        ):
-            raise ProgrammingError(
-                f"Parameters must be a tuple or list, got {type(parameters).__name__}"
-            )
 
     @staticmethod
     def _row_count(result: Result) -> int:
