@@ -4,6 +4,8 @@ import socket
 import subprocess
 import sys
 import threading
+import time
+from contextlib import contextmanager
 from struct import pack
 
 import pytest
@@ -11,10 +13,12 @@ import pytest
 import pipedb
 from pipedb import errors
 from pipedb.errors import PipeDBError
+from pipedb.pg import server as server_module
 from pipedb.pg.messages import (
     BOOL_OID,
     FLOAT8_OID,
     INT8_OID,
+    MAX_LARGE_MESSAGE_LENGTH,
     TEXT_OID,
     AuthenticationOk,
     CancelRequest,
@@ -88,14 +92,23 @@ def db(data_dir):
         yield db
 
 
-@pytest.fixture
-def server(db):
-    with Server(db, port=0) as server:
+@contextmanager
+def running(server):
+    """Run the accept loop in a thread, and close the Server at the end."""
+    with server:
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
         thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@pytest.fixture
+def server(db):
+    with running(Server(db, port=0)) as server:
         yield server
-        server.shutdown()
-        thread.join()
 
 
 @pytest.fixture
@@ -112,6 +125,14 @@ def connect(server):
     yield connect
     for client in clients:
         client.socket.close()
+
+
+def assert_fatal(client, sqlstate):
+    """Check that the next message is a FATAL error, and that the connection then closes."""
+    error = client.receive()
+    assert (error.sqlstate, dict(error.fields)["S"]) == (sqlstate, "FATAL")
+    assert client.receive() is None
+    return error
 
 
 def only_error(messages):
@@ -155,11 +176,7 @@ def test_newer_protocol_version_is_negotiated_down(connect):
 def test_unsupported_major_version_is_fatal(connect):
     client = connect(start=False)
     client.socket.sendall(pack("!iHH", 8, 2, 0))
-
-    error = client.receive()
-
-    assert (error.sqlstate, dict(error.fields)["S"]) == ("08P01", "FATAL")
-    assert client.receive() is None
+    assert_fatal(client, "08P01")
 
 
 def test_cancel_request_closes_the_connection(connect):
@@ -224,6 +241,7 @@ def test_syntax_error_keeps_the_connection_usable(connect):
     assert error.sqlstate == "42601"
     assert dict(error.fields)["S"] == "ERROR"
     assert dict(error.fields)["P"] == "10"  # FORM, counting from 1
+    assert "position" not in error.message
     assert client.query(CREATE) == [CommandComplete("CREATE TABLE")]
 
 
@@ -252,11 +270,12 @@ def test_error_position_counts_from_the_start_of_the_query(connect):
     assert (error.sqlstate, dict(error.fields)["P"]) == ("0A000", "9")
 
 
-def test_closing_the_database_stops_queries(connect, db):
+def test_closing_the_database_ends_the_connection_at_its_next_query(connect, db):
     client = connect()
     client.query(CREATE)
     db.close()
-    assert only_error(client.query("SELECT a FROM t")).sqlstate == "57P01"
+    client.send(Query("SELECT a FROM t"))
+    assert_fatal(client, "57P01")
 
 
 def test_every_pipedb_code_has_a_sqlstate():
@@ -282,9 +301,10 @@ def test_error_while_reading_rows_follows_the_rows_already_sent(connect, db, dat
     assert client.query("COMMIT") == [CommandComplete("COMMIT")]
 
 
-def test_unexpected_exception_is_logged_and_hidden(connect, db, monkeypatch, caplog):
+@pytest.mark.parametrize("exception", [OSError, ValueError, ConnectionError])
+def test_unexpected_exception_is_logged_and_hidden(connect, db, monkeypatch, caplog, exception):
     def fail(sql):
-        raise OSError("secret detail")
+        raise exception("secret detail")
 
     client = connect()
     with monkeypatch.context() as patch:
@@ -357,9 +377,7 @@ def test_malformed_query_keeps_the_connection_usable(connect):
 def test_broken_framing_is_fatal(connect):
     client = connect()
     client.socket.sendall(b"!")
-    error = client.receive()
-    assert (error.sqlstate, dict(error.fields)["S"]) == ("08P01", "FATAL")
-    assert client.receive() is None
+    assert_fatal(client, "08P01")
 
 
 def test_terminate_and_disconnects_leave_the_server_running(connect, capfd):
@@ -373,6 +391,128 @@ def test_terminate_and_disconnects_leave_the_server_running(connect, capfd):
 
     assert connect().query("COMMIT") == [CommandComplete("COMMIT")]
     assert capfd.readouterr().err == ""
+
+
+def test_client_that_resets_the_connection_at_once_is_ignored(connect, server, capfd):
+    for _ in range(50):
+        client = socket.create_connection(server.server_address)
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, pack("ii", 1, 0))
+        client.close()
+
+    assert connect().query("COMMIT") == [CommandComplete("COMMIT")]
+    assert capfd.readouterr().err == ""
+
+
+def test_client_that_never_starts_is_disconnected(connect, monkeypatch, capfd):
+    monkeypatch.setattr(server_module, "_STARTUP_TIMEOUT", 0.05)
+    assert connect(start=False).receive() is None
+
+    client = connect()
+    time.sleep(0.1)  # the time limit ends with the startup
+    assert client.query("COMMIT") == [CommandComplete("COMMIT")]
+    assert capfd.readouterr().err == ""
+
+
+def test_error_for_an_oversized_query_survives_the_rest_of_the_query(connect):
+    client = connect()
+    size = MAX_LARGE_MESSAGE_LENGTH + 1
+    client.socket.sendall(b"Q" + pack("!i", size) + bytes(size - 4))
+    assert_fatal(client, "08P01")
+
+
+def test_connections_over_the_limit_are_refused(db):
+    with running(Server(db, port=0, max_connections=2)) as server:
+        port = server.server_address[1]
+        one, two, three = Client(port), Client(port), Client(port)
+        one.start()
+        two.start()
+        three.send(STARTUP)
+        assert_fatal(three, "53300")
+
+        one.send(Terminate())
+        assert one.receive() is None
+        wait_until(lambda: server.admit(None))  # its place is free again
+
+
+def test_connections_that_never_start_are_limited_too(db, monkeypatch):
+    monkeypatch.setattr(server_module, "_EXTRA_CONNECTIONS", 1)
+    with running(Server(db, port=0, max_connections=1)) as server:
+        waiting = [Client(server.server_address[1]) for _ in range(2)]
+        assert Client(server.server_address[1]).receive() is None
+        assert waiting[0].start()
+
+
+def wait_until(condition):
+    deadline = time.monotonic() + 10
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+@pytest.mark.parametrize("encoding", ["UTF8", "'utf-8'", "SQL_ASCII"])
+def test_utf8_client_encodings_are_accepted(connect, encoding):
+    client = connect(start=False)
+    client.start(StartupMessage((("user", "ada"), ("client_encoding", encoding))))
+    assert client.query("SET client_encoding TO 'utf-8'") == [CommandComplete("SET")]
+
+
+def test_other_client_encodings_are_refused(connect):
+    client = connect(start=False)
+    client.send(StartupMessage((("user", "ada"), ("client_encoding", "LATIN1"))))
+    assert "LATIN1" in assert_fatal(client, "0A000").message
+
+    client = connect()
+    assert only_error(client.query("SET client_encoding TO 'LATIN1'")).sqlstate == "0A000"
+    assert client.query("SET client_encoding = DEFAULT") == [CommandComplete("SET")]
+
+
+def test_closing_the_server_disconnects_idle_clients(db):
+    with running(Server(db, port=0)) as server:
+        started, silent = Client(server.server_address[1]), Client(server.server_address[1])
+        started.start()
+        wait_until(lambda: len(server._open) == 2)
+
+    assert_fatal(started, "57P01")
+    assert_fatal(silent, "57P01")
+
+
+def test_closing_the_server_lets_a_statement_finish_but_starts_no_other(db, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    execute = db.execute
+
+    def slow_execute(sql):
+        entered.set()
+        assert release.wait(10)
+        return execute(sql)
+
+    db.execute(CREATE)
+    monkeypatch.setattr(db, "execute", slow_execute)
+    with running(Server(db, port=0)) as server:
+        client = Client(server.server_address[1])
+        client.start()
+        client.send(Query(INSERT), Query(INSERT))
+        assert entered.wait(10)
+        # Let the INSERT go on only once the Server is closing.
+        threading.Thread(target=lambda: (wait_until(lambda: server.closing), release.set())).start()
+
+    assert client.until_ready() == [CommandComplete("INSERT 0 2")]
+    assert_fatal(client, "57P01")
+    assert len(list(db.scan("t"))) == 2
+
+
+def test_closing_the_server_gives_up_on_a_client_that_does_not_read(db, monkeypatch):
+    monkeypatch.setattr(server_module, "_CLOSE_TIMEOUT", 0.1)
+    db.execute(CREATE)
+    db.insert_from_statement("t", "abcd", [(n, "x" * 1000, 0.5, True) for n in range(20_000)])
+    with running(Server(db, port=0)) as server:
+        client = Client(server.server_address[1])
+        client.start()
+        client.send(Query("SELECT * FROM t"))
+        client.socket.recv(1)
+        start = time.monotonic()
+
+    assert time.monotonic() - start < 5
+    assert not server._open
 
 
 @pytest.mark.parametrize(

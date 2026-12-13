@@ -83,6 +83,7 @@ class _WrapErrors:
         "VALUE_INVALID": DataError,
         "DATA_CORRUPT": InternalError,
         "PART_WRITE_FAILED": OperationalError,
+        "PARAM_COUNT": ProgrammingError,
         "SQL_SYNTAX": ProgrammingError,
         "SQL_UNSUPPORTED": NotSupportedError,
     }
@@ -108,7 +109,7 @@ class _WrapErrors:
                 raise error(str(exc_value), code=code) from exc_value
             case OSError():
                 raise OperationalError(str(exc_value)) from exc_value
-            case ValueError():  # missing or extra parameters
+            case ValueError():  # such as a path with a NUL character
                 raise ProgrammingError(str(exc_value)) from exc_value
 
 

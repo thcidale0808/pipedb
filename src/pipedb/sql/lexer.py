@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 
@@ -126,7 +127,11 @@ def _is_ident_part(ch: str) -> bool:
 
 def tokenize(sql: str) -> list[Token]:
     """Split ``sql`` into tokens, ending with one EOF token."""
-    tokens: list[Token] = []
+    return list(iter_tokens(sql))
+
+
+def iter_tokens(sql: str) -> Iterator[Token]:
+    """Yield the tokens of ``sql`` as they are read, ending with one EOF token."""
     i = 0
     n = len(sql)
     while i < n:
@@ -140,17 +145,17 @@ def tokenize(sql: str) -> list[Token]:
             i = _skip_block_comment(sql, i)
         elif ch == "'":
             value, i_next = _read_quoted(sql, i, "'", "string")
-            tokens.append(Token(TokenKind.STRING, value, i))
+            yield Token(TokenKind.STRING, value, i)
             i = i_next
         elif ch == '"':
             value, i_next = _read_quoted(sql, i, '"', "identifier")
             if value == "":
                 raise SqlSyntaxError("zero-length quoted identifier", position=i)
-            tokens.append(Token(TokenKind.IDENT, value, i, quoted=True))
+            yield Token(TokenKind.IDENT, value, i, quoted=True)
             i = i_next
         elif _is_digit(ch) or (ch == "." and i + 1 < n and _is_digit(sql[i + 1])):
             value, i_next = _read_number(sql, i)
-            tokens.append(Token(TokenKind.NUMBER, value, i))
+            yield Token(TokenKind.NUMBER, value, i)
             i = i_next
         elif _is_ident_start(ch):
             start = i
@@ -159,13 +164,13 @@ def tokenize(sql: str) -> list[Token]:
             word = sql[start:i]
             upper = word.upper()
             if upper in ("TRUE", "FALSE"):
-                tokens.append(Token(TokenKind.BOOLEAN, upper == "TRUE", start))
+                yield Token(TokenKind.BOOLEAN, upper == "TRUE", start)
             elif upper in KEYWORDS:
-                tokens.append(Token(TokenKind.KEYWORD, upper, start))
+                yield Token(TokenKind.KEYWORD, upper, start)
             else:
-                tokens.append(Token(TokenKind.IDENT, word.lower(), start))
+                yield Token(TokenKind.IDENT, word.lower(), start)
         elif ch == "?":
-            tokens.append(Token(TokenKind.PARAM, None, i))
+            yield Token(TokenKind.PARAM, None, i)
             i += 1
         elif ch == "$":
             start = i
@@ -179,17 +184,16 @@ def tokenize(sql: str) -> list[Token]:
                 raise SqlSyntaxError("parameters are numbered from $1", position=start)
             if number > MAX_PARAM:
                 raise SqlSyntaxError("parameter number is too large", position=start)
-            tokens.append(Token(TokenKind.PARAM, number, start))
+            yield Token(TokenKind.PARAM, number, start)
         else:
             for op in OPERATORS:
                 if sql.startswith(op, i):
-                    tokens.append(Token(TokenKind.OP, op, i))
+                    yield Token(TokenKind.OP, op, i)
                     i += len(op)
                     break
             else:
                 raise SqlSyntaxError(f"unexpected character {ch!r}", position=i)
-    tokens.append(Token(TokenKind.EOF, None, n))
-    return tokens
+    yield Token(TokenKind.EOF, None, n)
 
 
 def _skip_block_comment(sql: str, start: int) -> int:

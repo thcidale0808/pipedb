@@ -60,6 +60,7 @@ Exceptions derived from `pipedb.errors.PipeDBError` expose `code` and
 | `VALUE_INVALID` | Invalid value, including a bad CSV record |
 | `DATA_CORRUPT` | Stored data is corrupt |
 | `PART_WRITE_FAILED` | A CSV Chunk could not be read or committed |
+| `PARAM_COUNT` | More or fewer values than the statement has parameters |
 
 Run `python -m pipedb demo` to see both insert methods against a temporary
 Database. The demo prints the Operation IDs, the raw records from the
@@ -75,9 +76,13 @@ python -m pipedb serve data
 psql -h 127.0.0.1 -c "SELECT * FROM events LIMIT 10"
 ```
 
-The Server holds the data directory lock until Ctrl-C stops it. It has no
+The Server holds the data directory lock until Ctrl-C stops it, after
+statements in progress finish (for up to 10 seconds). It has no
 authentication or TLS, accepts any user and database name, and listens
-only on `127.0.0.1`. It supports the simple query protocol, with one SQL
-statement per query. `BEGIN`, `COMMIT` and `ROLLBACK` do nothing, because
-every `INSERT` commits at once. Errors carry a Postgres SQLSTATE, such as
-`42601` for a syntax error.
+only on `127.0.0.1`. It serves up to 100 connections at once, and only
+the UTF8 client encoding.
+
+It supports the simple query protocol, with one SQL statement per query.
+`BEGIN`, `COMMIT` and `ROLLBACK` do nothing, because every `INSERT`
+commits at once. Errors carry a Postgres SQLSTATE, such as `42601` for a
+syntax error.
