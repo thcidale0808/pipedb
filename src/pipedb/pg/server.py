@@ -1,8 +1,14 @@
 """Serve a Database to Postgres clients over TCP.
 
 Each connection runs in its own thread, and all of them share one ``Database``, whose operation
-lock serialises writes. Only the simple query protocol is supported: one ``Query`` message holds
-one SQL statement, and its rows go back in text format.
+lock serialises writes. Both query protocols hold one SQL statement per message:
+
+- Simple: a ``Query`` message runs its SQL at once.
+- Extended: ``Parse`` makes a prepared statement, ``Bind`` gives it parameter values and makes a
+  portal, and ``Execute`` runs the portal. The replies wait for a ``Sync`` or ``Flush``. After an
+  error, every message up to the next ``Sync`` is skipped.
+
+Parameters and rows use the text format only.
 
 There is no authentication, so the Server listens only on ``127.0.0.1``. All text is UTF-8.
 """
@@ -10,28 +16,51 @@ There is no authentication, so the Server listens only on ``127.0.0.1``. All tex
 from __future__ import annotations
 
 import logging
+import math
 import socket
 from contextlib import suppress
+from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from itertools import islice
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from threading import Lock, Thread
 from time import monotonic
 
 from pipedb.core.interface import Database
+from pipedb.core.types import ColumnType
 from pipedb.errors import LockedError, PipeDBError, SqlSyntaxError, SqlUnsupportedError
 from pipedb.pg.catalog import USER_NAME, Session, Settings
 from pipedb.pg.messages import (
+    BINARY_FORMAT,
+    BOOL_OID,
+    FLOAT8_OID,
+    INT8_OID,
     PROTOCOL_VERSION,
+    TEXT_OID,
+    TYPE_OIDS,
     AuthenticationOk,
+    Bind,
+    BindComplete,
     CancelRequest,
+    Close,
+    CloseComplete,
     CommandComplete,
     DataRow,
+    Describe,
     EmptyQueryResponse,
     ErrorResponse,
+    Execute,
     FieldDescription,
     Flush,
+    FrontendMessage,
     GSSENCRequest,
     NegotiateProtocolVersion,
+    NoData,
+    ParameterDescription,
     ParameterStatus,
+    Parse,
+    ParseComplete,
+    PortalSuspended,
     ProtocolError,
     Query,
     ReadyForQuery,
@@ -44,6 +73,7 @@ from pipedb.pg.messages import (
     decode_startup,
 )
 from pipedb.sql import ast
+from pipedb.sql.executor import Result
 from pipedb.sql.lexer import TokenKind, iter_tokens
 from pipedb.sql.parser import parse
 
@@ -84,6 +114,36 @@ INTERNAL_ERROR = "XX000"
 FEATURE_NOT_SUPPORTED = "0A000"
 TOO_MANY_CONNECTIONS = "53300"
 ADMIN_SHUTDOWN = "57P01"
+PROTOCOL_VIOLATION = "08P01"
+INVALID_TEXT_REPRESENTATION = "22P02"
+NUMERIC_VALUE_OUT_OF_RANGE = "22003"
+CHARACTER_NOT_IN_REPERTOIRE = "22021"
+INVALID_STATEMENT_NAME = "26000"
+INVALID_PORTAL_NAME = "34000"
+DUPLICATE_STATEMENT = "42P05"
+DUPLICATE_PORTAL = "42P03"
+OBJECT_NOT_READY = "55000"  # object_not_in_prerequisite_state
+
+# Types a client may declare for a parameter, beyond those pipedb sends.
+INT2_OID = 21
+INT4_OID = 23
+OID_OID = 26  # the type of many catalog columns in Postgres
+NUMERIC_OID = 1700
+PARAM_TYPES = {
+    INT8_OID: ColumnType.INT,
+    INT2_OID: ColumnType.INT,
+    INT4_OID: ColumnType.INT,
+    OID_OID: ColumnType.INT,
+    FLOAT8_OID: ColumnType.FLOAT,
+    700: ColumnType.FLOAT,  # float4
+    NUMERIC_OID: ColumnType.FLOAT,
+    TEXT_OID: ColumnType.STR,
+    19: ColumnType.STR,  # name
+    1042: ColumnType.STR,  # bpchar
+    1043: ColumnType.STR,  # varchar
+    BOOL_OID: ColumnType.BOOL,
+}
+UNSPECIFIED_OIDS = (0, 705)  # 705 is the type "unknown"
 
 # Each connection uses a file descriptor, which Parts and System Tables need too, and macOS
 # allows a process 256 by default.
@@ -200,6 +260,19 @@ class _Disconnected(Exception):
 class TextFormat:
     """The Postgres text format for values."""
 
+    # Postgres also accepts any unambiguous prefix of the words.
+    _BOOLS = {
+        **dict.fromkeys(("t", "tr", "tru", "true", "y", "ye", "yes", "on", "1"), True),
+        **dict.fromkeys(("f", "fa", "fal", "fals", "false", "n", "no", "of", "off", "0"), False),
+    }
+
+    _INT_RANGES = {
+        INT8_OID: range(-(2**63), 2**63),
+        INT2_OID: range(-(2**15), 2**15),
+        INT4_OID: range(-(2**31), 2**31),
+        OID_OID: range(2**32),
+    }
+
     @staticmethod
     def encode(value: int | float | str | bool | None) -> bytes | None:
         if value is None:
@@ -209,6 +282,88 @@ class TextFormat:
         if isinstance(value, float):
             return repr(value).removesuffix(".0").encode()  # Postgres prints 2.0 as 2
         return str(value).encode()
+
+    @classmethod
+    def decode(cls, data: bytes, type_oid: int) -> int | float | str | bool:
+        """Return a value of one of the ``PARAM_TYPES``.
+
+        Raise ``UnicodeDecodeError`` for text Postgres cannot hold, ``OverflowError`` for a number
+        its type cannot hold, and any other ``ValueError`` for malformed text.
+        """
+        text = data.decode("utf-8")
+        if "\0" in text:  # clients read text as C strings, which end at a NUL
+            position = data.index(0)
+            raise UnicodeDecodeError("utf-8", data, position, position + 1, "NUL in text")
+        match PARAM_TYPES[type_oid]:
+            case ColumnType.STR:
+                return text
+            case ColumnType.BOOL:
+                word = text.strip().lower()
+                if word not in cls._BOOLS:
+                    raise ValueError(f"Invalid bool {text!r}")
+                return cls._BOOLS[word]
+        if not text.isascii() or "_" in text:  # Python accepts these in numbers
+            raise ValueError(f"Invalid number {text!r}")
+        if type_oid == NUMERIC_OID:
+            return cls._decode_numeric(text)
+        if type_oid not in cls._INT_RANGES:
+            return cls._decode_float(text)
+        number = int(text)
+        if number not in cls._INT_RANGES[type_oid]:
+            raise OverflowError(f"{text} is out of range")
+        return number
+
+    @classmethod
+    def _decode_numeric(cls, text: str) -> int | float:
+        """Return an int for a whole number in the int64 range, which a float could round."""
+        try:
+            number = Decimal(text)
+        except InvalidOperation as error:
+            raise ValueError(f"Invalid number {text!r}") from error
+        # Check the range first: a short text such as 1e999999999 is a huge int.
+        int64 = cls._INT_RANGES[INT8_OID]
+        if (
+            number.is_finite()
+            and int64.start <= number < int64.stop
+            and number == number.to_integral_value()
+        ):
+            return int(number)
+        return cls._decode_float(text)
+
+    @staticmethod
+    def _decode_float(text: str) -> float:
+        number = float(text)
+        if math.isinf(number) and "inf" not in text.lower():
+            raise OverflowError(f"{text} is out of range")
+        return number
+
+
+class _RequestError(Exception):
+    """A request failed for a reason that only exists in the wire protocol."""
+
+    def __init__(self, sqlstate: str, message: str) -> None:
+        super().__init__(message)
+        self.response = ErrorResponse.of(sqlstate, message)
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    """A prepared statement: SQL with the types of its parameters and output columns."""
+
+    sql: str
+    param_oids: tuple[int, ...]
+    # The types the SQL needs. A client may declare others, and more parameters than the SQL uses.
+    inferred_types: tuple[ColumnType, ...]
+    columns: tuple[tuple[str, ColumnType], ...]
+
+
+@dataclass
+class _Portal:
+    """A prepared statement with its parameter values; ``result`` is set by the first Execute."""
+
+    prepared: _Prepared
+    params: tuple[int | float | str | bool, ...]
+    result: Result | None = None
 
 
 class _Connection(BaseRequestHandler):
@@ -220,6 +375,11 @@ class _Connection(BaseRequestHandler):
     def setup(self) -> None:
         self._received = bytearray()
         self._unsent = bytearray()
+        # Both are keyed by name; the unnamed statement and portal have the name "".
+        self._prepared: dict[str, _Prepared] = {}
+        self._portals: dict[str, _Portal] = {}
+        self._in_block = False  # between BEGIN and COMMIT or ROLLBACK
+        self._sql = ""  # the SQL being handled, for the log
 
     def handle(self) -> None:
         try:
@@ -302,52 +462,245 @@ class _Connection(BaseRequestHandler):
                 return
             if skipping and message_type != Sync.TYPE:
                 continue
-            skipping = False
 
             if error is not None:
-                self._send(self._describe(error))
-            elif isinstance(message, Query):
-                self._run_query(message.sql)
-            elif isinstance(message, Flush):
-                continue  # every reply has already been flushed
-            elif not isinstance(message, Sync):
-                self._send(
-                    ErrorResponse.of(
-                        FEATURE_NOT_SUPPORTED, "The extended query protocol is not supported"
-                    )
-                )
+                self._fail(self._describe(error))
+                succeeded = False
+            else:
+                succeeded = self._answer(message)
 
             if message_type in (Query.TYPE, Sync.TYPE):
+                skipping = False
                 self._send_ready()
-            else:
+            elif not succeeded:
                 skipping = True
                 self._flush()
 
-    def _run_query(self, sql: str) -> None:
-        """Run one statement and send its rows, or the error that stopped it.
+    def _answer(self, message: FrontendMessage) -> bool:
+        """Queue the replies to a message; return False if they end with an error.
 
         ``LockedError`` is raised instead of sent, because it ends the connection.
         """
+        self._sql = ""
         try:
-            if self._is_empty(sql):
-                self._send(EmptyQueryResponse())
-                return
-            result = self.server.db.execute(sql, session=self._session)
-            if result.tag == "SET":
-                self._check_encoding(sql)
-            if result.columns:
-                fields = (FieldDescription.for_column(*column) for column in result.columns)
-                self._send(RowDescription(tuple(fields)))
-            for row in result:
-                self._send(DataRow(tuple(map(TextFormat.encode, row))))
-            self._send(CommandComplete(result.tag))
+            match message:
+                case Query():
+                    self._handle_query(message)
+                case Parse():
+                    self._handle_parse(message)
+                case Bind():
+                    self._handle_bind(message)
+                case Describe():
+                    self._handle_describe(message)
+                case Execute():
+                    self._handle_execute(message)
+                case Close():
+                    self._handle_close(message)
+                case Flush():
+                    self._flush()
         except (LockedError, _Disconnected):
             raise
+        except _RequestError as error:
+            self._fail(error.response)
         except PipeDBError as error:
-            self._send(self._describe(error))
+            self._fail(self._describe(error))
         except Exception:
-            _log.exception("Query failed: %s", sql)
-            self._send(ErrorResponse.of(INTERNAL_ERROR, "Internal error; see the server log"))
+            _log.exception("%s failed: %s", type(message).__name__, self._sql)
+            self._fail(ErrorResponse.of(INTERNAL_ERROR, "Internal error; see the server log"))
+        else:
+            return True
+        return False
+
+    def _fail(self, response: ErrorResponse) -> None:
+        # In Postgres an error aborts the transaction, and no portal outlives that.
+        self._portals.clear()
+        self._send(response)
+
+    def _handle_query(self, message: Query) -> None:
+        """Run one statement and send its rows."""
+        self._sql = message.sql
+        self._prepared.pop("", None)
+        self._portals.pop("", None)
+        if self._is_empty(message.sql):
+            self._send(EmptyQueryResponse())
+            return
+        result = self.server.db.execute(message.sql, session=self._session)
+        if result.columns:
+            self._send_columns(result.columns)
+        self._send_result(result)
+
+    def _handle_parse(self, message: Parse) -> None:
+        """Make a prepared statement, checking its SQL against the Tables that exist now."""
+        self._sql = sql = message.query
+        if message.statement == "":
+            self._prepared.pop("", None)
+        elif message.statement in self._prepared:
+            raise _RequestError(
+                DUPLICATE_STATEMENT, f"Prepared statement {message.statement!r} already exists"
+            )
+
+        inferred, columns = (), ()
+        if not self._is_empty(sql):
+            description = self.server.db.describe(sql)
+            inferred, columns = description.param_types, description.columns
+        oids = [TYPE_OIDS[column_type] for column_type in inferred]
+        oids += [TEXT_OID] * (len(message.param_types) - len(oids))
+        for index, oid in enumerate(message.param_types):
+            if oid in UNSPECIFIED_OIDS:
+                continue
+            if oid not in PARAM_TYPES:
+                raise _RequestError(
+                    FEATURE_NOT_SUPPORTED, f"Parameter ${index + 1} has unsupported type OID {oid}"
+                )
+            oids[index] = oid
+        self._prepared[message.statement] = _Prepared(sql, tuple(oids), inferred, columns)
+        self._send(ParseComplete())
+
+    def _handle_bind(self, message: Bind) -> None:
+        """Make a portal from a prepared statement and its parameter values."""
+        prepared = self._find_prepared(message.statement)
+        self._sql = prepared.sql
+        if message.portal != "" and message.portal in self._portals:
+            raise _RequestError(DUPLICATE_PORTAL, f"Portal {message.portal!r} already exists")
+        if len(message.params) != len(prepared.param_oids):
+            raise _RequestError(
+                PROTOCOL_VIOLATION,
+                f"Statement takes {len(prepared.param_oids)} parameters, got {len(message.params)}",
+            )
+        if message.params and BINARY_FORMAT in message.param_formats:
+            raise _RequestError(FEATURE_NOT_SUPPORTED, "Binary parameters are not supported")
+        if prepared.columns:
+            if len(message.result_formats) not in (0, 1, len(prepared.columns)):
+                raise _RequestError(
+                    PROTOCOL_VIOLATION,
+                    f"Bind message has {len(message.result_formats)} result formats"
+                    f" but the statement returns {len(prepared.columns)} columns",
+                )
+            if BINARY_FORMAT in message.result_formats:
+                raise _RequestError(FEATURE_NOT_SUPPORTED, "Binary results are not supported")
+
+        values = [
+            self._decode_param(number, data, oid)
+            for number, (data, oid) in enumerate(
+                zip(message.params, prepared.param_oids, strict=True), 1
+            )
+        ]
+        # Stops at the last parameter that the SQL uses.
+        params = tuple(map(self._to_needed_type, values, prepared.inferred_types))
+        self._portals[message.portal] = _Portal(prepared, params)
+        self._send(BindComplete())
+
+    def _handle_describe(self, message: Describe) -> None:
+        if message.kind == "S":
+            prepared = self._find_prepared(message.name)
+            self._send(ParameterDescription(prepared.param_oids))
+        else:
+            prepared = self._find_portal(message.name).prepared
+        self._sql = prepared.sql
+        if prepared.columns:
+            self._send_columns(prepared.columns)
+        else:
+            self._send(NoData())
+
+    def _handle_execute(self, message: Execute) -> None:
+        """Run a portal, or go on with one that stopped at an earlier ``max_rows``."""
+        portal = self._find_portal(message.portal)
+        self._sql = sql = portal.prepared.sql
+        if self._is_empty(sql):
+            self._send(EmptyQueryResponse())
+            return
+        if portal.result is None:
+            portal.result = self.server.db.execute(sql, portal.params, self._session)
+        elif not portal.result.columns:
+            # Running it again would repeat an INSERT.
+            raise _RequestError(OBJECT_NOT_READY, f"Portal {message.portal!r} has already run")
+        self._send_result(portal.result, message.max_rows)
+
+    def _handle_close(self, message: Close) -> None:
+        """Forget a statement or portal. As in Postgres, a statement's portals stay open."""
+        names = self._prepared if message.kind == "S" else self._portals
+        names.pop(message.name, None)
+        self._send(CloseComplete())
+
+    def _find_prepared(self, name: str) -> _Prepared:
+        if name not in self._prepared:
+            raise _RequestError(
+                INVALID_STATEMENT_NAME, f"Prepared statement {name!r} does not exist"
+            )
+        return self._prepared[name]
+
+    def _find_portal(self, name: str) -> _Portal:
+        if name not in self._portals:
+            raise _RequestError(INVALID_PORTAL_NAME, f"Portal {name!r} does not exist")
+        return self._portals[name]
+
+    def _send_columns(self, columns: tuple[tuple[str, ColumnType], ...]) -> None:
+        fields = (FieldDescription.for_column(*column) for column in columns)
+        self._send(RowDescription(tuple(fields)))
+
+    def _send_result(self, result: Result, max_rows: int = 0) -> None:
+        """Send the rows left in ``result``, at most ``max_rows`` of them unless it is 0."""
+        count = 0
+        for row in islice(result, max_rows) if max_rows > 0 else result:
+            self._send(DataRow(tuple(map(TextFormat.encode, row))))
+            count += 1
+        if 0 < max_rows == count:
+            self._send(PortalSuspended())
+            return
+
+        tag = result.tag
+        if tag.startswith("SELECT "):
+            tag = f"SELECT {count}"  # the rows of this Execute, not of the whole portal
+        elif tag == "SET":
+            self._check_encoding(self._sql)
+        elif tag == "BEGIN":
+            self._in_block = True
+        elif tag in ("COMMIT", "ROLLBACK"):
+            self._in_block = False
+        elif tag.startswith("DEALLOCATE"):
+            self._deallocate(self._sql)
+        self._send(CommandComplete(tag))
+
+    def _deallocate(self, sql: str) -> None:
+        """Drop the prepared statements that a ``DEALLOCATE`` names. ALL keeps the unnamed one."""
+        name = parse(sql).name
+        if name is None:
+            self._prepared = {key: value for key, value in self._prepared.items() if key == ""}
+        else:
+            self._find_prepared(name)
+            del self._prepared[name]
+
+    @staticmethod
+    def _to_needed_type(
+        value: int | float | str | bool, needed: ColumnType
+    ) -> int | float | str | bool:
+        """Turn a whole float into an int where the SQL needs one, as an INSERT in Postgres does."""
+        if needed is ColumnType.INT and isinstance(value, float) and value.is_integer():
+            return int(value)
+        return value
+
+    @staticmethod
+    def _decode_param(number: int, data: bytes | None, oid: int) -> int | float | str | bool:
+        if data is None:
+            raise _RequestError(
+                FEATURE_NOT_SUPPORTED, f"Parameter ${number} is NULL: not supported"
+            )
+        try:
+            return TextFormat.decode(data, oid)
+        except UnicodeDecodeError as error:
+            raise _RequestError(
+                CHARACTER_NOT_IN_REPERTOIRE,
+                f"Parameter ${number} is not valid text: {error.reason}",
+            ) from error
+        except OverflowError as error:
+            raise _RequestError(
+                NUMERIC_VALUE_OUT_OF_RANGE, f"Parameter ${number} is out of range for its type"
+            ) from error
+        except ValueError as error:
+            raise _RequestError(
+                INVALID_TEXT_REPRESENTATION,
+                f"Parameter ${number} is not a valid {PARAM_TYPES[oid]}",
+            ) from error
 
     @staticmethod
     def _is_empty(sql: str) -> bool:
@@ -410,8 +763,11 @@ class _Connection(BaseRequestHandler):
         self._unsent.clear()
 
     def _send_ready(self) -> None:
-        # Always idle: BEGIN is a no-op, so no transaction is ever open.
-        self._send(ReadyForQuery("I"))
+        # BEGIN opens no transaction, but it keeps portals open so that a client can read one in
+        # several batches. Report the block, or drivers would skip the COMMIT that ends it.
+        if not self._in_block:
+            self._portals.clear()
+        self._send(ReadyForQuery("T" if self._in_block else "I"))
         self._flush()
 
     @staticmethod

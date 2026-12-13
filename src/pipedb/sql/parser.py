@@ -19,6 +19,7 @@ Statement grammar (one statement, optionally followed by ``;``)::
     show   := "SHOW" (name | "ALL" | "TRANSACTION" "ISOLATION" "LEVEL" | "TIME" "ZONE")
     begin  := "BEGIN" ["TRANSACTION" | "WORK"] [modes]
     end    := ("COMMIT" | "ROLLBACK") ["TRANSACTION" | "WORK"]
+    deallocate := "DEALLOCATE" ["PREPARE"] (ident | "ALL")
     modes  := mode ([","] mode)*
     mode   := "ISOLATION" "LEVEL" level | "READ" ("ONLY" | "WRITE") | ["NOT"] "DEFERRABLE"
 
@@ -91,7 +92,6 @@ UNSUPPORTED_STATEMENT_WORDS = (
     "cluster",
     "comment",
     "copy",
-    "deallocate",
     "declare",
     "discard",
     "do",
@@ -292,6 +292,8 @@ class Parser:
             statement = self.parse_show()
         elif self.at_keyword("BEGIN", "COMMIT", "ROLLBACK"):
             statement = self.parse_transaction()
+        elif self.at_word("deallocate"):
+            statement = self.parse_deallocate()
         elif self.at_keyword(*UNSUPPORTED_STATEMENTS) or self.at_word(*UNSUPPORTED_STATEMENT_WORDS):
             raise self._not_supported()
         else:
@@ -718,6 +720,20 @@ class Parser:
         if self._accept_time_zone():
             return ast.Show("timezone")
         return ast.Show(self._parse_setting_name())
+
+    def parse_deallocate(self) -> ast.Deallocate:
+        self.expect_word("deallocate")
+        # As in Postgres, PREPARE is the statement's name if nothing follows it.
+        if self.at_word("prepare") and not self._at_end(self.following):
+            self.advance()
+        if self.at_keyword("ALL"):
+            self.advance()
+            return ast.Deallocate(None)
+        return ast.Deallocate(self.expect_ident("a prepared statement name"))
+
+    @staticmethod
+    def _at_end(token: Token) -> bool:
+        return token.kind is TokenKind.EOF or (token.kind is TokenKind.OP and token.value == ";")
 
     # -- expressions -------------------------------------------------------------------
 

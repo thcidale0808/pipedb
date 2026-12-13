@@ -12,6 +12,7 @@ import pytest
 
 import pipedb
 from pipedb import errors
+from pipedb.core import scan
 from pipedb.errors import PipeDBError
 from pipedb.pg import server as server_module
 from pipedb.pg.messages import (
@@ -21,16 +22,26 @@ from pipedb.pg.messages import (
     MAX_LARGE_MESSAGE_LENGTH,
     TEXT_OID,
     AuthenticationOk,
+    Bind,
+    BindComplete,
     CancelRequest,
+    Close,
+    CloseComplete,
     CommandComplete,
     DataRow,
+    Describe,
     EmptyQueryResponse,
     ErrorResponse,
+    Execute,
     Flush,
     GSSENCRequest,
     NegotiateProtocolVersion,
+    NoData,
+    ParameterDescription,
     ParameterStatus,
     Parse,
+    ParseComplete,
+    PortalSuspended,
     Query,
     ReadyForQuery,
     RowDescription,
@@ -72,9 +83,10 @@ class Client:
     def until_ready(self):
         """Return the messages before the next ReadyForQuery."""
         messages = []
-        while (message := self.receive()) != ReadyForQuery("I"):
+        while not isinstance(message := self.receive(), ReadyForQuery):
             assert message is not None, f"connection closed after {messages}"
             messages.append(message)
+        self.status = message.status
         return messages
 
     def start(self, message=STARTUP):
@@ -84,6 +96,14 @@ class Client:
     def query(self, sql):
         self.send(Query(sql))
         return self.until_ready()
+
+    def batch(self, *messages):
+        """Send messages and a Sync, and return the replies before ReadyForQuery."""
+        self.send(*messages, Sync())
+        return self.until_ready()
+
+    def run(self, sql, *params, types=()):
+        return self.batch(Parse("", sql, types), Bind("", "", params), Execute())
 
 
 @pytest.fixture
@@ -426,11 +446,450 @@ def test_pipelined_and_split_messages(connect):
     assert client.until_ready() == [CommandComplete("INSERT 0 2")]
 
 
-def test_extended_protocol_is_refused_until_sync(connect):
+# -- extended query protocol
+
+
+@pytest.fixture
+def loaded(connect):
+    """A client of a Database whose Table ``t`` has five rows, with ``a`` from 0 to 4."""
     client = connect()
-    client.send(Parse("", "SELECT"), Flush(), Query("COMMIT"), Sync())
-    assert only_error(client.until_ready()).sqlstate == "0A000"
-    assert client.query("COMMIT") == [CommandComplete("COMMIT")]
+    client.query(CREATE)
+    rows = ", ".join(f"({n}, 'r{n}', {n}.5, {n % 2 == 0})" for n in range(5))
+    client.query(f"INSERT INTO t (a, b, c, d) VALUES {rows}")
+    return client
+
+
+def numbers(messages):
+    return [int(message.values[0]) for message in messages if isinstance(message, DataRow)]
+
+
+def test_parse_bind_execute_with_params(connect):
+    client = connect()
+    client.query(CREATE)
+    insert = "INSERT INTO t (a, b, c, d) VALUES ($1, $2, $3, $4), ($5, 'x', 1, FALSE)"
+
+    assert client.run(insert, b"1", "é".encode(), b"2.5", b"t", b"-7") == [
+        ParseComplete(),
+        BindComplete(),
+        CommandComplete("INSERT 0 2"),
+    ]
+    select = "SELECT b, c, d FROM t WHERE a = $2 AND b = $1 LIMIT $3"
+    assert client.run(select, "é".encode(), b"1", b"10") == [
+        ParseComplete(),
+        BindComplete(),
+        DataRow(("é".encode(), b"2.5", b"t")),
+        CommandComplete("SELECT 1"),
+    ]
+
+
+def test_describe_statement_and_portal(loaded):
+    sql = "SELECT d, a FROM t WHERE b = $1 AND $3 AND c < $2 LIMIT $4"
+    parsed, params, columns = loaded.batch(Parse("s", sql), Describe("S", "s"))
+
+    assert parsed == ParseComplete()
+    assert params == ParameterDescription((TEXT_OID, FLOAT8_OID, BOOL_OID, INT8_OID))
+    assert [(field.name, field.type_oid) for field in columns.fields] == [
+        ("d", BOOL_OID),
+        ("a", INT8_OID),
+    ]
+    bind = Bind("p", "s", (b"r2", b"9", b"on", b"1"))
+    assert loaded.batch(bind, Describe("P", "p"), Execute("p")) == [
+        BindComplete(),
+        columns,
+        DataRow((b"t", b"2")),
+        CommandComplete("SELECT 1"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("sql", "params", "oids", "rows"),
+    [
+        (
+            "SELECT relname FROM pg_catalog.pg_class WHERE relname = $1 AND oid > $2",
+            (b"t", b"0"),
+            (TEXT_OID, INT8_OID),
+            [(b"t",)],
+        ),
+        (
+            "SELECT table_name, table_catalog FROM information_schema.tables "
+            "WHERE table_catalog = current_database() AND current_user = $1 LIMIT $2",
+            (b"ada", b"9"),
+            (TEXT_OID, INT8_OID),
+            [(b"t", b"db")],
+        ),
+        ("SELECT current_user, current_database()", (), (), [(b"ada", b"db")]),
+        ("SHOW server_version_num", (), (), [(b"160000",)]),
+    ],
+)
+def test_catalog_queries(loaded, sql, params, oids, rows):
+    parsed, types, columns, bound, *data, complete = loaded.batch(
+        Parse("", sql), Describe("S"), Bind("", "", params), Execute()
+    )
+
+    assert (parsed, types, bound) == (ParseComplete(), ParameterDescription(oids), BindComplete())
+    assert len(columns.fields) == len(rows[0])
+    assert data == [DataRow(row) for row in rows]
+    assert complete == CommandComplete("SHOW" if sql.startswith("SHOW") else "SELECT 1")
+    # The simple protocol describes the same columns.
+    if not params:
+        assert loaded.query(sql) == [columns, *data, complete]
+
+
+def test_explain_takes_parameters_and_runs_only_at_execute(loaded, monkeypatch):
+    reads = []
+    read_column = scan.read_column
+    monkeypatch.setattr(scan, "read_column", lambda path: reads.append(path) or read_column(path))
+    sql = "EXPLAIN ANALYZE SELECT a FROM t WHERE b = $1 LIMIT $2"
+
+    _, types, columns, _ = loaded.batch(
+        Parse("s", sql), Describe("S", "s"), Bind("", "s", (b"r2", b"9"))
+    )
+    assert types == ParameterDescription((TEXT_OID, INT8_OID))
+    assert [field.name for field in columns.fields] == ["QUERY PLAN"]
+    assert reads == []
+
+    _, root, *_, complete = loaded.batch(Bind("", "s", (b"r2", b"9")), Execute())
+    assert b"(actual rows=1 " in root.values[0]
+    assert complete == CommandComplete("EXPLAIN")
+    assert reads
+
+
+def test_catalog_parameter_declared_as_oid_and_name(loaded):
+    [relation] = [m for m in loaded.query("SELECT oid FROM pg_class") if isinstance(m, DataRow)]
+    sql = "SELECT attname FROM pg_attribute WHERE attrelid = $1 AND attname = $2"
+
+    replies = loaded.run(sql, *relation.values, b"c", types=(26, 19))
+
+    assert replies[2:] == [DataRow((b"c",)), CommandComplete("SELECT 1")]
+
+
+@pytest.mark.parametrize(
+    ("sql", "oids"),
+    [
+        ("INSERT INTO t (b, a, d, c) VALUES ($1, $2, $3, $4)", (25, 20, 16, 701)),
+        ("INSERT INTO t (a, b, c, d) VALUES (?, ?, ?, ?)", (20, 25, 701, 16)),
+        (CREATE.replace("TABLE t", "TABLE u"), ()),
+        ("BEGIN", ()),
+        ("", ()),
+    ],
+)
+def test_describe_statement_without_rows(loaded, sql, oids):
+    _, params, columns = loaded.batch(Parse("", sql), Describe("S"))
+    assert (params, columns) == (ParameterDescription(oids), NoData())
+
+
+def test_parse_and_describe_run_nothing(loaded, db):
+    insert = "INSERT INTO t (a, b, c, d) VALUES (9, 'x', 1, TRUE)"
+    loaded.batch(Parse("", insert), Bind("", ""), Describe("P"))
+    loaded.batch(Parse("", CREATE.replace("TABLE t", "TABLE u")), Describe("S"))
+
+    assert len(list(db.scan("t"))) == 5
+    assert only_error(loaded.query("SELECT a FROM u")).sqlstate == "42P01"
+
+
+@pytest.mark.parametrize(
+    ("sql", "declared", "described"),
+    [
+        ("SELECT a FROM t WHERE c = $1", (23,), (23,)),
+        ("SELECT a FROM t WHERE c = $1", (0,), (FLOAT8_OID,)),
+        ("SELECT a FROM t WHERE c = $2 AND a = $1", (705, 1700), (INT8_OID, 1700)),
+        ("SELECT a FROM t WHERE a = $2 AND d = $1", (16,), (BOOL_OID, INT8_OID)),
+        ("SELECT a FROM t", (0, 20), (TEXT_OID, INT8_OID)),
+    ],
+)
+def test_declared_parameter_types(loaded, sql, declared, described):
+    _, params, _ = loaded.batch(Parse("", sql, declared), Describe("S"))
+    assert params == ParameterDescription(described)
+
+
+def test_declared_parameters_the_sql_does_not_use_still_need_values(loaded):
+    sql = "SELECT a FROM t WHERE a = $1"
+    assert numbers(loaded.run(sql, b"3", b"extra", types=(20, 25))) == [3]
+    assert loaded.run(sql, b"3", types=(20, 25))[-1].sqlstate == "08P01"
+
+
+def test_prepared_statement_is_reused_until_closed(loaded):
+    loaded.batch(Parse("s", "SELECT a FROM t WHERE a > $1"))
+
+    for low in (1, 3):
+        replies = loaded.batch(Bind("", "s", (str(low).encode(),)), Execute())
+        assert numbers(replies) == list(range(low + 1, 5))
+    assert only_error(loaded.batch(Parse("s", "BEGIN"))).sqlstate == "42P05"
+
+    assert loaded.batch(Close("S", "s"), Close("P", "none")) == [CloseComplete()] * 2
+    assert only_error(loaded.batch(Bind("", "s", (b"1",)))).sqlstate == "26000"
+
+
+def test_simple_query_drops_the_unnamed_statement(loaded):
+    loaded.batch(Parse("", "SELECT a FROM t"))
+    assert numbers(loaded.batch(Bind("", ""), Execute())) == [0, 1, 2, 3, 4]
+    loaded.query("COMMIT")
+    assert only_error(loaded.batch(Bind("", ""))).sqlstate == "26000"
+
+
+def test_two_portals_of_one_statement(loaded):
+    replies = loaded.batch(
+        Parse("s", "SELECT a FROM t WHERE a = $1"),
+        Bind("one", "s", (b"1",)),
+        Bind("two", "s", (b"2",)),
+        Execute("two"),
+        Execute("one"),
+    )
+    assert numbers(replies) == [2, 1]
+
+
+def test_execute_row_limit_suspends_the_portal(loaded):
+    replies = loaded.batch(
+        Parse("", "SELECT a FROM t WHERE a < 4"), Bind("", ""), *[Execute("", 2)] * 3
+    )
+    assert [m if not isinstance(m, DataRow) else int(m.values[0]) for m in replies[2:]] == [
+        0,
+        1,
+        PortalSuspended(),
+        2,
+        3,
+        PortalSuspended(),
+        CommandComplete("SELECT 0"),
+    ]
+
+
+def test_portals_end_at_sync_unless_in_a_block(loaded):
+    select = Parse("s", "SELECT a FROM t")
+    loaded.batch(select, Bind("p", "s"), Execute("p", 1))
+    assert only_error(loaded.batch(Execute("p", 1))).sqlstate == "34000"
+
+    loaded.run("BEGIN")
+    assert numbers(loaded.batch(Bind("p", "s"), Execute("p", 1))) == [0]
+    assert numbers(loaded.batch(Execute("p", 1))) == [1]
+    assert only_error(loaded.batch(Bind("p", "s"))).sqlstate == "42P03"
+    # That error ended the open portals.
+    assert only_error(loaded.batch(Execute("p", 1))).sqlstate == "34000"
+
+    loaded.batch(Bind("p", "s"), Execute("p", 1))
+    loaded.run("COMMIT")
+    assert only_error(loaded.batch(Execute("p", 1))).sqlstate == "34000"
+
+
+def test_a_portal_never_inserts_twice(loaded, db):
+    sql = "INSERT INTO t (a, b, c, d) VALUES (9, 'x', 1, TRUE)"
+    *_, complete, error = loaded.batch(Parse("", sql), Bind("", ""), Execute(), Execute())
+
+    assert (complete, error.sqlstate) == (CommandComplete("INSERT 0 1"), "55000")
+    assert len(list(db.scan("t"))) == 6
+
+
+def test_empty_statement(connect):
+    assert connect().run(" ; ") == [ParseComplete(), BindComplete(), EmptyQueryResponse()]
+
+
+def test_error_mid_batch_skips_to_sync_and_sends_one_ready(loaded, db):
+    insert = "INSERT INTO t (a, b, c, d) VALUES (9, 'x', 1, TRUE)"
+    loaded.send(
+        Parse("", "SELECT a FROM t WHERE a = $1"),
+        Bind("", "", (b"one",)),
+        Execute(),
+        Flush(),
+        Query(insert),
+        Parse("", insert),
+        Bind("", ""),
+        Execute(),
+        Sync(),
+        Query("COMMIT"),
+    )
+
+    parsed, error = loaded.until_ready()
+    assert (parsed, error.sqlstate) == (ParseComplete(), "22P02")
+    # The next reply is the COMMIT's, so the failed batch sent exactly one ReadyForQuery.
+    assert loaded.until_ready() == [CommandComplete("COMMIT")]
+    assert len(list(db.scan("t"))) == 5
+
+
+def test_error_is_sent_before_sync(loaded):
+    loaded.send(Execute("missing"))
+    assert loaded.receive().sqlstate == "34000"
+    loaded.send(Sync())
+    assert loaded.until_ready() == []
+
+
+def test_flush_sends_the_replies_so_far(loaded):
+    loaded.send(Parse("", "SELECT a FROM t"), Flush())
+    assert loaded.receive() == ParseComplete()
+    assert loaded.batch() == []
+
+
+@pytest.mark.parametrize(
+    ("sql", "sqlstate"),
+    [
+        ("SELECT * FORM t", "42601"),
+        ("DELETE FROM t", "0A000"),
+        ("SHOW x", "0A000"),
+        ("INSERT INTO pg_catalog.pg_class (relname) VALUES ($1)", "0A000"),
+        ("CREATE TABLE pg_catalog.x (a BIGINT) ORDER BY (a)", "0A000"),
+        ("SELECT a FROM missing", "42P01"),
+        ("INSERT INTO missing (a) VALUES ($1)", "42P01"),
+        ("SELECT z FROM t", "42000"),
+    ],
+)
+def test_parse_reports_errors_in_the_sql(loaded, sql, sqlstate):
+    assert only_error(loaded.batch(Parse("", sql))).sqlstate == sqlstate
+    assert only_error(loaded.batch(Bind("", ""))).sqlstate == "26000"
+
+
+@pytest.mark.parametrize(
+    ("bind", "sqlstate"),
+    [
+        (Bind("", "", ()), "08P01"),
+        (Bind("", "", (b"1", b"2")), "08P01"),
+        (Bind("", "", (None,)), "0A000"),
+        (Bind("", "", (b"1.5",)), "22P02"),
+        (Bind("", "", (b"9223372036854775808",)), "22003"),
+        (Bind("", "", (b"1\0",)), "22021"),
+        (Bind("", "", (b"\xff",)), "22021"),
+        (Bind("", "", (bytes(8),), param_formats=(1,)), "0A000"),
+        (Bind("", "", (b"1",), result_formats=(1,)), "0A000"),
+        (Bind("", "", (b"1",), result_formats=(0, 0)), "08P01"),
+    ],
+)
+def test_bad_bind(loaded, bind, sqlstate):
+    parse = Parse("", "SELECT a FROM t WHERE a = $1")
+    _, error = loaded.batch(parse, bind, Execute())
+    assert error.sqlstate == sqlstate
+
+
+def test_unsupported_parameter_type(loaded):
+    replies = loaded.batch(Parse("", "SELECT a FROM t WHERE a = $1", (1082,)))
+    assert only_error(replies).sqlstate == "0A000"
+
+
+def test_parameter_declared_with_a_type_the_column_rejects(loaded):
+    replies = loaded.run("SELECT a FROM t WHERE a = $1", b"1", types=(TEXT_OID,))
+    assert replies[-1].sqlstate == "22000"
+
+
+@pytest.mark.parametrize(
+    ("data", "oid", "value"),
+    [
+        (b" -7 ", INT8_OID, -7),
+        (b"-32768", 21, -32768),
+        (b"4294967295", 26, 4294967295),
+        (b"1e3", FLOAT8_OID, 1000.0),
+        (b"-Infinity", FLOAT8_OID, float("-inf")),
+        (b"9007199254740993", 1700, 9007199254740993),
+        (b"5.00", 1700, 5),
+        (b"-9223372036854775808", 1700, -(2**63)),
+        (b"9223372036854775808", 1700, 2.0**63),
+        (b"0.1", 1700, 0.1),
+        (b"TRUE", BOOL_OID, True),
+        (b"0", BOOL_OID, False),
+        (b" x ", TEXT_OID, " x "),
+    ],
+)
+def test_text_format_decode(data, oid, value):
+    decoded = TextFormat.decode(data, oid)
+    assert (type(decoded), decoded) == (type(value), value)
+
+
+@pytest.mark.parametrize(
+    ("data", "oid", "error"),
+    [
+        (b"", INT8_OID, ValueError),
+        (b"1_0", INT8_OID, ValueError),
+        ("\u0661".encode(), INT8_OID, ValueError),
+        (b"x", FLOAT8_OID, ValueError),
+        (b"x", 1700, ValueError),
+        (b"o", BOOL_OID, ValueError),
+        (b"\xff", TEXT_OID, UnicodeDecodeError),
+        (b"a\0b", TEXT_OID, UnicodeDecodeError),
+        (b"32768", 21, OverflowError),
+        (b"2147483648", 23, OverflowError),
+        (b"-1", 26, OverflowError),
+        (b"9223372036854775808", INT8_OID, OverflowError),
+        (b"1e400", FLOAT8_OID, OverflowError),
+        (b"-1e999999999", 1700, OverflowError),
+    ],
+)
+def test_text_format_decode_rejects_bad_values(data, oid, error):
+    with pytest.raises(error):
+        TextFormat.decode(data, oid)
+
+
+def test_numeric_parameter_is_exact_for_large_integers(loaded, db):
+    big = 2**53
+    db.insert_from_statement("t", "abcd", [(big, "even", 1, True), (big + 1, "odd", 1, True)])
+    replies = loaded.run("SELECT b FROM t WHERE a = $1", str(big + 1).encode(), types=(1700,))
+    assert replies[2:] == [DataRow((b"odd",)), CommandComplete("SELECT 1")]
+
+
+@pytest.mark.parametrize("oid", [1700, FLOAT8_OID])
+def test_whole_number_of_another_type_goes_into_an_int_column(loaded, oid):
+    insert = "INSERT INTO t (a, b, c, d) VALUES ($1, 'x', $2, TRUE)"
+    assert loaded.run(insert, b"5", b"5", types=(oid, oid))[-1] == CommandComplete("INSERT 0 1")
+    assert loaded.run(insert, b"5.5", b"5", types=(oid, oid))[-1].sqlstate == "22000"
+
+    _, row, _ = loaded.query("SELECT a, c FROM t WHERE a = 5")
+    assert row == DataRow((b"5", b"5"))
+
+
+def test_ready_for_query_reports_the_block(loaded):
+    assert loaded.status == "I"
+    loaded.run("BEGIN")
+    assert loaded.status == "T"
+    loaded.batch(Execute("missing"))
+    assert loaded.status == "T"
+    loaded.query("ROLLBACK")
+    assert loaded.status == "I"
+
+
+@pytest.mark.parametrize("extended", [False, True])
+def test_deallocate_drops_prepared_statements(loaded, extended):
+    run = loaded.run if extended else loaded.query
+    loaded.batch(*(Parse(name, "SELECT a FROM t") for name in ("one", "Two", "three")))
+
+    assert run("DEALLOCATE one")[-1] == CommandComplete("DEALLOCATE")
+    assert run('DEALLOCATE PREPARE "Two"')[-1] == CommandComplete("DEALLOCATE")
+    for name in ("one", "Two"):
+        assert only_error(loaded.batch(Describe("S", name))).sqlstate == "26000"
+    assert run("DEALLOCATE one")[-1].sqlstate == "26000"
+
+    assert len(loaded.batch(Describe("S", "three"))) == 2
+    assert run("DEALLOCATE ALL")[-1] == CommandComplete("DEALLOCATE ALL")
+    assert only_error(loaded.batch(Describe("S", "three"))).sqlstate == "26000"
+
+
+def test_unexpected_exception_logs_the_sql_of_its_own_statement(loaded, monkeypatch, caplog):
+    def fail(data, oid):
+        raise OSError("secret detail")
+
+    loaded.batch(Parse("one", "SELECT a FROM t WHERE a = $1"), Parse("two", "SELECT b FROM t"))
+    monkeypatch.setattr(TextFormat, "decode", fail)
+
+    assert only_error(loaded.batch(Bind("", "one", (b"1",)))).sqlstate == "XX000"
+    assert "Bind failed: SELECT a FROM t WHERE a = $1" in caplog.text
+
+
+def test_error_while_reading_rows_ends_the_batch(loaded, data_dir):
+    for path in data_dir.rglob("b.col"):
+        path.write_bytes(b"")
+
+    *_, bound, error = loaded.run("SELECT b FROM t")
+
+    assert (bound, error.sqlstate) == (BindComplete(), "XX001")
+    assert loaded.query("COMMIT") == [CommandComplete("COMMIT")]
+
+
+def test_extended_set_refuses_other_client_encodings(connect):
+    client = connect()
+    assert client.run("SET client_encoding TO 'LATIN1'")[-1].sqlstate == "0A000"
+    assert client.run("SET client_encoding TO 'UTF8'")[-1] == CommandComplete("SET")
+
+
+@pytest.mark.parametrize("step", [Parse("", "COMMIT"), Execute("")])
+def test_closing_the_database_ends_the_connection_in_a_batch(loaded, db, step):
+    loaded.run("BEGIN")
+    loaded.batch(Parse("", "SELECT a FROM t"), Bind("", ""), Execute("", 1))
+    db.close()
+    loaded.send(step, Sync())
+    assert_fatal(loaded, "57P01")
 
 
 def test_malformed_query_keeps_the_connection_usable(connect):

@@ -349,6 +349,7 @@ def test_select_without_rows(db) -> None:
         ("BEGIN", "BEGIN"),
         ("COMMIT;", "COMMIT"),
         ("ROLLBACK", "ROLLBACK"),
+        ("DEALLOCATE ALL", "DEALLOCATE ALL"),
         ("SET extra_float_digits = 3", "SET"),
         ("SET TRANSACTION READ ONLY", "SET"),
     ],
@@ -446,3 +447,24 @@ def test_show_error_points_at_the_statement(db) -> None:
     with pytest.raises(SqlUnsupportedError) as caught:
         db.execute("\n\n  SHOW nope")
     assert caught.value.position == 4
+
+
+@pytest.mark.parametrize(
+    ("where", "types"),
+    [
+        ("$1", ["bool"]),
+        ("NOT $1 OR $2", ["bool", "bool"]),
+        ("$1 = 5 AND 1.5 < $2", ["int", "float"]),
+        ("(a = 1) = $1", ["bool"]),
+        ("$1 = $2", ["str", "str"]),
+        ("a = $3", ["str", "str", "int"]),
+        ("a = $1 OR s = $1", ["int"]),
+    ],
+)
+def test_describe_infers_parameter_types(db, where, types) -> None:
+    db.execute("CREATE TABLE typed (a BIGINT, s TEXT) ORDER BY (a)")
+
+    description = db.describe(f"SELECT s FROM typed WHERE {where}")
+
+    assert list(description.param_types) == types
+    assert description.columns == (("s", "str"),)

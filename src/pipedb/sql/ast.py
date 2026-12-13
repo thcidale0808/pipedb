@@ -238,6 +238,13 @@ class Rollback:
     pass
 
 
+@dataclass(frozen=True, slots=True)
+class Deallocate:
+    """``DEALLOCATE [PREPARE] {name | ALL}``; ``name`` is ``None`` for ``ALL``."""
+
+    name: str | None
+
+
 Statement = (
     Select
     | SelectFunctions
@@ -250,4 +257,5 @@ Statement = (
     | Begin
     | Commit
     | Rollback
+    | Deallocate
 )
