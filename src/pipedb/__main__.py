@@ -1,4 +1,5 @@
 import argparse
+import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -18,11 +19,17 @@ def main(argv: Sequence[str] | None = None) -> None:
     serve_parser.add_argument(
         "--port", type=_port, default=DEFAULT_PORT, help="default: %(default)s; 0 picks a free port"
     )
+    serve_parser.add_argument(
+        "--log-queries", action="store_true", help="log the SQL that clients send to stderr"
+    )
     commands.add_parser("demo", help="run a short demo in a temporary directory")
     args = parser.parse_args(argv)
     if args.command == "demo":
         demo()
     else:
+        if args.log_queries:
+            logging.basicConfig(format="%(asctime)s %(message)s")
+            logging.getLogger("pipedb.pg").setLevel(logging.DEBUG)
         serve(args.data_dir, args.port)
 
 

@@ -89,8 +89,21 @@ the `public` schema. An unqualified name such as `pg_type` means the
 `public.pg_type`.
 
 It supports the simple and extended query protocols, with one SQL
-statement per query. Parameters and results use the text format; the
-binary format is refused.
+statement per query. Parameters and results use the text or the binary
+format, except that `numeric` parameters must be text.
 `BEGIN`, `COMMIT` and `ROLLBACK` undo nothing, because every `INSERT`
 commits at once; a result read in batches stays open between them. Errors carry a Postgres SQLSTATE, such as `42601` for a
 syntax error.
+
+### DBeaver
+
+DBeaver connects with its stock PostgreSQL driver: host `127.0.0.1`, the
+Server's port, database and user `pipedb`, any password. The navigator
+shows the Tables and their columns, and the data grid reads, sorts and
+pages rows.
+
+DBeaver fills its navigator with joins over the Postgres catalog, which
+pipedb cannot run. `src/pipedb/pg/compat.py` has one rule per query that
+matters. Any other catalog query returns no rows, and the Server logs a
+`No answer for a catalog query` warning with its SQL. To see every query
+a client sends, run `python -m pipedb serve data --log-queries`.

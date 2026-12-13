@@ -745,8 +745,7 @@ def test_parse_reports_errors_in_the_sql(loaded, sql, sqlstate):
         (Bind("", "", (b"9223372036854775808",)), "22003"),
         (Bind("", "", (b"1\0",)), "22021"),
         (Bind("", "", (b"\xff",)), "22021"),
-        (Bind("", "", (bytes(8),), param_formats=(1,)), "0A000"),
-        (Bind("", "", (b"1",), result_formats=(1,)), "0A000"),
+        (Bind("", "", (bytes(7),), param_formats=(1,)), "22P03"),
         (Bind("", "", (b"1",), result_formats=(0, 0)), "08P01"),
     ],
 )
@@ -1083,3 +1082,118 @@ def test_bad_command_line(arguments):
     )
     assert result.returncode == 2
     assert "usage:" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("column", "oid", "data"),
+    [
+        ("a", INT8_OID, pack("!q", 2)),
+        ("a", 23, pack("!i", 2)),
+        ("a", 21, pack("!h", 2)),
+        ("a", 26, pack("!I", 2)),
+        ("b", TEXT_OID, "é".encode()),
+        ("c", FLOAT8_OID, pack("!d", 2.0)),
+        ("c", 700, pack("!f", 2.0)),
+        ("d", BOOL_OID, b"\0"),
+    ],
+)
+def test_binary_parameters(connect, column, oid, data):
+    client = connect()
+    client.query(CREATE)
+    client.query(INSERT)
+    parse = Parse("", f"SELECT a FROM t WHERE {column} = $1", (oid,))
+    bind = Bind("", "", (data,), param_formats=(1,))
+
+    assert DataRow((b"2",)) in client.batch(parse, bind, Execute())
+
+
+def test_numeric_parameter_has_no_binary_format(loaded):
+    parse = Parse("", "SELECT a FROM t WHERE c = $1", (1700,))
+    _, error = loaded.batch(parse, Bind("", "", (bytes(8),), param_formats=(1,)))
+    assert error.sqlstate == "0A000"
+
+
+def test_binary_results(connect):
+    client = connect()
+    client.query(CREATE)
+    client.query(INSERT)
+    parse = Parse("", "SELECT * FROM t LIMIT 1")
+
+    _, _, description, row, _ = client.batch(
+        parse, Bind("", "", result_formats=(1,)), Describe("P", ""), Execute()
+    )
+    assert [field.format for field in description.fields] == [1, 1, 1, 1]
+    assert row == DataRow((pack("!q", 1), b"", pack("!d", 0.5), b"\1"))
+
+    _, _, description, row, _ = client.batch(
+        parse, Bind("", "", result_formats=(1, 0, 0, 0)), Describe("P", ""), Execute()
+    )
+    assert [field.format for field in description.fields] == [1, 0, 0, 0]
+    assert row == DataRow((pack("!q", 1), b"", b"0.5", b"t"))
+
+
+def test_catalog_queries_beyond_the_engine(loaded, caplog):
+    """Both protocols answer a known query and an unknown one, even if they do not tokenize."""
+    known = (
+        "SELECT n.oid,n.*,d.description FROM pg_catalog.pg_namespace n\n"
+        "LEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=n.oid AND d.objsubid=0"
+        " AND d.classoid='pg_namespace'::regclass\n ORDER BY nspname"
+    )
+    unknown = "SELECT 'a'::regclass FROM pg_catalog.pg_index"
+
+    assert loaded.query(known)[-1] == CommandComplete("SELECT 3")
+    assert loaded.run(known)[-1] == CommandComplete("SELECT 3")
+    assert loaded.query(unknown)[-1] == CommandComplete("SELECT 0")
+    assert loaded.run(unknown)[-1] == CommandComplete("SELECT 0")
+    assert caplog.text.count("No answer for a catalog query") == 2
+
+
+def test_null_is_sent_as_null_in_both_formats(connect):
+    client = connect()
+    client.query(CREATE)
+    sql = "SELECT relacl FROM pg_class"
+    assert DataRow((None,)) in client.query(sql)
+    binary = client.batch(Parse("", sql), Bind("", "", result_formats=(1,)), Execute())
+    assert DataRow((None,)) in binary
+
+
+def test_catalog_rules_use_the_names_of_the_connection(connect):
+    """DBeaver looks for the database it connected to, whatever its name."""
+    client = connect()  # as user "ada" to database "db"
+    databases = client.run(
+        "SELECT db.oid,db.datname FROM pg_catalog.pg_database db WHERE datname=$1", b"db"
+    )
+    assert databases[-1] == CommandComplete("SELECT 0")  # not DBeaver's text, so no Rule
+    databases = client.run(
+        "SELECT db.oid,db.* FROM pg_catalog.pg_database db WHERE datname=$1", b"db"
+    )
+    assert databases[-1] == CommandComplete("SELECT 1")
+
+    roles = client.query(
+        "SELECT a.oid,a.*,pd.description FROM pg_catalog.pg_roles a left join"
+        " pg_catalog.pg_shdescription pd on a.oid = pd.objoid ORDER BY a.rolname"
+    )
+    assert roles[1].values[2] == b"ada"
+
+
+def test_bad_parameters_of_catalog_queries_are_the_clients_error(loaded):
+    parse = Parse("", "SELECT a FROM pg_enum WHERE x = $5000000000")
+    assert only_error(loaded.batch(parse)).sqlstate == "42601"
+
+    settings = "select * from pg_catalog.pg_settings where name=$1"
+    assert loaded.run(settings, b"1", types=(INT8_OID,))[-1].sqlstate == "22000"
+
+
+def test_debug_log_has_every_run_of_a_statement(loaded, caplog):
+    caplog.set_level("DEBUG", "pipedb.pg")
+    sql = "SELECT a FROM t"
+    loaded.query(sql)
+    loaded.batch(Parse("s", sql))
+    loaded.batch(Bind("", "s"), Execute("", 1), Execute())  # one run, read in two batches
+    loaded.batch(Bind("", "s"), Execute())
+    assert [record.getMessage() for record in caplog.records] == [
+        f"Query: {sql}",
+        f"Parse: {sql}",
+        f"Execute: {sql}",
+        f"Execute: {sql}",
+    ]

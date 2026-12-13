@@ -8,7 +8,9 @@ lock serialises writes. Both query protocols hold one SQL statement per message:
   portal, and ``Execute`` runs the portal. The replies wait for a ``Sync`` or ``Flush``. After an
   error, every message up to the next ``Sync`` is skipped.
 
-Parameters and rows use the text format only.
+Parameters and rows use the text format, unless the client's ``Bind`` asks for the binary one.
+
+``compat`` answers the catalog queries that DBeaver sends and the SQL engine cannot run.
 
 There is no authentication, so the Server listens only on ``127.0.0.1``. All text is UTF-8.
 """
@@ -19,16 +21,19 @@ import logging
 import math
 import socket
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from itertools import islice
 from socketserver import BaseRequestHandler, ThreadingTCPServer
+from struct import Struct
+from struct import error as StructError
 from threading import Lock, Thread
 from time import monotonic
 
 from pipedb.core.interface import Database
 from pipedb.core.types import ColumnType
 from pipedb.errors import LockedError, PipeDBError, SqlSyntaxError, SqlUnsupportedError
+from pipedb.pg import compat
 from pipedb.pg.catalog import USER_NAME, Session, Settings
 from pipedb.pg.messages import (
     BINARY_FORMAT,
@@ -36,6 +41,7 @@ from pipedb.pg.messages import (
     FLOAT8_OID,
     INT8_OID,
     PROTOCOL_VERSION,
+    TEXT_FORMAT,
     TEXT_OID,
     TYPE_OIDS,
     AuthenticationOk,
@@ -116,6 +122,7 @@ TOO_MANY_CONNECTIONS = "53300"
 ADMIN_SHUTDOWN = "57P01"
 PROTOCOL_VIOLATION = "08P01"
 INVALID_TEXT_REPRESENTATION = "22P02"
+INVALID_BINARY_REPRESENTATION = "22P03"
 NUMERIC_VALUE_OUT_OF_RANGE = "22003"
 CHARACTER_NOT_IN_REPERTOIRE = "22021"
 INVALID_STATEMENT_NAME = "26000"
@@ -128,6 +135,7 @@ OBJECT_NOT_READY = "55000"  # object_not_in_prerequisite_state
 INT2_OID = 21
 INT4_OID = 23
 OID_OID = 26  # the type of many catalog columns in Postgres
+FLOAT4_OID = 700
 NUMERIC_OID = 1700
 PARAM_TYPES = {
     INT8_OID: ColumnType.INT,
@@ -135,7 +143,7 @@ PARAM_TYPES = {
     INT4_OID: ColumnType.INT,
     OID_OID: ColumnType.INT,
     FLOAT8_OID: ColumnType.FLOAT,
-    700: ColumnType.FLOAT,  # float4
+    FLOAT4_OID: ColumnType.FLOAT,
     NUMERIC_OID: ColumnType.FLOAT,
     TEXT_OID: ColumnType.STR,
     19: ColumnType.STR,  # name
@@ -338,6 +346,46 @@ class TextFormat:
         return number
 
 
+class BinaryFormat:
+    """The Postgres binary format for values."""
+
+    # Text is the same in both formats, and numeric is not supported.
+    _STRUCTS = {
+        INT8_OID: Struct("!q"),
+        INT2_OID: Struct("!h"),
+        INT4_OID: Struct("!i"),
+        OID_OID: Struct("!I"),
+        FLOAT8_OID: Struct("!d"),
+        FLOAT4_OID: Struct("!f"),
+        BOOL_OID: Struct("!?"),
+    }
+
+    @classmethod
+    def encode(cls, value: int | float | str | bool | None) -> bytes | None:
+        if value is None or isinstance(value, str):
+            return TextFormat.encode(value)
+        return cls._STRUCTS[TYPE_OIDS[ColumnType(type(value).__name__)]].pack(value)
+
+    @classmethod
+    def supports(cls, type_oid: int) -> bool:
+        return type_oid in cls._STRUCTS or PARAM_TYPES[type_oid] is ColumnType.STR
+
+    @classmethod
+    def decode(cls, data: bytes, type_oid: int) -> int | float | str | bool:
+        """Return a value of a type that ``supports`` accepts.
+
+        Raise ``UnicodeDecodeError`` for text Postgres cannot hold, and any other ``ValueError``
+        for data of the wrong length.
+        """
+        if type_oid not in cls._STRUCTS:
+            return TextFormat.decode(data, type_oid)
+        try:
+            [value] = cls._STRUCTS[type_oid].unpack(data)
+        except StructError as error:
+            raise ValueError(str(error)) from error
+        return value
+
+
 class _RequestError(Exception):
     """A request failed for a reason that only exists in the wire protocol."""
 
@@ -363,6 +411,7 @@ class _Portal:
 
     prepared: _Prepared
     params: tuple[int | float | str | bool, ...]
+    formats: tuple[int, ...]  # one per output column
     result: Result | None = None
 
 
@@ -519,12 +568,13 @@ class _Connection(BaseRequestHandler):
     def _handle_query(self, message: Query) -> None:
         """Run one statement and send its rows."""
         self._sql = message.sql
+        _log.debug("Query: %s", message.sql)
         self._prepared.pop("", None)
         self._portals.pop("", None)
         if self._is_empty(message.sql):
             self._send(EmptyQueryResponse())
             return
-        result = self.server.db.execute(message.sql, session=self._session)
+        result = compat.execute(self.server.db, message.sql, session=self._session)
         if result.columns:
             self._send_columns(result.columns)
         self._send_result(result)
@@ -532,6 +582,7 @@ class _Connection(BaseRequestHandler):
     def _handle_parse(self, message: Parse) -> None:
         """Make a prepared statement, checking its SQL against the Tables that exist now."""
         self._sql = sql = message.query
+        _log.debug("Parse: %s", sql)
         if message.statement == "":
             self._prepared.pop("", None)
         elif message.statement in self._prepared:
@@ -541,7 +592,7 @@ class _Connection(BaseRequestHandler):
 
         inferred, columns = (), ()
         if not self._is_empty(sql):
-            description = self.server.db.describe(sql)
+            description = compat.describe(self.server.db, sql)
             inferred, columns = description.param_types, description.columns
         oids = [TYPE_OIDS[column_type] for column_type in inferred]
         oids += [TEXT_OID] * (len(message.param_types) - len(oids))
@@ -567,38 +618,37 @@ class _Connection(BaseRequestHandler):
                 PROTOCOL_VIOLATION,
                 f"Statement takes {len(prepared.param_oids)} parameters, got {len(message.params)}",
             )
-        if message.params and BINARY_FORMAT in message.param_formats:
-            raise _RequestError(FEATURE_NOT_SUPPORTED, "Binary parameters are not supported")
-        if prepared.columns:
-            if len(message.result_formats) not in (0, 1, len(prepared.columns)):
-                raise _RequestError(
-                    PROTOCOL_VIOLATION,
-                    f"Bind message has {len(message.result_formats)} result formats"
-                    f" but the statement returns {len(prepared.columns)} columns",
-                )
-            if BINARY_FORMAT in message.result_formats:
-                raise _RequestError(FEATURE_NOT_SUPPORTED, "Binary results are not supported")
+        if prepared.columns and len(message.result_formats) not in (0, 1, len(prepared.columns)):
+            raise _RequestError(
+                PROTOCOL_VIOLATION,
+                f"Bind message has {len(message.result_formats)} result formats"
+                f" but the statement returns {len(prepared.columns)} columns",
+            )
 
+        param_formats = self._expand_formats(message.param_formats, len(message.params))
         values = [
-            self._decode_param(number, data, oid)
-            for number, (data, oid) in enumerate(
-                zip(message.params, prepared.param_oids, strict=True), 1
+            self._decode_param(number, data, oid, param_format)
+            for number, (data, oid, param_format) in enumerate(
+                zip(message.params, prepared.param_oids, param_formats, strict=True), 1
             )
         ]
         # Stops at the last parameter that the SQL uses.
         params = tuple(map(self._to_needed_type, values, prepared.inferred_types))
-        self._portals[message.portal] = _Portal(prepared, params)
+        formats = self._expand_formats(message.result_formats, len(prepared.columns))
+        self._portals[message.portal] = _Portal(prepared, params, formats)
         self._send(BindComplete())
 
     def _handle_describe(self, message: Describe) -> None:
         if message.kind == "S":
             prepared = self._find_prepared(message.name)
+            formats = ()  # not known until Bind
             self._send(ParameterDescription(prepared.param_oids))
         else:
-            prepared = self._find_portal(message.name).prepared
+            portal = self._find_portal(message.name)
+            prepared, formats = portal.prepared, portal.formats
         self._sql = prepared.sql
         if prepared.columns:
-            self._send_columns(prepared.columns)
+            self._send_columns(prepared.columns, formats)
         else:
             self._send(NoData())
 
@@ -610,11 +660,12 @@ class _Connection(BaseRequestHandler):
             self._send(EmptyQueryResponse())
             return
         if portal.result is None:
-            portal.result = self.server.db.execute(sql, portal.params, self._session)
+            _log.debug("Execute: %s", sql)
+            portal.result = compat.execute(self.server.db, sql, portal.params, self._session)
         elif not portal.result.columns:
             # Running it again would repeat an INSERT.
             raise _RequestError(OBJECT_NOT_READY, f"Portal {message.portal!r} has already run")
-        self._send_result(portal.result, message.max_rows)
+        self._send_result(portal.result, portal.formats, message.max_rows)
 
     def _handle_close(self, message: Close) -> None:
         """Forget a statement or portal. As in Postgres, a statement's portals stay open."""
@@ -634,15 +685,36 @@ class _Connection(BaseRequestHandler):
             raise _RequestError(INVALID_PORTAL_NAME, f"Portal {name!r} does not exist")
         return self._portals[name]
 
-    def _send_columns(self, columns: tuple[tuple[str, ColumnType], ...]) -> None:
-        fields = (FieldDescription.for_column(*column) for column in columns)
+    @staticmethod
+    def _expand_formats(formats: tuple[int, ...], count: int) -> tuple[int, ...]:
+        """Return one format code per value: none given means text, and a single one is for all."""
+        if len(formats) == count:
+            return formats
+        return (formats or (TEXT_FORMAT,)) * count
+
+    def _send_columns(
+        self, columns: tuple[tuple[str, ColumnType], ...], formats: tuple[int, ...] = ()
+    ) -> None:
+        fields = (
+            replace(FieldDescription.for_column(*column), format=field_format)
+            for column, field_format in zip(
+                columns, self._expand_formats(formats, len(columns)), strict=True
+            )
+        )
         self._send(RowDescription(tuple(fields)))
 
-    def _send_result(self, result: Result, max_rows: int = 0) -> None:
+    def _send_result(
+        self, result: Result, formats: tuple[int, ...] = (), max_rows: int = 0
+    ) -> None:
         """Send the rows left in ``result``, at most ``max_rows`` of them unless it is 0."""
+        encoders = [
+            BinaryFormat.encode if field_format == BINARY_FORMAT else TextFormat.encode
+            for field_format in self._expand_formats(formats, len(result.columns))
+        ]
         count = 0
         for row in islice(result, max_rows) if max_rows > 0 else result:
-            self._send(DataRow(tuple(map(TextFormat.encode, row))))
+            values = (encode(value) for encode, value in zip(encoders, row, strict=True))
+            self._send(DataRow(tuple(values)))
             count += 1
         if 0 < max_rows == count:
             self._send(PortalSuspended())
@@ -680,13 +752,21 @@ class _Connection(BaseRequestHandler):
         return value
 
     @staticmethod
-    def _decode_param(number: int, data: bytes | None, oid: int) -> int | float | str | bool:
+    def _decode_param(
+        number: int, data: bytes | None, oid: int, param_format: int
+    ) -> int | float | str | bool:
         if data is None:
             raise _RequestError(
                 FEATURE_NOT_SUPPORTED, f"Parameter ${number} is NULL: not supported"
             )
+        binary = param_format == BINARY_FORMAT
+        if binary and not BinaryFormat.supports(oid):
+            raise _RequestError(
+                FEATURE_NOT_SUPPORTED,
+                f"Parameter ${number} has no binary format for type OID {oid}",
+            )
         try:
-            return TextFormat.decode(data, oid)
+            return (BinaryFormat if binary else TextFormat).decode(data, oid)
         except UnicodeDecodeError as error:
             raise _RequestError(
                 CHARACTER_NOT_IN_REPERTOIRE,
@@ -698,7 +778,7 @@ class _Connection(BaseRequestHandler):
             ) from error
         except ValueError as error:
             raise _RequestError(
-                INVALID_TEXT_REPRESENTATION,
+                INVALID_BINARY_REPRESENTATION if binary else INVALID_TEXT_REPRESENTATION,
                 f"Parameter ${number} is not a valid {PARAM_TYPES[oid]}",
             ) from error
 
