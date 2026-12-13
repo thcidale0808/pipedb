@@ -44,7 +44,10 @@ class Scan:
         parts = str(len(self.parts))
         if self.pruned:
             parts += f" of {len(self.parts) + self.pruned}, {self.pruned} pruned"
-        return f"Scan {table} (parts {parts}) cols=[{_format_names(self.columns)}]"
+        text = f"Scan {table} (parts {parts}) cols=[{_format_names(self.columns)}]"
+        # A Scan always reads the Sort Key to merge the Parts, even if the Query does not use it.
+        key_only = tuple(name for name in self.table["sort_key"] if name not in self.columns)
+        return f"{text} key_cols=[{_format_names(key_only)}]" if key_only else text
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,8 +103,8 @@ class Limit:
 
     def describe(self) -> str:
         """Return one line of text for EXPLAIN."""
-        count = format_expr(self.count) if isinstance(self.count, ast.Param) else self.count
-        return f"Limit ({count})"
+        count = self.count if isinstance(self.count, ast.Param) else ast.Literal(self.count)
+        return f"Limit ({format_expr(count)})"
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +171,10 @@ def _format_literal(value: int | float | str | bool) -> str:
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
     if not isinstance(value, str):
-        return repr(value)
+        try:
+            return repr(value)
+        except ValueError:  # Python limits how many decimal digits it converts, but not hex.
+            return hex(value)
     quoted = "'" + value.replace("'", "''") + "'"
     if value.isprintable():
         return quoted

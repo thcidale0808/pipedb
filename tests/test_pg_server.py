@@ -249,6 +249,29 @@ def test_create_insert_select(connect):
     assert complete == CommandComplete("SELECT 2")
 
 
+def test_explain_is_a_one_column_result(connect):
+    client = connect()
+    client.query(CREATE)
+    client.query(INSERT)
+
+    description, *rows, complete = client.query("EXPLAIN SELECT a FROM t")
+    assert [(field.name, field.type_oid) for field in description.fields] == [
+        ("QUERY PLAN", TEXT_OID)
+    ]
+    assert rows == [
+        DataRow((b"Project (a)",)),
+        DataRow((b"  ->  Scan t (parts 1) cols=[a]",)),
+    ]
+    assert complete == CommandComplete("EXPLAIN")
+
+    _, root, scan, planning, execution, complete = client.query("EXPLAIN ANALYZE SELECT a FROM t")
+    assert b"(actual rows=2 " in root.values[0]
+    assert b" parts_read=1 " in scan.values[0]
+    assert planning.values[0].startswith(b"Planning Time: ")
+    assert execution.values[0].startswith(b"Execution Time: ")
+    assert complete == CommandComplete("EXPLAIN")
+
+
 def test_select_without_rows_still_describes_its_columns(connect):
     client = connect()
     client.query(CREATE)

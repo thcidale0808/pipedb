@@ -157,6 +157,14 @@ class SelectFunctions:
 
 
 @dataclass(frozen=True, slots=True)
+class Explain:
+    """``EXPLAIN [ANALYZE] query``; ``analyze`` also runs the query."""
+
+    query: Select
+    analyze: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class CreateTable:
     """``CREATE TABLE [schema.]name (col TYPE, ...) ORDER BY (cols)``.
 
@@ -233,6 +241,7 @@ class Rollback:
 Statement = (
     Select
     | SelectFunctions
+    | Explain
     | CreateTable
     | Insert
     | Set

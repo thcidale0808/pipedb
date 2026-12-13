@@ -20,7 +20,7 @@ from pipedb.errors import (
     TableNotFoundError,
     ValidationError,
 )
-from pipedb.sql import planner
+from pipedb.sql import executor, planner
 from pipedb.sql.executor import Result
 
 COLUMNS = ["a", "b", "c", "d"]
@@ -135,6 +135,16 @@ def test_long_condition_with_parameters(db, mixed) -> None:
     assert list(db.execute(f"SELECT * FROM t WHERE {where}", [3] * 5000)) == [
         row for row in mixed if row[0] == 3
     ]
+
+
+def test_projecting_a_wide_table_looks_up_its_columns_once(db, monkeypatch) -> None:
+    names = [f"c{n}" for n in range(50)]
+    db.create_table("wide", [(name, "int") for name in names], ["c0"])
+    calls = []
+    positions = executor._positions
+    monkeypatch.setattr(executor, "_positions", lambda node: calls.append(node) or positions(node))
+    assert list(db.execute("SELECT * FROM wide")) == []
+    assert len(calls) == 1
 
 
 # -- reading Parts ---------------------------------------------------------------------

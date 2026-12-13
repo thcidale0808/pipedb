@@ -1,6 +1,6 @@
 """Read a Snapshot of Parts in Sort Key order."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from heapq import heapify, heappop, heapreplace
 from pathlib import Path
 
@@ -14,7 +14,8 @@ class SnapshotScan:
     """The rows of a Snapshot of one Table, in Sort Key order.
 
     Creating it checks the projection but reads nothing. Each iteration merges the Parts: a Part
-    is read whole, but only once the merge reaches its first row.
+    is read whole, but only once the merge reaches its first row. ``on_read`` is called after
+    each Part is read, with the size in bytes of the column files read from it.
     """
 
     def __init__(
@@ -23,6 +24,7 @@ class SnapshotScan:
         table: dict,
         snapshot: Sequence[dict],
         columns: Sequence[str] | None = None,
+        on_read: Callable[[int], None] | None = None,
     ) -> None:
         schema = [name for name, _ in table["columns"]]
         projection = tuple(schema if columns is None else columns)
@@ -35,7 +37,7 @@ class SnapshotScan:
         needed = tuple(dict.fromkeys((*sort_key, *projection)))
         self._key_width = len(sort_key)
         self._output_positions = tuple(needed.index(name) for name in projection)
-        self._parts = [_PartRows(data_dir, part, needed) for part in snapshot]
+        self._parts = [_PartRows(data_dir, part, needed, on_read) for part in snapshot]
 
     def __iter__(self) -> Iterator[_Row]:
         positions = self._output_positions
@@ -80,23 +82,40 @@ class SnapshotScan:
 class _PartRows:
     """The sorted rows of one Part, read from disk when an iteration pulls its first row."""
 
-    def __init__(self, data_dir: Path, part: dict, columns: tuple[str, ...]) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        part: dict,
+        columns: tuple[str, ...],
+        on_read: Callable[[int], None] | None,
+    ) -> None:
         self._path = data_dir / part["path"]
         self._row_count = part["row_count"]
         self._columns = columns
+        self._on_read = on_read
         stats = part.get("stats")
         self.smallest_key: _Row | None = tuple(stats["min"]) if stats else None
 
     def __iter__(self) -> Iterator[_Row]:
-        yield from zip(*map(self._read_column, self._columns), strict=True)
+        values = []
+        total_size = 0
+        for name in self._columns:
+            column, size = self._read_column(name)
+            values.append(column)
+            total_size += size
+        if self._on_read is not None:
+            self._on_read(total_size)
+        yield from zip(*values, strict=True)
 
-    def _read_column(self, name: str) -> list[int | float | str | bool]:
+    def _read_column(self, name: str) -> tuple[list[int | float | str | bool], int]:
+        """Return the column's values and its file size, which is 0 when nobody asked for it."""
         path = self._path / f"{name}.col"
         try:
+            size = 0 if self._on_read is None else path.stat().st_size
             _, column = read_column(path)
         except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
             # Only a missing column file or invalid path is treated as filesystem corruption.
             raise CorruptionError(f"Missing or invalid column file {path}") from exc
         if len(column) != self._row_count:
             raise CorruptionError(f"Column row count does not match the Part in {path}")
-        return column
+        return column, size
