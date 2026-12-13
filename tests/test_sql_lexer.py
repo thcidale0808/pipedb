@@ -1,7 +1,7 @@
 import pytest
 
-from pipedb.errors import PipeDBError, SqlSyntaxError
-from pipedb.sql.lexer import Token, TokenKind, tokenize
+from pipedb.errors import PipeDBError, SqlSyntaxError, SqlUnsupportedError
+from pipedb.sql.lexer import UNSUPPORTED_OPERATORS, Token, TokenKind, tokenize
 
 
 def kinds_values(sql: str) -> list[tuple[TokenKind, object]]:
@@ -157,6 +157,27 @@ def test_errors_carry_position(sql: str, position: int, fragment: str) -> None:
     assert error.position == position
     assert fragment in error.message
     assert f"at position {position}" in str(error)
+
+
+@pytest.mark.parametrize("op", UNSUPPORTED_OPERATORS)
+def test_unsupported_operators_carry_position(op: str) -> None:
+    with pytest.raises(SqlUnsupportedError) as caught:
+        tokenize(f"a {op} b")
+    assert caught.value.code == "SQL_UNSUPPORTED"
+    assert caught.value.position == 2
+    assert repr(op) in caught.value.message
+
+
+@pytest.mark.parametrize("sql", ["a : b", "a | b", "a ! b", "a # b"])
+def test_characters_that_only_start_an_operator_are_syntax_errors(sql: str) -> None:
+    with pytest.raises(SqlSyntaxError) as caught:
+        tokenize(sql)
+    assert caught.value.position == 2
+
+
+def test_unsupported_operators_inside_quotes_and_comments_are_text() -> None:
+    sql = """'a::b' "c||d" /* / % */ -- [~]"""
+    assert kinds_values(sql) == [(TokenKind.STRING, "a::b"), (TokenKind.IDENT, "c||d")]
 
 
 def test_tokens_record_whether_an_identifier_was_quoted() -> None:

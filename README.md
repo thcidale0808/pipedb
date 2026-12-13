@@ -290,6 +290,8 @@ In a `SELECT`:
 - Predicates: `BETWEEN`, `COLLATE`, `ILIKE`, `IN`, `IS`, `ISNULL`, `LIKE`,
   `NOTNULL` and `SIMILAR`, also after `NOT`.
 
+Operators, anywhere in a statement: `::`, `||`, `/`, `%`, `[`, `]` and `~`.
+
 In a `CREATE TABLE`:
 
 - Table constraints: `CHECK`, `CONSTRAINT`, `FOREIGN`, `LIKE`, `PRIMARY`
@@ -312,6 +314,7 @@ SELECT 1;
 SELECT count(ts) FROM events;
 SELECT ts AS time FROM events;
 SELECT events.ts FROM events;
+SELECT ts::text FROM events;
 
 -- SELECT: the functions that take no Table, such as version()
 SELECT version() AS v;
@@ -330,6 +333,8 @@ SELECT * FROM events WHERE user = NULL;
 SELECT * FROM events WHERE user IS NULL;
 SELECT * FROM events WHERE user NOT LIKE 'a%';
 SELECT * FROM events WHERE ts + 1 = 2;
+SELECT * FROM events WHERE ts / 2 = 1;
+SELECT * FROM events WHERE user || 'x' = 'y';
 SELECT * FROM events WHERE lower(user) = 'ada';
 SELECT * FROM events WHERE ts = (SELECT 1);
 SELECT * FROM events ORDER BY 1;
@@ -351,6 +356,7 @@ CREATE TABLE other.t (a INT) ORDER BY (a);
 CREATE TABLE t AS SELECT * FROM events;
 CREATE TABLE t (a INT, PRIMARY KEY (a)) ORDER BY (a);
 CREATE TABLE t (a INT NOT NULL) ORDER BY (a);
+CREATE TABLE t (a INT[]) ORDER BY (a);
 CREATE TABLE t (a INT) PARTITION BY (a) ORDER BY (a);
 
 -- INSERT

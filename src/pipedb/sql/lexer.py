@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 
-from pipedb.errors import SqlSyntaxError
+from pipedb.errors import SqlSyntaxError, SqlUnsupportedError
 
 
 class TokenKind(Enum):
@@ -89,6 +89,10 @@ MAX_PARAM = 65535
 
 # Longest first, so "<=" wins over "<".
 OPERATORS = ("<>", "!=", "<=", ">=", "=", "<", ">", "(", ")", ",", ";", "*", ".", "-", "+")
+
+# Postgres operators that pipedb recognises but has no token for. The parser never sees them, so
+# the lexer reports them.
+UNSUPPORTED_OPERATORS = ("::", "||", "/", "%", "[", "]", "~")
 
 
 _COMMENT_MARK = re.compile(r"/\*|\*/")
@@ -183,6 +187,9 @@ def iter_tokens(sql: str) -> Iterator[Token]:
                     i += len(op)
                     break
             else:
+                for op in UNSUPPORTED_OPERATORS:
+                    if sql.startswith(op, i):
+                        raise SqlUnsupportedError(f"{op!r} is not supported", position=i)
                 raise SqlSyntaxError(f"unexpected character {ch!r}", position=i)
     yield Token(TokenKind.EOF, None, n)
 

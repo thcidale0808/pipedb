@@ -316,7 +316,7 @@ def test_unknown_catalog_query_returns_no_rows_and_is_logged(db, caplog, sql, pa
     [
         ("SELECT * FROM nope", TableNotFoundError),
         ("SELECT * FROM events JOIN users ON ts = email", SqlUnsupportedError),
-        ("SELECT * FROM events WHERE ts ~ 'pg_catalog.pg_class'", SqlSyntaxError),
+        ("SELECT * FROM events WHERE ts ~ 'pg_catalog.pg_class'", SqlUnsupportedError),
         ("SELECT * FROM events WHERE -- from pg_class", SqlSyntaxError),
         ("INSERT INTO pg_catalog.pg_class (oid) VALUES (1)", PipeDBError),
         ("DROP TABLE pg_catalog.pg_class", SqlUnsupportedError),
@@ -392,6 +392,6 @@ def test_data_grid_query_leaves_text_alone(db):
 
 def test_data_grid_error_position_is_in_the_original_query(db):
     sql = "SELECT e.* FROM public.events e WHERE e.ts ~ 1"
-    with pytest.raises(SqlSyntaxError) as caught:
+    with pytest.raises(SqlUnsupportedError) as caught:
         compat.execute(db, sql)
     assert caught.value.position == sql.index("~")
