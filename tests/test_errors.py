@@ -6,6 +6,7 @@ from pipedb.errors import (
     CorruptionError,
     CsvInsertError,
     LockedError,
+    ParameterCountError,
     PipeDBError,
     SchemaError,
     TableExistsError,
@@ -27,6 +28,7 @@ def test_base_error_is_exception() -> None:
         (SchemaError, "SCHEMA_INVALID"),
         (ValidationError, "VALUE_INVALID"),
         (CorruptionError, "DATA_CORRUPT"),
+        (ParameterCountError, "PARAM_COUNT"),
     ],
 )
 def test_errors_share_base_and_preserve_message(error_type: type[PipeDBError], code: str) -> None:
@@ -67,6 +69,7 @@ def test_sql_syntax_error_carries_position() -> None:
     assert isinstance(error, PipeDBError)
     assert error.code == "SQL_SYNTAX"
     assert error.position == 7
+    assert error.reason == "unexpected character '#'"
     assert str(error) == "[SQL_SYNTAX] unexpected character '#' at position 7"
 
 
@@ -77,4 +80,5 @@ def test_sql_unsupported_error_carries_code_and_position() -> None:
     assert isinstance(error, PipeDBError)
     assert error.code == "SQL_UNSUPPORTED"
     assert error.position == 16
+    assert error.reason == "JOIN is not supported"
     assert str(error) == "[SQL_UNSUPPORTED] JOIN is not supported at position 16"

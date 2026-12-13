@@ -7,21 +7,23 @@ from collections.abc import Sequence
 from dataclasses import replace
 from functools import reduce
 
-from pipedb.errors import ValidationError
+from pipedb.errors import ParameterCountError, ValidationError
 from pipedb.sql import ast
 
 
 def bind(statement: ast.Statement, params: Sequence[object]) -> ast.Statement:
     """Return ``statement`` with each ``Param`` replaced by its value from ``params``.
 
-    Raises ``ValueError`` unless ``params`` has exactly one value per parameter; ``$n``
+    Raises ``ParameterCountError`` unless ``params`` has exactly one value per parameter; ``$n``
     parameters need values up to the highest ``n``. The planner and the insert then check the
     values' types as they do for constants in the SQL text.
     """
     binder = _Binder(params)
     bound = binder.statement(statement)
     if binder.expected != len(params):
-        raise ValueError(f"Statement takes {binder.expected} parameters, got {len(params)}")
+        raise ParameterCountError(
+            f"Statement takes {binder.expected} parameters, got {len(params)}"
+        )
     return bound
 
 

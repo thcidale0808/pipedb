@@ -1,0 +1,433 @@
+"""Serve a Database to Postgres clients over TCP.
+
+Each connection runs in its own thread, and all of them share one ``Database``, whose operation
+lock serialises writes. Only the simple query protocol is supported: one ``Query`` message holds
+one SQL statement, and its rows go back in text format.
+
+There is no authentication, so the Server listens only on ``127.0.0.1``. All text is UTF-8.
+"""
+
+from __future__ import annotations
+
+import logging
+import socket
+from contextlib import suppress
+from socketserver import BaseRequestHandler, ThreadingTCPServer
+from threading import Lock, Thread
+from time import monotonic
+
+from pipedb.core.interface import Database
+from pipedb.errors import LockedError, PipeDBError, SqlSyntaxError, SqlUnsupportedError
+from pipedb.pg.messages import (
+    PROTOCOL_VERSION,
+    AuthenticationOk,
+    CancelRequest,
+    CommandComplete,
+    DataRow,
+    EmptyQueryResponse,
+    ErrorResponse,
+    FieldDescription,
+    Flush,
+    GSSENCRequest,
+    NegotiateProtocolVersion,
+    ParameterStatus,
+    ProtocolError,
+    Query,
+    ReadyForQuery,
+    RowDescription,
+    SSLRequest,
+    StartupMessage,
+    Sync,
+    Terminate,
+    decode_frontend,
+    decode_startup,
+)
+from pipedb.sql import ast
+from pipedb.sql.lexer import TokenKind, iter_tokens
+from pipedb.sql.parser import parse
+
+HOST = "127.0.0.1"
+DEFAULT_PORT = 5432
+
+# Clients read the leading number to decide which Postgres features they can use.
+SERVER_VERSION = "16.0 (pipedb)"
+
+PARAMETERS = (
+    ("server_version", SERVER_VERSION),
+    ("server_encoding", "UTF8"),
+    ("client_encoding", "UTF8"),
+    ("DateStyle", "ISO, MDY"),
+    ("TimeZone", "UTC"),
+    ("integer_datetimes", "on"),
+    ("standard_conforming_strings", "on"),
+)
+
+# pipedb codes to Postgres SQLSTATEs. SCHEMA_INVALID and VALUE_INVALID each cover several
+# Postgres errors, so they map to the general code of the matching class.
+SQLSTATES = {
+    "PIPEDB_ERROR": "XX000",  # internal_error
+    "LOCKED": "57P01",  # admin_shutdown: a running Server only sees this once its Database closes
+    "TABLE_EXISTS": "42P07",  # duplicate_table
+    "TABLE_NOT_FOUND": "42P01",  # undefined_table
+    "SCHEMA_INVALID": "42000",  # syntax_error_or_access_rule_violation
+    "VALUE_INVALID": "22000",  # data_exception
+    "DATA_CORRUPT": "XX001",  # data_corrupted
+    "PART_WRITE_FAILED": "58030",  # io_error
+    "PARAM_COUNT": "42P02",  # undefined_parameter: a simple Query carries no values for them
+    "SQL_SYNTAX": "42601",  # syntax_error
+    "SQL_UNSUPPORTED": "0A000",  # feature_not_supported
+    "PROTOCOL_VIOLATION": "08P01",  # protocol_violation
+}
+INTERNAL_ERROR = "XX000"
+FEATURE_NOT_SUPPORTED = "0A000"
+TOO_MANY_CONNECTIONS = "53300"
+ADMIN_SHUTDOWN = "57P01"
+
+# Each connection uses a file descriptor, which Parts and System Tables need too, and macOS
+# allows a process 256 by default.
+MAX_CONNECTIONS = 100
+# Connections beyond the limit that may be in the startup phase, to be told why they are refused.
+_EXTRA_CONNECTIONS = 20
+
+# Seconds.
+_STARTUP_TIMEOUT = 10  # for each read while a client has not finished its startup
+_CLOSE_TIMEOUT = 10  # for statements in progress when the Server closes
+_DRAIN_TIMEOUT = 2  # for reading what a client still sends after a fatal error
+
+# SQL_ASCII means "do not convert", so its clients send and receive the UTF-8 bytes as they are.
+_UTF8_NAMES = frozenset({"utf8", "unicode", "sqlascii"})
+
+_BUFFER_SIZE = 64 * 1024
+
+_log = logging.getLogger(__name__)
+
+
+class Server(ThreadingTCPServer):
+    """A Postgres-compatible server for an open Database, which the caller must close.
+
+    The standard library's ``ThreadingTCPServer`` supplies the listening socket and the accept
+    loop (``serve_forever``, ``shutdown``). This class adds the connection limit and a close that
+    waits for the connections; ``_Connection`` speaks the protocol.
+
+    ``port`` 0 picks a free port; ``server_address`` has the one in use.
+    """
+
+    allow_reuse_address = True
+    request_queue_size = 128  # connections that may wait for the accept loop
+
+    def __init__(
+        self, db: Database, port: int = DEFAULT_PORT, max_connections: int = MAX_CONNECTIONS
+    ) -> None:
+        self.db = db
+        self.closing = False
+        self._max_connections = max_connections
+        self._connections_lock = Lock()
+        self._open: dict[socket.socket, Thread] = {}  # every open connection
+        self._admitted: set[socket.socket] = set()  # those past the connection limit check
+        super().__init__((HOST, port), _Connection)
+
+    def admit(self, request: socket.socket) -> bool:
+        """Count the connection towards the limit, or return False if the limit is reached."""
+        with self._connections_lock:
+            if len(self._admitted) >= self._max_connections:
+                return False
+            self._admitted.add(request)
+            return True
+
+    def process_request(self, request: socket.socket, client_address) -> None:
+        """Handle a new connection in its own thread."""
+        # A daemon, so that a Query still running after the close timeout cannot keep the
+        # process alive.
+        thread = Thread(
+            target=self.process_request_thread, args=(request, client_address), daemon=True
+        )
+        with self._connections_lock:
+            full = len(self._open) >= self._max_connections + _EXTRA_CONNECTIONS
+            if not full:
+                self._open[request] = thread
+        if full:
+            self.shutdown_request(request)
+        else:
+            thread.start()
+
+    def shutdown_request(self, request: socket.socket) -> None:
+        """Close a connection and forget it."""
+        super().shutdown_request(request)
+        with self._connections_lock:
+            self._open.pop(request, None)
+            self._admitted.discard(request)
+
+    def server_close(self) -> None:
+        """Stop listening and close every connection.
+
+        A statement in progress may finish and send its reply first, within a time limit. Call
+        this after ``serve_forever`` has returned.
+        """
+        super().server_close()
+        self.closing = True
+        with self._connections_lock:
+            connections = dict(self._open)
+        # Ends the wait for the client's next message, but lets replies through.
+        self._shut_down(connections, socket.SHUT_RD)
+        self._join(connections, _CLOSE_TIMEOUT)
+        # Whoever is left may be blocked sending to a client that does not read.
+        late = {request: thread for request, thread in connections.items() if thread.is_alive()}
+        self._shut_down(late, socket.SHUT_WR)
+        self._join(late, 1)
+
+    @staticmethod
+    def _shut_down(connections: dict[socket.socket, Thread], how: int) -> None:
+        for request in connections:
+            with suppress(OSError):  # already closed
+                request.shutdown(how)
+
+    @staticmethod
+    def _join(connections: dict[socket.socket, Thread], timeout: float) -> None:
+        deadline = monotonic() + timeout
+        for thread in connections.values():
+            thread.join(max(0, deadline - monotonic()))
+
+
+class _Disconnected(Exception):
+    """The client's socket failed or reached its end.
+
+    Not an ``OSError``, so that it is never confused with a storage error raised by a statement.
+    """
+
+
+class TextFormat:
+    """The Postgres text format for values."""
+
+    @staticmethod
+    def encode(value: int | float | str | bool) -> bytes:
+        if isinstance(value, bool):
+            return b"t" if value else b"f"
+        if isinstance(value, float):
+            return repr(value).removesuffix(".0").encode()  # Postgres prints 2.0 as 2
+        return str(value).encode()
+
+
+class _Connection(BaseRequestHandler):
+    """One client connection, from its startup message until either side closes it."""
+
+    server: Server
+    request: socket.socket
+
+    def setup(self) -> None:
+        self._received = bytearray()
+        self._unsent = bytearray()
+
+    def handle(self) -> None:
+        try:
+            try:
+                self._set_up_socket()
+                if self._start():
+                    self._serve()
+            except LockedError as error:  # the Database closed, so no statement can work again
+                self._send_fatal(self._describe(error, "FATAL"))
+            except _Disconnected:
+                if not self.server.closing:
+                    raise
+                self._send_fatal(
+                    ErrorResponse.of(ADMIN_SHUTDOWN, "The server is shutting down", "FATAL")
+                )
+        except _Disconnected as error:
+            _log.debug("Client %s disconnected: %s", self.client_address, error)
+
+    def _start(self) -> bool:
+        """Run the startup phase; return False if the connection must close."""
+        while True:
+            try:
+                message = self._read(decode_startup)
+            except ProtocolError as error:
+                self._send_fatal(self._describe(error, "FATAL"))
+                return False
+            match message:
+                case SSLRequest() | GSSENCRequest():
+                    self._unsent += b"N"
+                    self._flush()
+                case CancelRequest():
+                    # No BackendKeyData is sent, so there is nothing a client could cancel.
+                    return False
+                case StartupMessage():
+                    break
+
+        if not self.server.admit(self.request):
+            self._send_fatal(
+                ErrorResponse.of(TOO_MANY_CONNECTIONS, "Too many connections", "FATAL")
+            )
+            return False
+        encoding = dict(message.parameters).get("client_encoding", "UTF8")
+        if not self._is_utf8(encoding):
+            self._send_fatal(
+                ErrorResponse.of(FEATURE_NOT_SUPPORTED, self._encoding_message(encoding), "FATAL")
+            )
+            return False
+
+        options = tuple(name for name, _ in message.parameters if name.startswith("_pq_."))
+        if message.minor_version > 0 or options:
+            self._send(NegotiateProtocolVersion(PROTOCOL_VERSION, options))
+        self._send(AuthenticationOk())
+        for name, value in PARAMETERS:
+            self._send(ParameterStatus(name, value))
+        self._send_ready()
+        self.request.settimeout(None)
+        return True
+
+    def _serve(self) -> None:
+        """Answer messages until the client terminates or breaks the message framing."""
+        skipping = False  # after an error in the extended protocol, until the next Sync
+        while True:
+            error = message = None
+            try:
+                message = self._read(decode_frontend)
+                message_type = message.TYPE
+            except ProtocolError as exc:
+                if exc.consumed is None:
+                    self._send_fatal(self._describe(exc, "FATAL"))
+                    return
+                error = exc
+                message_type = bytes(self._received[:1])
+                del self._received[: exc.consumed]
+
+            if message_type == Terminate.TYPE:
+                return
+            if skipping and message_type != Sync.TYPE:
+                continue
+            skipping = False
+
+            if error is not None:
+                self._send(self._describe(error))
+            elif isinstance(message, Query):
+                self._run_query(message.sql)
+            elif isinstance(message, Flush):
+                continue  # every reply has already been flushed
+            elif not isinstance(message, Sync):
+                self._send(
+                    ErrorResponse.of(
+                        FEATURE_NOT_SUPPORTED, "The extended query protocol is not supported"
+                    )
+                )
+
+            if message_type in (Query.TYPE, Sync.TYPE):
+                self._send_ready()
+            else:
+                skipping = True
+                self._flush()
+
+    def _run_query(self, sql: str) -> None:
+        """Run one statement and send its rows, or the error that stopped it.
+
+        ``LockedError`` is raised instead of sent, because it ends the connection.
+        """
+        try:
+            if self._is_empty(sql):
+                self._send(EmptyQueryResponse())
+                return
+            result = self.server.db.execute(sql)
+            if result.tag == "SET":
+                self._check_encoding(sql)
+            if result.columns:
+                fields = (FieldDescription.for_column(*column) for column in result.columns)
+                self._send(RowDescription(tuple(fields)))
+            for row in result:
+                self._send(DataRow(tuple(map(TextFormat.encode, row))))
+            self._send(CommandComplete(result.tag))
+        except (LockedError, _Disconnected):
+            raise
+        except PipeDBError as error:
+            self._send(self._describe(error))
+        except Exception:
+            _log.exception("Query failed: %s", sql)
+            self._send(ErrorResponse.of(INTERNAL_ERROR, "Internal error; see the server log"))
+
+    @staticmethod
+    def _is_empty(sql: str) -> bool:
+        """True for SQL with no statement: only spaces, comments and semicolons."""
+        return all(
+            token.kind is TokenKind.EOF or (token.kind is TokenKind.OP and token.value == ";")
+            for token in iter_tokens(sql)
+        )
+
+    @staticmethod
+    def _is_utf8(encoding: str) -> bool:
+        # Postgres ignores case and punctuation in encoding names.
+        return "".join(filter(str.isalnum, encoding)).lower() in _UTF8_NAMES
+
+    @staticmethod
+    def _encoding_message(encoding: str) -> str:
+        return f"Client encoding {encoding!r} is not supported; use UTF8"
+
+    def _check_encoding(self, sql: str) -> None:
+        """Reject a ``SET client_encoding`` that the Server would not follow."""
+        match parse(sql):
+            case ast.Set("client_encoding", (ast.Literal(value), *_)):
+                if not self._is_utf8(str(value)) and value != "default":
+                    raise SqlUnsupportedError(self._encoding_message(str(value)), position=0)
+
+    def _set_up_socket(self) -> None:
+        try:
+            self.request.settimeout(_STARTUP_TIMEOUT)
+            self.request.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as error:  # macOS refuses options on a socket the client has reset
+            raise _Disconnected(str(error)) from error
+
+    def _read(self, decode):
+        """Return the next message, or raise _Disconnected if there will be none."""
+        if self.server.closing:
+            raise _Disconnected("server is closing")  # do not start on messages already received
+        while (decoded := decode(self._received)) is None:
+            try:
+                chunk = self.request.recv(_BUFFER_SIZE)
+            except OSError as error:
+                raise _Disconnected(str(error)) from error
+            if not chunk:
+                raise _Disconnected("end of stream")
+            self._received += chunk
+        message, consumed = decoded
+        del self._received[:consumed]
+        return message
+
+    def _send(self, message) -> None:
+        """Queue a message, so that small ones share a packet."""
+        self._unsent += message.encode()
+        if len(self._unsent) >= _BUFFER_SIZE:
+            self._flush()
+
+    def _flush(self) -> None:
+        try:
+            self.request.sendall(self._unsent)
+        except OSError as error:
+            raise _Disconnected(str(error)) from error
+        self._unsent.clear()
+
+    def _send_ready(self) -> None:
+        # Always idle: BEGIN is a no-op, so no transaction is ever open.
+        self._send(ReadyForQuery("I"))
+        self._flush()
+
+    @staticmethod
+    def _describe(error: PipeDBError, severity: str = "ERROR") -> ErrorResponse:
+        """Describe a pipedb error, pointing at its place in the SQL if it has one."""
+        sqlstate = SQLSTATES.get(error.code, INTERNAL_ERROR)
+        if isinstance(error, SqlSyntaxError | SqlUnsupportedError):
+            # The message's position counts from 0, but the P field counts from 1.
+            response = ErrorResponse.of(sqlstate, error.reason, severity)
+            return ErrorResponse((*response.fields, ("P", str(error.position + 1))))
+        return ErrorResponse.of(sqlstate, error.message, severity)
+
+    def _send_fatal(self, response: ErrorResponse) -> None:
+        """Send an error before the connection closes, giving the client a chance to read it.
+
+        Closing a socket with unread data resets the connection, which can discard the error, so
+        first read what the client is still sending.
+        """
+        self._send(response)
+        self._flush()
+        deadline = monotonic() + _DRAIN_TIMEOUT
+        with suppress(OSError):
+            self.request.shutdown(socket.SHUT_WR)
+            while (remaining := deadline - monotonic()) > 0:
+                self.request.settimeout(remaining)
+                if not self.request.recv(_BUFFER_SIZE):
+                    break

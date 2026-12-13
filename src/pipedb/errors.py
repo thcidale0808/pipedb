@@ -72,16 +72,24 @@ class CsvInsertError(PipeDBError):
         self.row = row
 
 
+class ParameterCountError(PipeDBError, ValueError):
+    """A statement was given more or fewer values than it has parameters."""
+
+    code = "PARAM_COUNT"
+
+
 class SqlSyntaxError(PipeDBError):
     """SQL text could not be tokenized or parsed.
 
     ``position`` is the 0-based character offset in the SQL text where the problem was found.
+    ``reason`` is the message without that position.
     """
 
     code = "SQL_SYNTAX"
 
     def __init__(self, message: str, *, position: int, code: str | None = None) -> None:
         super().__init__(f"{message} at position {position}", code=code)
+        self.reason = message
         self.position = position
 
 
@@ -89,10 +97,12 @@ class SqlUnsupportedError(PipeDBError):
     """SQL text is valid SQL but uses a feature pipedb does not support, such as ``JOIN``.
 
     ``position`` is the 0-based character offset of the unsupported construct.
+    ``reason`` is the message without that position.
     """
 
     code = "SQL_UNSUPPORTED"
 
     def __init__(self, message: str, *, position: int, code: str | None = None) -> None:
         super().__init__(f"{message} at position {position}", code=code)
+        self.reason = message
         self.position = position
