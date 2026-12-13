@@ -10,7 +10,8 @@ lock serialises writes. Both query protocols hold one SQL statement per message:
 
 Parameters and rows use the text format, unless the client's ``Bind`` asks for the binary one.
 
-``compat`` answers the catalog queries that DBeaver sends and the SQL engine cannot run.
+``compat`` answers the catalog queries that DBeaver and psql send and the SQL engine cannot
+run.
 
 There is no authentication, so the Server listens only on ``127.0.0.1``. All text is UTF-8.
 """
