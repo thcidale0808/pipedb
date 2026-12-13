@@ -9,7 +9,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Self
 
-from pipedb.core.scan import scan_parts
+from pipedb.core.scan import SnapshotScan
 from pipedb.core.types import ColumnType
 from pipedb.sql import ast
 from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort
@@ -31,7 +31,8 @@ class Result:
 
     ``columns`` has the name and type of each output column, and is empty for a statement that
     returns no rows. ``tag`` is the Postgres command tag, such as ``INSERT 0 2``. The tag of a
-    ``SELECT`` counts its rows, so it is ``None`` until the last row has been read.
+    ``SELECT`` counts its rows, so it is ``None`` until the last row has been read. If reading a
+    row fails, every later read raises the same error, so a partial result never looks complete.
     """
 
     def __init__(
@@ -44,40 +45,50 @@ class Result:
         self.columns = tuple(columns)
         self._rows = iter(rows)
         self._count = 0
+        self._error: BaseException | None = None
 
     def __iter__(self) -> Self:
         return self
 
     def __next__(self) -> Row:
+        if self._error is not None:
+            raise self._error
         try:
             row = next(self._rows)
         except StopIteration:
             if self.tag is None:
                 self.tag = f"SELECT {self._count}"
             raise
+        except BaseException as exc:
+            # The iterator is finished now, and would report a normal end from here on.
+            self._error = exc
+            raise
         self._count += 1
         return row
 
 
-def run(node: PlanNode, data_dir: Path) -> Iterator[Row]:
+def run(
+    node: PlanNode, data_dir: Path, guard: Callable[[Iterator[Row]], Iterator[Row]]
+) -> Iterator[Row]:
     """Return the rows of a Query Plan without parameters.
 
     No Part is read before the first row is pulled, and each Operator pulls only the rows it
     needs. The Scan holds its own Snapshot, so the caller needs no lock.
+    ``guard`` wraps the rows of the Scan, and may raise to stop the Query between two of them.
     """
     match node:
         case Scan(table, columns, parts):
-            return scan_parts(data_dir, table, parts, columns)
+            return guard(iter(SnapshotScan(data_dir, table, parts, columns)))
         case Filter(child, expr):
-            return filter(_compile(expr, _positions(child)), run(child, data_dir))
+            return filter(_compile(expr, _positions(child)), run(child, data_dir, guard))
         case Sort(child, keys):
-            return _sort(run(child, data_dir), keys, _positions(child))
+            return _sort(run(child, data_dir, guard), keys, _positions(child))
         case Limit(child, count):
             # islice rejects a stop above sys.maxsize, which no row count can reach.
-            return islice(run(child, data_dir), min(count, sys.maxsize))
+            return islice(run(child, data_dir, guard), min(count, sys.maxsize))
         case Project(child, columns):
             positions = _positions(child)
-            return _project(run(child, data_dir), [positions[name] for name in columns])
+            return _project(run(child, data_dir, guard), [positions[name] for name in columns])
 
 
 def output_columns(node: PlanNode) -> list[tuple[str, ColumnType]]:

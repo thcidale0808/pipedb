@@ -10,13 +10,13 @@ from typing import Self
 from pipedb.core.create import create_table
 from pipedb.core.insert import _get_table, insert_from_file, insert_from_statement
 from pipedb.core.lock import DirLock
-from pipedb.core.scan import scan_parts
+from pipedb.core.scan import SnapshotScan
 from pipedb.core.system import SystemTables
 from pipedb.errors import LockedError, SqlUnsupportedError
 from pipedb.sql import ast
 from pipedb.sql.binding import bind
 from pipedb.sql.executor import Result, output_columns, run
-from pipedb.sql.parser import parse
+from pipedb.sql.parser import Parser
 from pipedb.sql.planner import plan
 
 _Row = tuple[int | float | str | bool, ...]
@@ -84,20 +84,26 @@ class Database:
             self._check_open()
             table = _get_table(self._system, table_name)
             snapshot = self._system.active_parts(table_name)
-            rows = scan_parts(self._data_dir, table, snapshot, columns)
+            rows = SnapshotScan(self._data_dir, table, snapshot, columns)
 
-        return self._while_open(rows)
+        return self._while_open(iter(rows))
 
     def execute(self, sql: str, params: Sequence[object] = ()) -> Result:
         """Run one SQL statement and return its Result; a SELECT reads its rows lazily."""
         self._check_open()
-        statement = bind(parse(sql), params)
+        parser = Parser(sql)
+        start = parser.current.pos
+        # Binding needs only the statement, not the Catalog. Doing it before planning lets the
+        # planner check the type of a parameter exactly as it checks a constant.
+        statement = bind(parser.parse_statement(), params)
         match statement:
             case ast.Select():
                 with self._operation_lock:
                     self._check_open()
                     tree = plan(statement, self._system)
-                rows = self._while_open(run(tree, self._data_dir))
+                # Check for a closed Database on every scanned row, so that a Sort or Filter stops
+                # reading, and on every result row, because a Sort yields rows read earlier.
+                rows = self._while_open(run(tree, self._data_dir, self._while_open))
                 return Result(None, output_columns(tree), rows)
             case ast.CreateTable(table, columns, sort_key):
                 self.create_table(table, list(columns), list(sort_key))
@@ -105,9 +111,10 @@ class Database:
             case ast.Insert(table, columns, rows):
                 values = [[literal.value for literal in row] for row in rows]
                 self.insert_from_statement(table, columns, values)
+                # Postgres's tag is `INSERT oid rows`, and its oid is always 0 since version 12.
                 return Result(f"INSERT 0 {len(values)}")
             case ast.Show():
-                raise SqlUnsupportedError("SHOW is not supported", position=0)
+                raise SqlUnsupportedError("SHOW is not supported", position=start)
             case ast.Set() | ast.SetTransaction():
                 return Result("SET")
             case ast.Begin() | ast.Commit() | ast.Rollback():

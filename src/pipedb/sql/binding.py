@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import reduce
@@ -79,6 +80,8 @@ def _plain(value: object) -> int | float | str | bool:
     if isinstance(value, int):
         return int(value)
     if isinstance(value, float):
+        if math.isnan(value):
+            raise ValidationError("Parameters must not be NaN")
         return float(value)
     if isinstance(value, str):
         return str.__str__(value)

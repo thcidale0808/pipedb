@@ -198,6 +198,8 @@ def test_error_while_iterating_propagates_and_leaves_no_open_file(db, data_dir) 
         next(result)
 
     assert len(os.listdir("/dev/fd")) == len(before)
+    with pytest.raises(CorruptionError):
+        next(result)
     assert result.tag is None
     db.execute("INSERT INTO t (a, b, c, d) VALUES (1, 'x', 1, TRUE)")
 
@@ -231,6 +233,7 @@ def test_wrong_number_of_parameters(db, sql, params) -> None:
         ("SELECT * FROM t WHERE a = ?", None),
         ("SELECT * FROM t WHERE b = ?", b"x"),
         ("SELECT * FROM t WHERE ?", 1),
+        ("SELECT * FROM t WHERE c < ?", float("nan")),
         ("SELECT * FROM t LIMIT ?", -1),
         ("SELECT * FROM t LIMIT ?", 1.0),
         ("SELECT * FROM t LIMIT ?", True),
@@ -330,6 +333,42 @@ def test_select_stops_after_database_closes(db) -> None:
     result = db.execute("SELECT a FROM t")
     assert next(result) == (0,)
     db.close()
-    with pytest.raises(LockedError, match="Database is closed"):
-        next(result)
+    for _ in range(2):
+        with pytest.raises(LockedError, match="Database is closed"):
+            next(result)
     assert result.tag is None
+
+
+@pytest.mark.parametrize("rest", ["ORDER BY c DESC", "WHERE c > 100"])
+def test_closing_the_database_stops_a_select_that_has_yielded_nothing(
+    db, monkeypatch, rest
+) -> None:
+    _fill(db, 5)
+    read_parts = set()
+    read_column = scan.read_column
+
+    def close_and_read(path):
+        db.close()
+        read_parts.add(path.parent.name)
+        return read_column(path)
+
+    result = db.execute(f"SELECT c FROM t {rest}")
+    monkeypatch.setattr(scan, "read_column", close_and_read)
+    with pytest.raises(LockedError):
+        next(result)
+    assert read_parts == {"000000000001"}
+
+
+def test_sorted_rows_are_not_returned_after_the_database_closes(db) -> None:
+    _fill(db, 1)
+    result = db.execute("SELECT a FROM t ORDER BY a DESC")
+    assert next(result) == (9,)
+    db.close()
+    with pytest.raises(LockedError):
+        next(result)
+
+
+def test_show_error_points_at_the_statement(db) -> None:
+    with pytest.raises(SqlUnsupportedError) as caught:
+        db.execute("\n\n  SHOW server_version")
+    assert caught.value.position == 4
