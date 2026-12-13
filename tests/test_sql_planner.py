@@ -8,7 +8,7 @@ import pipedb
 from pipedb.errors import SchemaError, TableNotFoundError, ValidationError
 from pipedb.sql.ast import And, Column, Comparison, Literal, Not, Or, OrderItem, Param
 from pipedb.sql.parser import MAX_DEPTH, parse, parse_expression
-from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort, format_expr
+from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort, VirtualScan, format_expr
 from pipedb.sql.planner import plan
 
 
@@ -36,7 +36,7 @@ def _scan(db, *columns: str) -> Scan:
 
 def _lines(node: PlanNode) -> list[str]:
     lines = [node.describe()]
-    while not isinstance(node, Scan):
+    while not isinstance(node, (Scan, VirtualScan)):
         node = node.child
         lines.append(node.describe())
     return lines
@@ -76,7 +76,7 @@ def test_full_query_stacks_every_operator(db) -> None:
 )
 def test_scan_reads_only_the_columns_the_query_uses(db, sql: str, columns) -> None:
     node = _plan(db, sql)
-    while not isinstance(node, Scan):
+    while not isinstance(node, (Scan, VirtualScan)):
         node = node.child
     assert node.columns == columns
 
@@ -342,6 +342,16 @@ def test_describe_gives_one_line_per_node(db) -> None:
     ]
 
 
+def test_virtual_table_plan(db) -> None:
+    sql = "SELECT relname FROM pg_class WHERE relkind = 'r' ORDER BY relname"
+    assert _lines(_plan(db, sql)) == [
+        "Project (relname)",
+        "Sort (relname)",
+        "Filter (relkind = 'r')",
+        "Scan pg_catalog.pg_class cols=[relname, relkind]",
+    ]
+
+
 def test_describe_quotes_names_and_shows_parameters(db) -> None:
     assert _lines(_plan(db, 'SELECT "Id" FROM "Order" LIMIT ?')) == [
         'Project ("Id")',
@@ -366,6 +376,7 @@ def test_describe_quotes_names_and_shows_parameters(db) -> None:
         '"Mixed" = "select"',
         "\"true\" = 'it''s'",
         '"a""b" = 1',
+        'b = current_user AND b = version() AND b = "current_user"',
     ],
 )
 def test_format_expr_round_trips(sql: str) -> None:

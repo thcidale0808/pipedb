@@ -1,4 +1,4 @@
-"""Replace the parameters of a parsed statement with values."""
+"""Replace the parameters and functions of a parsed statement with values."""
 
 from __future__ import annotations
 
@@ -8,17 +8,22 @@ from dataclasses import replace
 from functools import reduce
 
 from pipedb.errors import ParameterCountError, ValidationError
+from pipedb.pg.catalog import DEFAULT_SESSION, Session
 from pipedb.sql import ast
 
 
-def bind(statement: ast.Statement, params: Sequence[object]) -> ast.Statement:
+def bind(
+    statement: ast.Statement, params: Sequence[object], session: Session = DEFAULT_SESSION
+) -> ast.Statement:
     """Return ``statement`` with each ``Param`` replaced by its value from ``params``.
+
+    Each ``Function`` in a condition is replaced by its value for ``session``.
 
     Raises ``ParameterCountError`` unless ``params`` has exactly one value per parameter; ``$n``
     parameters need values up to the highest ``n``. The planner and the insert then check the
     values' types as they do for constants in the SQL text.
     """
-    binder = _Binder(params)
+    binder = _Binder(params, session)
     bound = binder.statement(statement)
     if binder.expected != len(params):
         raise ParameterCountError(
@@ -28,8 +33,9 @@ def bind(statement: ast.Statement, params: Sequence[object]) -> ast.Statement:
 
 
 class _Binder:
-    def __init__(self, params: Sequence[object]) -> None:
+    def __init__(self, params: Sequence[object], session: Session) -> None:
         self._params = params
+        self._session = session
         self.expected = 0
 
     def statement(self, statement: ast.Statement) -> ast.Statement:
@@ -49,6 +55,8 @@ class _Binder:
         match expr:
             case ast.Param() | ast.Literal():
                 return self._value(expr)
+            case ast.Function(name):
+                return ast.Literal(self._session.call(name))
             case ast.Comparison(op, left, right):
                 return ast.Comparison(op, self._expr(left), self._expr(right))
             case ast.Not(operand):

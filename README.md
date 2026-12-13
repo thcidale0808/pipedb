@@ -82,6 +82,12 @@ authentication or TLS, accepts any user and database name, and listens
 only on `127.0.0.1`. It serves up to 100 connections at once, and only
 the UTF8 client encoding.
 
+Clients can list the Tables through read-only tables such as
+`information_schema.tables` and `pg_catalog.pg_class`. User Tables are in
+the `public` schema. An unqualified name such as `pg_type` means the
+`pg_catalog` table, so a Table of that name must be written
+`public.pg_type`.
+
 It supports the simple query protocol, with one SQL statement per query.
 `BEGIN`, `COMMIT` and `ROLLBACK` do nothing, because every `INSERT`
 commits at once. Errors carry a Postgres SQLSTATE, such as `42601` for a

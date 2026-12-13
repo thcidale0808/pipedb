@@ -12,7 +12,9 @@ from pipedb.core.insert import _get_table, insert_from_file, insert_from_stateme
 from pipedb.core.lock import DirLock
 from pipedb.core.scan import SnapshotScan
 from pipedb.core.system import SystemTables
+from pipedb.core.types import ColumnType
 from pipedb.errors import LockedError, SqlUnsupportedError
+from pipedb.pg.catalog import DEFAULT_SESSION, Session, Settings, VirtualTable
 from pipedb.sql import ast
 from pipedb.sql.binding import bind
 from pipedb.sql.executor import Result, output_columns, run
@@ -88,33 +90,46 @@ class Database:
 
         return self._while_open(iter(rows))
 
-    def execute(self, sql: str, params: Sequence[object] = ()) -> Result:
+    def execute(
+        self, sql: str, params: Sequence[object] = (), session: Session = DEFAULT_SESSION
+    ) -> Result:
         """Run one SQL statement and return its Result; a SELECT reads its rows lazily."""
         self._check_open()
         parser = Parser(sql)
         start = parser.current.pos
         # Binding needs only the statement, not the Catalog. Doing it before planning lets the
         # planner check the type of a parameter exactly as it checks a constant.
-        statement = bind(parser.parse_statement(), params)
+        statement = bind(parser.parse_statement(), params, session)
         match statement:
             case ast.Select():
                 with self._operation_lock:
                     self._check_open()
-                    tree = plan(statement, self._system)
+                    tree = plan(statement, self._system, session)
                 # Check for a closed Database on every scanned row, so that a Sort or Filter stops
                 # reading, and on every result row, because a Sort yields rows read earlier.
                 rows = self._while_open(run(tree, self._data_dir, self._while_open))
                 return Result(None, output_columns(tree), rows)
-            case ast.CreateTable(table, columns, sort_key):
+            case ast.SelectFunctions(functions):
+                names = [function.name for function in functions]
+                row = tuple(map(session.call, names))
+                columns = [(name, ColumnType.STR) for name in names]
+                return Result(None, columns, self._while_open(iter([row])))
+            case ast.CreateTable(table, columns, sort_key, schema):
+                VirtualTable.reject_write("CREATE TABLE", schema, table, start)
                 self.create_table(table, list(columns), list(sort_key))
                 return Result("CREATE TABLE")
-            case ast.Insert(table, columns, rows):
+            case ast.Insert(table, columns, rows, schema):
+                VirtualTable.reject_write("INSERT", schema, table, start)
                 values = [[literal.value for literal in row] for row in rows]
                 self.insert_from_statement(table, columns, values)
                 # Postgres's tag is `INSERT oid rows`, and its oid is always 0 since version 12.
                 return Result(f"INSERT 0 {len(values)}")
-            case ast.Show():
-                raise SqlUnsupportedError("SHOW is not supported", position=start)
+            case ast.Show(name):
+                setting = Settings.find(name, session)
+                if setting is None:
+                    raise SqlUnsupportedError(f"SHOW {name} is not supported", position=start)
+                name, value = setting
+                return Result("SHOW", [(name, ColumnType.STR)], self._while_open(iter([(value,)])))
             case ast.Set() | ast.SetTransaction():
                 return Result("SET")
             case ast.Begin() | ast.Commit() | ast.Rollback():
