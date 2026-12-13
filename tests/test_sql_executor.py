@@ -20,8 +20,8 @@ from pipedb.errors import (
     TableNotFoundError,
     ValidationError,
 )
-from pipedb.sql import executor, planner
-from pipedb.sql.executor import Result
+from pipedb.sql import planner
+from pipedb.sql.executor import Result, RowLayout
 
 COLUMNS = ["a", "b", "c", "d"]
 
@@ -141,8 +141,8 @@ def test_projecting_a_wide_table_looks_up_its_columns_once(db, monkeypatch) -> N
     names = [f"c{n}" for n in range(50)]
     db.create_table("wide", [(name, "int") for name in names], ["c0"])
     calls = []
-    positions = executor._positions
-    monkeypatch.setattr(executor, "_positions", lambda node: calls.append(node) or positions(node))
+    positions = RowLayout.positions
+    monkeypatch.setattr(RowLayout, "positions", lambda self: calls.append(self) or positions(self))
     assert list(db.execute("SELECT * FROM wide")) == []
     assert len(calls) == 1
 
