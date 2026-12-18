@@ -5,7 +5,10 @@ pub mod engine;
 pub(crate) mod lexer;
 pub(crate) mod parser;
 mod plan;
+mod planner;
 pub(crate) mod pytext;
+#[cfg(test)]
+mod testing;
 
 use crate::error::Result;
 
