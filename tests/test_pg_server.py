@@ -339,7 +339,7 @@ def test_several_statements_in_one_query(loaded):
     ("bad", "sqlstate", "position"),
     [
         ("SELECT * FORM t", "42601", 10),
-        ("#", "42601", 1),
+        ("{", "42601", 1),
         ("~", "0A000", 1),
         ("SELECT 'open; COMMIT", "42601", 8),
         ("COMMIT /* open; COMMIT", "42601", 8),
