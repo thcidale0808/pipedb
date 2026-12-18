@@ -21,15 +21,6 @@ from pipedb.sql.plan import Filter, Limit, PlanNode, Project, Scan, Sort, Virtua
 Value = int | float | str | bool | None
 Row = tuple[Value, ...]
 
-_COMPARE = {
-    "=": operator.eq,
-    "<>": operator.ne,
-    "<": operator.lt,
-    "<=": operator.le,
-    ">": operator.gt,
-    ">=": operator.ge,
-}
-
 
 @dataclass(frozen=True, slots=True)
 class Description:
@@ -116,133 +107,174 @@ class Measurement:
             yield row
 
 
-def run(
-    node: PlanNode,
-    data_dir: Path,
-    guard: Callable[[Iterator[Row]], Iterator[Row]],
-    measurements: list[Measurement] | None = None,
-) -> Iterator[Row]:
-    """Return the rows of a Query Plan without parameters or functions, which ``bind`` replaces.
+class RowLayout:
+    """The columns in the rows that a Query Plan node yields."""
 
-    No Part is read before the first row is pulled, and each Operator pulls only the rows it
-    needs. The Scan holds its own Snapshot, so the caller needs no lock.
+    def __init__(self, node: PlanNode) -> None:
+        self._node = node
+
+    def columns(self) -> list[tuple[str, ColumnType]]:
+        """Return the name and type of each column, in order."""
+        leaf = self._node
+        while not isinstance(leaf, (Scan, VirtualScan)):
+            leaf = leaf.child
+        types = dict(leaf.columns if isinstance(leaf, VirtualScan) else leaf.table["columns"])
+        return [(name, ColumnType(types[name])) for name in self._names()]
+
+    def positions(self) -> dict[str, int]:
+        """Return the index of each column in a row."""
+        return {name: index for index, name in enumerate(self._names())}
+
+    def _names(self) -> tuple[str, ...]:
+        node = self._node
+        while not isinstance(node, (Scan, VirtualScan, Project)):
+            node = node.child
+        if isinstance(node, VirtualScan):
+            return tuple(name for name, _ in node.columns)
+        return node.columns
+
+
+class ExprCompiler:
+    """Compiles expressions over rows that have each column at the index in ``positions``."""
+
+    _COMPARE = {
+        "=": operator.eq,
+        "<>": operator.ne,
+        "<": operator.lt,
+        "<=": operator.le,
+        ">": operator.gt,
+        ">=": operator.ge,
+    }
+
+    def __init__(self, positions: dict[str, int]) -> None:
+        self._positions = positions
+
+    def compile(self, expr: ast.Expr) -> Callable[[Row], Value]:
+        """Return a function that computes ``expr`` for a row.
+
+        A NULL operand makes the result NULL, unless the other operands of an AND or OR decide it.
+        """
+        match expr:
+            case ast.Literal(value):
+                return lambda row: value
+            case ast.Column(name):
+                return operator.itemgetter(self._positions[name])
+            case ast.Comparison(op, left, right):
+                compare = self._COMPARE[op]
+                get_left, get_right = self.compile(left), self.compile(right)
+
+                def compare_values(row: Row) -> bool | None:
+                    a, b = get_left(row), get_right(row)
+                    return None if a is None or b is None else compare(a, b)
+
+                return compare_values
+            case ast.Not(operand):
+                test = self.compile(operand)
+
+                def negate(row: Row) -> bool | None:
+                    value = test(row)
+                    return None if value is None else not value
+
+                return negate
+            case ast.And() | ast.Or():
+                tests = [self.compile(operand) for operand in expr.operands()]
+                deciding = isinstance(expr, ast.Or)  # one TRUE decides an OR, one FALSE an AND
+
+                def combine(row: Row) -> bool | None:
+                    result = not deciding
+                    for test in tests:
+                        value = test(row)
+                        if value is deciding:
+                            return deciding
+                        if value is None:
+                            result = None
+                    return result
+
+                return combine
+            case ast.Param(index):
+                raise ValueError(f"Parameter ${index} has no value")
+            case ast.Function(name):
+                raise ValueError(f"Function {name} has no value")
+
+
+class Executor:
+    """Runs a Query Plan without parameters or functions, which ``bind`` replaces.
+
     ``guard`` wraps the rows of the Scan or VirtualScan, and may raise to stop the Query between
     two of them.
 
     With ``measurements``, append one ``Measurement`` per Operator, from the root to the leaf.
     They fill in as rows are pulled.
     """
-    measurement = None if measurements is None else Measurement()
-    if measurement is not None:
-        measurements.append(measurement)
 
-    match node:
-        case Scan(table, columns, parts):
-            on_read = None if measurement is None else measurement.add_part
-            rows = guard(iter(SnapshotScan(data_dir, table, parts, columns, on_read)))
-        case VirtualScan(rows=virtual_rows):
-            rows = guard(iter(virtual_rows))
-        case Filter(child, expr):
-            test = _compile(expr, _positions(child))
-            rows = filter(test, run(child, data_dir, guard, measurements))
-        case Sort(child, keys):
-            rows = _sort(run(child, data_dir, guard, measurements), keys, _positions(child))
-        case Limit(child, count):
-            # islice rejects a stop above sys.maxsize, which no row count can reach.
-            rows = islice(run(child, data_dir, guard, measurements), min(count, sys.maxsize))
-        case Project(child, columns):
-            positions = _positions(child)
-            rows = _project(
-                run(child, data_dir, guard, measurements), [positions[name] for name in columns]
-            )
-    return rows if measurement is None else measurement.measure(rows)
+    def __init__(
+        self,
+        data_dir: Path,
+        guard: Callable[[Iterator[Row]], Iterator[Row]],
+        measurements: list[Measurement] | None = None,
+    ) -> None:
+        self._data_dir = data_dir
+        self._guard = guard
+        self._measurements = measurements
+
+    def run(self, node: PlanNode) -> Iterator[Row]:
+        """Return the rows of ``node``, running its child for the rows it pulls."""
+        if self._measurements is None:
+            return self._rows(node)
+        measurement = Measurement()
+        self._measurements.append(measurement)
+        return measurement.measure(self._rows(node, measurement.add_part))
+
+    def _rows(self, node: PlanNode, on_read: Callable[[int], None] | None = None) -> Iterator[Row]:
+        match node:
+            case Scan(table, columns, parts):
+                scan = SnapshotScan(self._data_dir, table, parts, columns, on_read)
+                return self._guard(iter(scan))
+            case VirtualScan(rows=rows):
+                return self._guard(iter(rows))
+            case Filter(child, expr):
+                test = ExprCompiler(RowLayout(child).positions()).compile(expr)
+                return filter(test, self.run(child))
+            case Sort(child, keys):
+                return self._sort(self.run(child), keys, RowLayout(child).positions())
+            case Limit(child, count):
+                # islice rejects a stop above sys.maxsize, which no row count can reach.
+                return islice(self.run(child), min(count, sys.maxsize))
+            case Project(child, columns):
+                positions = RowLayout(child).positions()
+                return self._project(self.run(child), [positions[name] for name in columns])
+
+    @staticmethod
+    def _sort(
+        rows: Iterator[Row], keys: tuple[ast.OrderItem, ...], positions: dict[str, int]
+    ) -> Iterator[Row]:
+        ordered = list(rows)
+        # Sorts are stable, so sorting by the least significant key first orders by all of them.
+        for key in reversed(keys):
+            position = positions[key.column]
+            # NULL sorts as the greatest value, as in Postgres.
+            nulls = [row for row in ordered if row[position] is None]
+            if nulls:
+                ordered = [row for row in ordered if row[position] is not None]
+            ordered.sort(key=operator.itemgetter(position), reverse=key.descending)
+            if nulls:
+                ordered = nulls + ordered if key.descending else ordered + nulls
+        yield from ordered
+
+    @staticmethod
+    def _project(rows: Iterator[Row], positions: list[int]) -> Iterator[Row]:
+        return (tuple(row[index] for index in positions) for row in rows)
 
 
-def output_columns(node: PlanNode) -> list[tuple[str, ColumnType]]:
-    """Return the name and type of each column in the node's rows."""
-    names = _names(node)
-    while not isinstance(node, (Scan, VirtualScan)):
-        node = node.child
-    types = dict(node.columns if isinstance(node, VirtualScan) else node.table["columns"])
-    return [(name, ColumnType(types[name])) for name in names]
-
-
-def _names(node: PlanNode) -> tuple[str, ...]:
-    while not isinstance(node, (Scan, VirtualScan, Project)):
-        node = node.child
-    if isinstance(node, VirtualScan):
-        return tuple(name for name, _ in node.columns)
-    return node.columns
-
-
-def _positions(node: PlanNode) -> dict[str, int]:
-    return {name: index for index, name in enumerate(_names(node))}
-
-
-def _sort(
-    rows: Iterator[Row], keys: tuple[ast.OrderItem, ...], positions: dict[str, int]
+def run(
+    node: PlanNode,
+    data_dir: Path,
+    guard: Callable[[Iterator[Row]], Iterator[Row]],
+    measurements: list[Measurement] | None = None,
 ) -> Iterator[Row]:
-    ordered = list(rows)
-    # Sorts are stable, so sorting by the least significant key first orders by all of them.
-    for key in reversed(keys):
-        position = positions[key.column]
-        # NULL sorts as the greatest value, as in Postgres.
-        nulls = [row for row in ordered if row[position] is None]
-        if nulls:
-            ordered = [row for row in ordered if row[position] is not None]
-        ordered.sort(key=operator.itemgetter(position), reverse=key.descending)
-        if nulls:
-            ordered = nulls + ordered if key.descending else ordered + nulls
-    yield from ordered
+    """Return the rows of a Query Plan; see ``Executor`` for ``guard`` and ``measurements``.
 
-
-def _project(rows: Iterator[Row], positions: list[int]) -> Iterator[Row]:
-    return (tuple(row[index] for index in positions) for row in rows)
-
-
-def _compile(expr: ast.Expr, positions: dict[str, int]) -> Callable[[Row], Value]:
-    """Return a function that computes ``expr`` for a row.
-
-    A NULL operand makes the result NULL, unless the other operands of an AND or OR decide it.
+    No Part is read before the first row is pulled, and each Operator pulls only the rows it
+    needs. The Scan holds its own Snapshot, so the caller needs no lock.
     """
-    match expr:
-        case ast.Literal(value):
-            return lambda row: value
-        case ast.Column(name):
-            return operator.itemgetter(positions[name])
-        case ast.Comparison(op, left, right):
-            compare = _COMPARE[op]
-            get_left, get_right = _compile(left, positions), _compile(right, positions)
-
-            def compare_values(row: Row) -> bool | None:
-                a, b = get_left(row), get_right(row)
-                return None if a is None or b is None else compare(a, b)
-
-            return compare_values
-        case ast.Not(operand):
-            test = _compile(operand, positions)
-
-            def negate(row: Row) -> bool | None:
-                value = test(row)
-                return None if value is None else not value
-
-            return negate
-        case ast.And() | ast.Or():
-            tests = [_compile(operand, positions) for operand in expr.operands()]
-            deciding = isinstance(expr, ast.Or)  # one TRUE decides an OR, one FALSE an AND
-
-            def combine(row: Row) -> bool | None:
-                result = not deciding
-                for test in tests:
-                    value = test(row)
-                    if value is deciding:
-                        return deciding
-                    if value is None:
-                        result = None
-                return result
-
-            return combine
-        case ast.Param(index):
-            raise ValueError(f"Parameter ${index} has no value")
-        case ast.Function(name):
-            raise ValueError(f"Function {name} has no value")
+    return Executor(data_dir, guard, measurements).run(node)

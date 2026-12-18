@@ -1,16 +1,17 @@
 """Serve a Database to Postgres clients over TCP.
 
 Each connection runs in its own thread, and all of them share one ``Database``, whose operation
-lock serialises writes. Both query protocols hold one SQL statement per message:
+lock serialises writes. There are two query protocols:
 
-- Simple: a ``Query`` message runs its SQL at once.
-- Extended: ``Parse`` makes a prepared statement, ``Bind`` gives it parameter values and makes a
-  portal, and ``Execute`` runs the portal. The replies wait for a ``Sync`` or ``Flush``. After an
-  error, every message up to the next ``Sync`` is skipped.
+- Simple: a ``Query`` message runs its SQL statements at once, in order, up to the first error.
+- Extended: ``Parse`` makes a prepared statement from one SQL statement, ``Bind`` gives it
+  parameter values and makes a portal, and ``Execute`` runs the portal. The replies wait for a
+  ``Sync`` or ``Flush``. After an error, every message up to the next ``Sync`` is skipped.
 
 Parameters and rows use the text format, unless the client's ``Bind`` asks for the binary one.
 
-``compat`` answers the catalog queries that DBeaver sends and the SQL engine cannot run.
+``compat`` answers the catalog queries that DBeaver and psql send and the SQL engine cannot
+run.
 
 There is no authentication, so the Server listens only on ``127.0.0.1``. All text is UTF-8.
 """
@@ -80,7 +81,7 @@ from pipedb.pg.messages import (
 )
 from pipedb.sql import ast
 from pipedb.sql.executor import Result
-from pipedb.sql.lexer import TokenKind, iter_tokens
+from pipedb.sql.lexer import TokenKind, iter_tokens, split_statements
 from pipedb.sql.parser import parse
 
 HOST = "127.0.0.1"
@@ -429,6 +430,7 @@ class _Connection(BaseRequestHandler):
         self._portals: dict[str, _Portal] = {}
         self._in_block = False  # between BEGIN and COMMIT or ROLLBACK
         self._sql = ""  # the SQL being handled, for the log
+        self._sql_offset = 0  # where that SQL starts in its message
 
     def handle(self) -> None:
         try:
@@ -531,6 +533,7 @@ class _Connection(BaseRequestHandler):
         ``LockedError`` is raised instead of sent, because it ends the connection.
         """
         self._sql = ""
+        self._sql_offset = 0
         try:
             match message:
                 case Query():
@@ -566,18 +569,25 @@ class _Connection(BaseRequestHandler):
         self._send(response)
 
     def _handle_query(self, message: Query) -> None:
-        """Run one statement and send its rows."""
-        self._sql = message.sql
+        """Run each statement and send its rows. An error, which is raised, skips the rest."""
         _log.debug("Query: %s", message.sql)
         self._prepared.pop("", None)
         self._portals.pop("", None)
-        if self._is_empty(message.sql):
+        empty = True
+        for self._sql_offset, self._sql in split_statements(message.sql):
+            if self._is_empty(self._sql):
+                continue
+            empty = False
+            if self.server.closing:
+                raise _Disconnected("server is closing")  # only a started statement may finish
+            result = compat.execute(self.server.db, self._sql, session=self._session)
+            if result.columns:
+                self._send_columns(result.columns)
+            self._send_result(result)
+            if not self._in_block:  # a later BEGIN must not keep the portals of an ended block
+                self._portals.clear()
+        if empty:
             self._send(EmptyQueryResponse())
-            return
-        result = compat.execute(self.server.db, message.sql, session=self._session)
-        if result.columns:
-            self._send_columns(result.columns)
-        self._send_result(result)
 
     def _handle_parse(self, message: Parse) -> None:
         """Make a prepared statement, checking its SQL against the Tables that exist now."""
@@ -850,14 +860,15 @@ class _Connection(BaseRequestHandler):
         self._send(ReadyForQuery("T" if self._in_block else "I"))
         self._flush()
 
-    @staticmethod
-    def _describe(error: PipeDBError, severity: str = "ERROR") -> ErrorResponse:
+    def _describe(self, error: PipeDBError, severity: str = "ERROR") -> ErrorResponse:
         """Describe a pipedb error, pointing at its place in the SQL if it has one."""
         sqlstate = SQLSTATES.get(error.code, INTERNAL_ERROR)
         if isinstance(error, SqlSyntaxError | SqlUnsupportedError):
-            # The message's position counts from 0, but the P field counts from 1.
+            # The error's position counts from 0 in its statement, but the P field counts from 1
+            # in the whole message.
             response = ErrorResponse.of(sqlstate, error.reason, severity)
-            return ErrorResponse((*response.fields, ("P", str(error.position + 1))))
+            position = self._sql_offset + error.position + 1
+            return ErrorResponse((*response.fields, ("P", str(position))))
         return ErrorResponse.of(sqlstate, error.message, severity)
 
     def _send_fatal(self, response: ErrorResponse) -> None:

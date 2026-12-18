@@ -17,7 +17,7 @@ from pipedb.errors import LockedError, SqlUnsupportedError
 from pipedb.pg.catalog import DEFAULT_SESSION, Session, Settings, VirtualTable
 from pipedb.sql import ast
 from pipedb.sql.binding import ParamTypes, bind
-from pipedb.sql.executor import Description, Result, output_columns, run
+from pipedb.sql.executor import Description, Result, RowLayout, run
 from pipedb.sql.explain import Explainer
 from pipedb.sql.parser import Parser
 from pipedb.sql.planner import plan
@@ -109,7 +109,7 @@ class Database:
                 # Check for a closed Database on every scanned row, so that a Sort or Filter stops
                 # reading, and on every result row, because a Sort yields rows read earlier.
                 rows = self._while_open(run(tree, self._data_dir, self._while_open))
-                return Result(None, output_columns(tree), rows)
+                return Result(None, RowLayout(tree).columns(), rows)
             case ast.Explain(query, analyze):
                 with self._operation_lock:
                     self._check_open()
@@ -191,8 +191,8 @@ class Database:
         while hasattr(leaf, "child"):
             leaf = leaf.child
         # The leaf reads every column that the statement uses.
-        param_types = ParamTypes(dict(output_columns(leaf))).infer(statement)
-        return Description(param_types, tuple(output_columns(tree)))
+        param_types = ParamTypes(dict(RowLayout(leaf).columns())).infer(statement)
+        return Description(param_types, tuple(RowLayout(tree).columns()))
 
     def _while_open(self, rows: Iterator[_Row]) -> Iterator[_Row]:
         """Yield ``rows``, raising LockedError once the Database closes."""

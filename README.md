@@ -196,20 +196,39 @@ psql -h 127.0.0.1 -c "INSERT INTO events (ts, user, score) VALUES (8, 'dan', 5.0
 INSERT 0 1
 ```
 
-`psql` commands such as `\d` and `\dt` do not work: they report no
-Tables, because they send catalog queries that pipedb cannot run. List
-the Tables with SQL:
+`\dt` lists the Tables and `\d` describes one. The owner is the user you
+connect as:
 
 ```bash
-psql -h 127.0.0.1 -c "SELECT table_name FROM information_schema.tables"
+psql -h 127.0.0.1 -c "\dt"
 ```
 
 ```text
- table_name
-------------
- events
+         List of tables
+ Schema |  Name  | Type  | Owner
+--------+--------+-------+-------
+ public | events | table | ada
 (1 row)
 ```
+
+```bash
+psql -h 127.0.0.1 -c "\d events"
+```
+
+```text
+                   Table "public.events"
+ Column |       Type       | Collation | Nullable | Default
+--------+------------------+-----------+----------+---------
+ ts     | bigint           |           | not null |
+ user   | text             |           | not null |
+ score  | double precision |           | not null |
+```
+
+`\l` lists the database, under the name you connect with. All three take
+a pattern, such as `\dt ev*`, and a `+` for more columns; the ones that
+pipedb has no value for, such as the size, are empty. They are tested
+with `psql` 18. Other commands that read the Postgres catalog, such as
+`\dn` and `\du`, do not work: they show an empty list.
 
 ### DBeaver
 
@@ -224,9 +243,10 @@ SELECT user, score FROM events WHERE ts >= 5 ORDER BY score DESC;
 EXPLAIN ANALYZE SELECT * FROM events WHERE ts >= 5;
 ```
 
-DBeaver fills its navigator with joins over the Postgres catalog, which
-pipedb cannot run. `src/pipedb/pg/compat.py` has one rule per query that
-matters. Any other catalog query returns no rows, and the Server logs a
+DBeaver fills its navigator with joins over the Postgres catalog, and the
+`psql` commands use them too. pipedb cannot run joins, so
+`src/pipedb/pg/compat.py` has one rule per query that matters. Any other
+catalog query returns no rows, and the Server logs a
 `No answer for a catalog query` warning with its SQL. To see every query
 a client sends, run `python -m pipedb serve data --log-queries`.
 
@@ -235,7 +255,8 @@ Python again.
 
 ## SQL
 
-pipedb runs one statement at a time, with an optional `;` at the end:
+`db.execute` and the DB-API take one statement at a time, with an optional
+`;` at the end. A client of the [Server](#server) can send several at once:
 
 ```sql
 CREATE TABLE users (email TEXT, age INT, admin BOOLEAN) ORDER BY (email);
@@ -452,9 +473,12 @@ the `public` schema. An unqualified name such as `pg_type` means the
 `pg_catalog` table, so a Table of that name must be written
 `public.pg_type`.
 
-It supports the simple and extended query protocols, with one SQL
-statement per query. Parameters and results use the text or the binary
-format, except that `numeric` parameters must be text.
+It supports the simple and extended query protocols. A simple query, such
+as `psql -c "BEGIN; SELECT ts FROM events"`, can hold several statements
+separated by `;`. They run in order, and an error skips the rest but,
+unlike in Postgres, does not undo the `INSERT`s before it. The extended
+protocol takes one statement per `Parse`. Parameters and results use the
+text or the binary format, except that `numeric` parameters must be text.
 `BEGIN`, `COMMIT` and `ROLLBACK` undo nothing, because every `INSERT`
 commits at once; a result read in batches stays open between them.
 

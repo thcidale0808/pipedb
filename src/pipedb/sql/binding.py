@@ -13,29 +13,6 @@ from pipedb.pg.catalog import DEFAULT_SESSION, Session
 from pipedb.sql import ast
 
 
-def bind(
-    statement: ast.Statement, params: Sequence[object], session: Session = DEFAULT_SESSION
-) -> ast.Statement:
-    """Return ``statement`` with each ``Param`` replaced by its value from ``params``.
-
-    Each ``Function`` in a condition is replaced by its value for ``session``.
-
-    Raises ``ParameterCountError`` unless ``params`` has exactly one value per parameter; ``$n``
-    parameters need values up to the highest ``n``. Raises a plain ``ValueError`` if ``params`` is
-    not a row of values, such as a bare string or a dict. The planner and the insert then check the
-    values' types as they do for constants in the SQL text.
-    """
-    if not is_row(params):
-        raise ValueError(f"Parameters must be a tuple or list, got {type(params).__name__}")
-    binder = _Binder(params, session)
-    bound = binder.statement(statement)
-    if binder.expected != len(params):
-        raise ParameterCountError(
-            f"Statement takes {binder.expected} parameters, got {len(params)}"
-        )
-    return bound
-
-
 class ParamTypes:
     """Infers the type each parameter of a statement needs, without its value.
 
@@ -90,13 +67,30 @@ class ParamTypes:
         return None
 
 
-class _Binder:
+class Binder:
+    """Replaces the parameters and functions of one statement by their values.
+
+    Raises a plain ``ValueError`` if ``params`` is not a row of values, such as a bare string or
+    a dict.
+    """
+
     def __init__(self, params: Sequence[object], session: Session) -> None:
+        if not is_row(params):
+            raise ValueError(f"Parameters must be a tuple or list, got {type(params).__name__}")
         self._params = params
         self._session = session
-        self.expected = 0
+        self._expected = 0
 
-    def statement(self, statement: ast.Statement) -> ast.Statement:
+    def bind(self, statement: ast.Statement) -> ast.Statement:
+        """Return ``statement`` with its values, checking that ``params`` has one for each."""
+        bound = self._statement(statement)
+        if self._expected != len(self._params):
+            raise ParameterCountError(
+                f"Statement takes {self._expected} parameters, got {len(self._params)}"
+            )
+        return bound
+
+    def _statement(self, statement: ast.Statement) -> ast.Statement:
         match statement:
             case ast.Select(where=where, limit=limit):
                 if where is not None:
@@ -105,7 +99,7 @@ class _Binder:
                     limit = self._limit(limit)
                 return replace(statement, where=where, limit=limit)
             case ast.Explain(query=query):
-                return replace(statement, query=self.statement(query))
+                return replace(statement, query=self._statement(query))
             case ast.Insert(rows=rows):
                 bound = tuple(tuple(self._value(value) for value in row) for row in rows)
                 return replace(statement, rows=bound)
@@ -137,22 +131,39 @@ class _Binder:
     def _value(self, value: ast.Literal | ast.Param) -> ast.Literal | ast.Param:
         if isinstance(value, ast.Literal):
             return value
-        self.expected = max(self.expected, value.index)
+        self._expected = max(self._expected, value.index)
         if value.index > len(self._params):
             return value  # bind() reports the missing value
-        return ast.Literal(_plain(self._params[value.index - 1]))
+        return ast.Literal(self._plain(self._params[value.index - 1]))
+
+    @staticmethod
+    def _plain(value: object) -> int | float | str | bool:
+        """Return ``value`` as exactly one of the four column types, unwrapping subclasses."""
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return int(value)
+        if isinstance(value, float):
+            if math.isnan(value):
+                raise ValidationError("Parameters must not be NaN")
+            return float(value)
+        if isinstance(value, str):
+            return str.__str__(value)
+        raise ValidationError(
+            f"Parameters must be int, float, str or bool, got {type(value).__name__}"
+        )
 
 
-def _plain(value: object) -> int | float | str | bool:
-    """Return ``value`` as exactly one of the four column types, unwrapping subclasses."""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return int(value)
-    if isinstance(value, float):
-        if math.isnan(value):
-            raise ValidationError("Parameters must not be NaN")
-        return float(value)
-    if isinstance(value, str):
-        return str.__str__(value)
-    raise ValidationError(f"Parameters must be int, float, str or bool, got {type(value).__name__}")
+def bind(
+    statement: ast.Statement, params: Sequence[object], session: Session = DEFAULT_SESSION
+) -> ast.Statement:
+    """Return ``statement`` with each ``Param`` replaced by its value from ``params``.
+
+    Each ``Function`` in a condition is replaced by its value for ``session``.
+
+    Raises ``ParameterCountError`` unless ``params`` has exactly one value per parameter; ``$n``
+    parameters need values up to the highest ``n``. Raises a plain ``ValueError`` if ``params`` is
+    not a row of values, such as a bare string or a dict. The planner and the insert then check the
+    values' types as they do for constants in the SQL text.
+    """
+    return Binder(params, session).bind(statement)
