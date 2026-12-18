@@ -1,6 +1,7 @@
 //! Owned by task 2, which adds its private modules here. The functions below are used by task 3.
 
 pub(crate) mod ast;
+mod binding;
 pub mod engine;
 pub(crate) mod lexer;
 pub(crate) mod parser;
