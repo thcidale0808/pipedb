@@ -14,6 +14,19 @@ ruff format .              # format
 
 Run `pytest` and `ruff check .` before saying a change is done.
 
+## Rust port
+
+`rust/` holds a Rust port of pipedb. The Python package is the reference, so a change to its behaviour needs the same change in Rust.
+
+```bash
+cargo build --manifest-path rust/Cargo.toml    # build before pytest: tests/parity/ runs this binary
+cargo test --manifest-path rust/Cargo.toml
+cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+cargo fmt --manifest-path rust/Cargo.toml      # add --check to only check
+```
+
+The parity tests are skipped when the binary is not built, and test a stale one as it is.
+
 ## Commit messages
 
 Use [Conventional Commits](https://www.conventionalcommits.org/):
