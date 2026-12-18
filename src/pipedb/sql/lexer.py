@@ -87,12 +87,17 @@ NON_RESERVED_KEYWORDS = frozenset(
 # The Postgres wire protocol counts parameters in 16 bits.
 MAX_PARAM = 65535
 
-# Longest first, so "<=" wins over "<".
 OPERATORS = ("<>", "!=", "<=", ">=", "=", "<", ">", "(", ")", ",", ";", "*", ".", "-", "+")
 
 # Postgres operators that pipedb recognises but has no token for. The parser never sees them, so
 # the lexer reports them.
-UNSUPPORTED_OPERATORS = ("::", "||", "/", "%", "[", "]", "~")
+UNSUPPORTED_OPERATORS = (
+    *("::", "||", "/", "%", "[", "]", "~"),
+    *("^", "&", "|", "#", "!~", "@>", "<@", "->", "->>"),
+)
+
+# Longest first across both, so "<=" wins over "<" and "->" over "-".
+_ALL_OPERATORS = sorted(OPERATORS + UNSUPPORTED_OPERATORS, key=len, reverse=True)
 
 
 _COMMENT_MARK = re.compile(r"/\*|\*/")
@@ -185,16 +190,13 @@ def iter_tokens(sql: str) -> Iterator[Token]:
             yield Token(TokenKind.PARAM, number, i)
             i = i_next
         else:
-            for op in OPERATORS:
-                if sql.startswith(op, i):
-                    yield Token(TokenKind.OP, op, i)
-                    i += len(op)
-                    break
-            else:
-                for op in UNSUPPORTED_OPERATORS:
-                    if sql.startswith(op, i):
-                        raise SqlUnsupportedError(f"{op!r} is not supported", position=i)
+            op = next((op for op in _ALL_OPERATORS if sql.startswith(op, i)), None)
+            if op is None:
                 raise SqlSyntaxError(f"unexpected character {ch!r}", position=i)
+            if op in UNSUPPORTED_OPERATORS:
+                raise SqlUnsupportedError(f"{op!r} is not supported", position=i)
+            yield Token(TokenKind.OP, op, i)
+            i += len(op)
     yield Token(TokenKind.EOF, None, n)
 
 
