@@ -18,6 +18,7 @@ from pipedb.pg import server as server_module
 from pipedb.pg.messages import DataRow
 from pipedb.pg.server import SQLSTATES, Server
 from pipedb.sql import parser as parser_module
+from pipedb.sql.lexer import UNSUPPORTED_OPERATORS
 from pipedb.sql.parser import TYPE_NAMES, Parser, parse
 
 from .test_pg_server import Client, running
@@ -168,6 +169,11 @@ def test_unsupported_words_match_the_parser(start: str, words: tuple[str, ...]) 
     text = section("Unsupported SQL")
     item = re.split(r"\n\n|\n- ", text[text.index(start) :])[0]
     assert sorted(quoted(item)) == sorted(word.upper() for word in words)
+
+
+def test_unsupported_operators_match_the_lexer() -> None:
+    item = re.search(r"^Operators,.*?\n\n", section("Unsupported SQL"), re.M | re.S)[0]
+    assert sorted(quoted(item)) == sorted(UNSUPPORTED_OPERATORS)
 
 
 def test_error_codes_match_the_server_and_the_driver() -> None:
