@@ -1,10 +1,12 @@
 //! The storage core, mirroring `pipedb.core`.
 
 pub mod create;
+mod csv;
 pub mod database;
 pub mod encoding;
 mod fsync;
 pub mod hooks;
+pub mod insert;
 pub mod jsonl;
 pub mod lock;
 pub mod part;
