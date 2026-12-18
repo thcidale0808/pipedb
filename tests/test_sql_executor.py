@@ -501,3 +501,9 @@ def test_describe_infers_parameter_types(db, where, types) -> None:
 
     assert list(description.param_types) == types
     assert description.columns == (("s", "str"),)
+
+
+def test_execute_takes_one_statement(db) -> None:
+    with pytest.raises(SqlSyntaxError):
+        db.execute("INSERT INTO t (a, b, c, d) VALUES (1, 'x', 0.5, TRUE); SELECT * FROM t")
+    assert list(db.execute("SELECT * FROM t")) == []

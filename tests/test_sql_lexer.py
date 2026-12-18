@@ -1,7 +1,13 @@
 import pytest
 
 from pipedb.errors import PipeDBError, SqlSyntaxError, SqlUnsupportedError
-from pipedb.sql.lexer import UNSUPPORTED_OPERATORS, Token, TokenKind, tokenize
+from pipedb.sql.lexer import (
+    UNSUPPORTED_OPERATORS,
+    Token,
+    TokenKind,
+    split_statements,
+    tokenize,
+)
 
 
 def kinds_values(sql: str) -> list[tuple[TokenKind, object]]:
@@ -182,3 +188,27 @@ def test_unsupported_operators_inside_quotes_and_comments_are_text() -> None:
 
 def test_tokens_record_whether_an_identifier_was_quoted() -> None:
     assert [token.quoted for token in tokenize('a "a"')] == [False, True, False]
+
+
+@pytest.mark.parametrize(
+    ("sql", "texts"),
+    [
+        ("", [""]),
+        ("a", ["a"]),
+        ("a; b;", ["a;", " b;", ""]),
+        (";;a", [";", ";", "a"]),
+        ("a 'x;''y;' ; b", ["a 'x;''y;' ;", " b"]),
+        ('a "x;""y;" ; b', ['a "x;""y;" ;', " b"]),
+        ("a -- ; '\n; b", ["a -- ; '\n;", " b"]),
+        ("a /* ; /* ' */ ; */ ; b", ["a /* ; /* ' */ ; */ ;", " b"]),
+        ("a '--' ; b", ["a '--' ;", " b"]),
+        ("a; b 'c; d", ["a;", " b 'c; d"]),
+        ("a; b /* c; d", ["a;", " b /* c; d"]),
+        ("a ~ [$]; b", ["a ~ [$];", " b"]),
+    ],
+)
+def test_split_statements(sql: str, texts: list[str]) -> None:
+    pieces = list(split_statements(sql))
+    assert [text for _, text in pieces] == texts
+    assert all(sql.startswith(text, start) for start, text in pieces)
+    assert "".join(texts) == sql

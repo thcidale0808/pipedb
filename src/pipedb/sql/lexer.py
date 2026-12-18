@@ -97,6 +97,10 @@ UNSUPPORTED_OPERATORS = ("::", "||", "/", "%", "[", "]", "~")
 
 _COMMENT_MARK = re.compile(r"/\*|\*/")
 
+# A ";" and whatever can hide one. A doubled quote reads as two strings side by side, and an
+# unclosed quote reaches the end of the text.
+_SPLIT_MARK = re.compile(r""";|'[^']*(?:'|\Z)|"[^"]*(?:"|\Z)|--[^\r\n]*|/\*""")
+
 
 @dataclass(frozen=True, slots=True)
 class Token:
@@ -192,6 +196,26 @@ def iter_tokens(sql: str) -> Iterator[Token]:
                         raise SqlUnsupportedError(f"{op!r} is not supported", position=i)
                 raise SqlSyntaxError(f"unexpected character {ch!r}", position=i)
     yield Token(TokenKind.EOF, None, n)
+
+
+def split_statements(sql: str) -> Iterator[tuple[int, str]]:
+    """Yield the offset and text of each statement in ``sql``, up to and including its ``;``.
+
+    The text after the last ``;`` comes last, and any of the texts may hold no statement. Text
+    that is not valid SQL is split too: reading the statement it belongs to reports the error.
+    """
+    start = end = 0
+    while (match := _SPLIT_MARK.search(sql, end)) is not None:
+        end = match.end()
+        if match[0] == ";":
+            yield start, sql[start:end]
+            start = end
+        elif match[0] == "/*":
+            try:
+                end = skip_block_comment(sql, match.start())
+            except SqlSyntaxError:  # unterminated, so it hides the rest of the text
+                break
+    yield start, sql[start:]
 
 
 def read_param(sql: str, start: int) -> tuple[int, int]:
