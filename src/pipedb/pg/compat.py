@@ -349,6 +349,19 @@ class _Psql:
                 }
 
     @classmethod
+    def schemas(cls, catalog: _Catalog, user_only: str | None, name: str | None) -> Iterator[dict]:
+        for schema in catalog.read("SELECT nspname FROM pg_namespace ORDER BY nspname"):
+            found = schema["nspname"]
+            if (user_only is None or found == USER_SCHEMA) and cls._matches(name, found):
+                yield {"Name": found, "Owner": catalog.session.user}
+
+    @classmethod
+    def roles(cls, catalog: _Catalog, name: str | None) -> Iterator[dict]:
+        for role in catalog.roles():
+            if cls._matches(name, role["rolname"]):
+                yield role
+
+    @classmethod
     def relations(
         cls, catalog: _Catalog, kinds: str, name: str | None, schema: str | None
     ) -> Iterator[dict]:
@@ -501,6 +514,31 @@ _PSQL_COLUMN_COLUMNS = (
     ("attgenerated", _STR),
 )
 
+_PSQL_SCHEMA_COLUMNS = (("Name", _STR), ("Owner", _STR))
+# psql reads a role's by position.
+_PSQL_ROLE_COLUMNS = (
+    ("rolname", _STR),
+    ("rolsuper", _BOOL),
+    ("rolinherit", _BOOL),
+    ("rolcreaterole", _BOOL),
+    ("rolcreatedb", _BOOL),
+    ("rolcanlogin", _BOOL),
+    ("rolconnlimit", _INT),
+    ("rolvaliduntil", _STR),
+)
+_PSQL_ROLE_RIGHTS = (("rolreplication", _BOOL), ("rolbypassrls", _BOOL))
+
+_PSQL_SCHEMAS_QUERY = (
+    'select n.nspname as "name", pg_catalog.pg_get_userbyid(n.nspowner) as "owner"'
+)
+_PSQL_SCHEMAS_FROM = " from pg_catalog.pg_namespace n{schemas} order by 1"
+_PSQL_ROLES_QUERY = (
+    "select r.rolname, r.rolsuper, r.rolinherit, r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,"
+    " r.rolconnlimit, r.rolvaliduntil"
+)
+_PSQL_ROLES_FROM = (
+    " , r.rolreplication , r.rolbypassrls from pg_catalog.pg_roles r{roles} order by 1"
+)
 _PSQL_RELATIONS_QUERY = (
     'select n.nspname as "schema", c.relname as "name", ... as "type",'
     ' pg_catalog.pg_get_userbyid(c.relowner) as "owner"'
@@ -668,6 +706,36 @@ RULES = (
         _PSQL_DATABASE_COLUMNS,
         _Psql.databases,
     ),
+    Rule(
+        "psql \\dn+",
+        f'{_PSQL_SCHEMAS_QUERY}, ... as "access privileges", ... as "description"'
+        f"{_PSQL_SCHEMAS_FROM}",
+        (),
+        (*_PSQL_SCHEMA_COLUMNS, ("Access privileges", _STR), ("Description", _STR)),
+        _Psql.schemas,
+    ),
+    Rule(
+        "psql \\dn",
+        f"{_PSQL_SCHEMAS_QUERY}{_PSQL_SCHEMAS_FROM}",
+        (),
+        _PSQL_SCHEMA_COLUMNS,
+        _Psql.schemas,
+    ),
+    Rule(
+        "psql \\du+",
+        f"{_PSQL_ROLES_QUERY} , pg_catalog.shobj_description(r.oid, 'pg_authid') as description"
+        f"{_PSQL_ROLES_FROM}",
+        (),
+        (*_PSQL_ROLE_COLUMNS, _DESCRIPTION, *_PSQL_ROLE_RIGHTS),
+        _Psql.roles,
+    ),
+    Rule(
+        "psql \\du",
+        f"{_PSQL_ROLES_QUERY}{_PSQL_ROLES_FROM}",
+        (),
+        (*_PSQL_ROLE_COLUMNS, *_PSQL_ROLE_RIGHTS),
+        _Psql.roles,
+    ),
     Rule(  # also \d+ without a name
         "psql \\dt+",
         f'{_PSQL_RELATIONS_QUERY}, ... as "persistence"{_PSQL_RELATIONS_FROM}',
@@ -748,6 +816,17 @@ _PLACEHOLDERS = {
         rf"(?: (?:where|and) (?:c\.relname|d\.datname) {_MATCHES} (?P<name>{_STRING}) {_COLLATE})?"
         r"(?: (?:where|and) (?:pg_catalog\.pg_table_is_visible\(c\.oid\)"
         rf"|n\.nspname {_MATCHES} (?P<schema>{_STRING}) {_COLLATE}))?"
+    ),
+    # Without a pattern, \dn leaves out the system schemas, and \du the pg_ roles, which the
+    # user never is.
+    "{schemas}": (
+        r"(?: where (?:(?P<user_only>n\.nspname !~ '\^pg_'"
+        r" and n\.nspname <> 'information_schema')"
+        rf"|n\.nspname {_MATCHES} (?P<name>{_STRING}) {_COLLATE}))?"
+    ),
+    "{roles}": (
+        r"(?: where (?:r\.rolname !~ '\^pg_'"
+        rf"|r\.rolname {_MATCHES} (?P<name>{_STRING}) {_COLLATE}))?"
     ),
 }
 _PLACEHOLDER = re.compile(f"({'|'.join(map(re.escape, _PLACEHOLDERS))})")

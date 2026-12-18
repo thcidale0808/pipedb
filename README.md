@@ -224,11 +224,12 @@ psql -h 127.0.0.1 -c "\d events"
  score  | double precision |           | not null |
 ```
 
-`\l` lists the database, under the name you connect with. All three take
-a pattern, such as `\dt ev*`, and a `+` for more columns; the ones that
+`\l` lists the database, under the name you connect with, `\dn` the
+`public` schema and `\du` the one role, which is you. All five take a
+pattern, such as `\dt ev*`, and a `+` for more columns; the ones that
 pipedb has no value for, such as the size, are empty. They are tested
 with `psql` 18. Other commands that read the Postgres catalog, such as
-`\dn` and `\du`, do not work: they show an empty list.
+`\dp`, do not work: they show an empty list.
 
 ### DBeaver
 

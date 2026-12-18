@@ -96,6 +96,62 @@ WHERE c.relname OPERATOR(pg_catalog.~) {name} COLLATE pg_catalog.default
 """
 
 
+SCHEMAS = """\
+SELECT n.nspname AS "Name",
+  pg_catalog.pg_get_userbyid(n.nspowner) AS "Owner"
+FROM pg_catalog.pg_namespace n
+{filters}ORDER BY 1;"""
+
+SCHEMAS_VERBOSE = SCHEMAS.replace(
+    """ AS "Owner"
+""",
+    """ AS "Owner",
+  CASE WHEN pg_catalog.array_length(n.nspacl, 1) = 0 THEN '(none)'\
+ ELSE pg_catalog.array_to_string(n.nspacl, E'\\n') END AS "Access privileges",
+  pg_catalog.obj_description(n.oid, 'pg_namespace') AS "Description"
+""",
+)
+
+NO_SCHEMA_PATTERN = """\
+WHERE n.nspname !~ '^pg_' AND n.nspname <> 'information_schema'
+"""
+
+# With a pattern, \dn also asks which publications have the schema. pipedb has none, so this
+# needs no Rule.
+PUBLICATIONS_OF_SCHEMA = """\
+SELECT pubname\x20
+FROM pg_catalog.pg_publication p
+     JOIN pg_catalog.pg_publication_namespace pn ON p.oid = pn.pnpubid
+     JOIN pg_catalog.pg_namespace n ON n.oid = pn.pnnspid\x20
+WHERE n.nspname = 'public'
+ORDER BY 1"""
+
+ROLES = """\
+SELECT r.rolname, r.rolsuper, r.rolinherit,
+  r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,
+  r.rolconnlimit, r.rolvaliduntil
+, r.rolreplication
+, r.rolbypassrls
+FROM pg_catalog.pg_roles r
+{filters}ORDER BY 1;"""
+
+ROLES_VERBOSE = ROLES.replace(
+    ", r.rolreplication",
+    """\
+, pg_catalog.shobj_description(r.oid, 'pg_authid') AS description
+, r.rolreplication""",
+)
+
+NO_ROLE_PATTERN = """\
+WHERE r.rolname !~ '^pg_'
+"""
+
+
+def matching(column: str, literal: str) -> str:
+    """Return the condition of \\dn or \\du for a pattern, given its SQL string."""
+    return f"WHERE {column} OPERATOR(pg_catalog.~) {literal} COLLATE pg_catalog.default\n"
+
+
 # The queries for one Table have the OID of the first one created in a new data directory.
 TABLE = """\
 SELECT c.relchecks, c.relkind, c.relhasindex, c.relhasrules, c.relhastriggers, c.relrowsecurity,\

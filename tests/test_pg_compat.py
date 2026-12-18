@@ -18,6 +18,7 @@ from pipedb.errors import (
     ValidationError,
 )
 from pipedb.pg import compat
+from pipedb.pg.catalog import Session
 
 from . import psql_queries as psql
 
@@ -202,6 +203,34 @@ CASES = [
         [("pipedb", "pipedb", None, None, None)],
     ),
     (
+        r"psql \dn",
+        psql.SCHEMAS.format(filters=psql.NO_SCHEMA_PATTERN),
+        (),
+        ("Name", "Owner"),
+        [("public", "pipedb")],
+    ),
+    (
+        r"psql \dn+",
+        psql.SCHEMAS_VERBOSE.format(filters=psql.NO_SCHEMA_PATTERN),
+        (),
+        ("Name", "Owner", "Access privileges", "Description"),
+        [("public", "pipedb", None, None)],
+    ),
+    (
+        r"psql \du",
+        psql.ROLES.format(filters=psql.NO_ROLE_PATTERN),
+        (),
+        ("rolname", "rolsuper", "rolconnlimit", "rolvaliduntil", "rolbypassrls"),
+        [("pipedb", True, -1, None, True)],
+    ),
+    (
+        r"psql \du+",
+        psql.ROLES_VERBOSE.format(filters=psql.NO_ROLE_PATTERN),
+        (),
+        ("rolname", "description", "rolreplication"),
+        [("pipedb", None, False)],
+    ),
+    (
         r"psql \dt",
         psql.RELATIONS.format(kinds="'r','p',''", filters=psql.NO_PATTERN),
         (),
@@ -345,6 +374,38 @@ def test_psql_pattern_for_databases(db):
     where = "WHERE d.datname OPERATOR(pg_catalog.~) '^({})$' COLLATE pg_catalog.default\n"
     for name, names in (("pipe.*", ["pipedb"]), ("nope", [])):
         assert relation_names(db, psql.DATABASES.format(filters=where.format(name))) == names
+
+
+@pytest.mark.parametrize(
+    ("filters", "schemas"),
+    [
+        (psql.matching("n.nspname", "'^(pub.*)$'"), ["public"]),
+        (psql.matching("n.nspname", "'^(information_schema)$'"), ["information_schema"]),
+        (psql.matching("n.nspname", "'^(nope)$'"), []),
+        ("", ["information_schema", "pg_catalog", "public"]),  # \dnS
+    ],
+)
+def test_psql_pattern_for_schemas(db, filters, schemas):
+    sql = psql.SCHEMAS.format(filters=filters)
+    assert select(compat.execute(db, sql), ("Name",)) == [(name,) for name in schemas]
+
+
+@pytest.mark.parametrize(
+    ("filters", "roles"),
+    [
+        (psql.matching("r.rolname", "'^(a.*)$'"), ["ada"]),
+        (psql.matching("r.rolname", "'^(nope)$'"), []),
+        ("", ["ada"]),  # \duS
+    ],
+)
+def test_psql_roles_are_the_connected_user(db, filters, roles):
+    sql = psql.ROLES.format(filters=filters)
+    result = compat.execute(db, sql, session=Session(user="ada"))
+    assert select(result, ("rolname",)) == [(name,) for name in roles]
+
+
+def test_psql_publications_of_a_schema_have_no_rows(db):
+    assert list(compat.execute(db, psql.PUBLICATIONS_OF_SCHEMA)) == []
 
 
 @pytest.mark.parametrize("regex", ["a(", "[[:alpha:]].*", "a{99999999999}"])
