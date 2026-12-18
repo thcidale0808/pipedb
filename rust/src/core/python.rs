@@ -62,6 +62,25 @@ impl fmt::Display for PyRepr<'_> {
 /// `repr()` of a `float`.
 pub struct PyFloat(pub f64);
 
+impl PyFloat {
+    /// The shortest digits that round-trip, as `d.ddde<exponent>`.
+    fn shortest(number: f64) -> String {
+        let shortest = format!("{number:e}");
+        // Where two such forms are equally near, Rust rounds the last digit up and Python makes
+        // it even, as formatting to a set precision does.
+        let mantissa = shortest.split('e').next().unwrap_or_default();
+        let precision = mantissa
+            .split_once('.')
+            .map_or(0, |(_, fraction)| fraction.len());
+        let even = format!("{number:.precision$e}");
+        if even.parse() == Ok(number) {
+            even
+        } else {
+            shortest
+        }
+    }
+}
+
 impl fmt::Display for PyFloat {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let number = self.0;
@@ -71,8 +90,7 @@ impl fmt::Display for PyFloat {
         if number.is_infinite() {
             return f.write_str(if number > 0.0 { "inf" } else { "-inf" });
         }
-        // The shortest digits that round-trip, as `d.ddde<exponent>`.
-        let shortest = format!("{number:e}");
+        let shortest = Self::shortest(number);
         let (mantissa, exponent) = shortest.split_once('e').unwrap_or((&shortest, "0"));
         let exponent: i32 = exponent.parse().unwrap_or(0);
         let (sign, mantissa) = match mantissa.strip_prefix('-') {
@@ -310,6 +328,9 @@ mod tests {
             (0.0001, "0.0001"),
             (1e-5, "1e-05"),
             (-1e100, "-1e+100"),
+            // Exact ties between two shortest forms.
+            (f64::from_bits(0x430c_6bf5_2634_0002), "1000000000000000.2"),
+            (2.0_f64.powi(-25), "2.9802322387695312e-08"),
             (f64::NAN, "nan"),
             (f64::NEG_INFINITY, "-inf"),
         ] {
