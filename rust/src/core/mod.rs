@@ -2,5 +2,8 @@
 
 pub mod database;
 pub mod encoding;
+mod fsync;
+pub mod hooks;
+pub mod jsonl;
 pub mod python;
 pub mod scan;
