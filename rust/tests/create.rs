@@ -233,3 +233,19 @@ fn a_closed_database_cannot_create_a_table() {
     assert_eq!(error.code, Code::Locked);
     assert_eq!(create_events(&current, "ts"), 1);
 }
+
+#[test]
+fn the_catalog_gives_each_table_the_operation_that_created_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    create_events(&db, "ts");
+    let users = create(&db, "users", &[("id", "int")], &["id"]);
+    drop(db);
+
+    let (tables, found) = open(dir.path())
+        .with_catalog(|catalog| Ok((catalog.committed_tables()?, catalog.table("users")?)))
+        .unwrap();
+    let op_ids: Vec<u64> = tables.iter().map(|table| table.op_id).collect();
+    assert_eq!(op_ids, [1, users]);
+    assert_eq!(found.op_id, users);
+}

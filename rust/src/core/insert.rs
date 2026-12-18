@@ -78,6 +78,10 @@ impl TableDef {
                 .iter()
                 .map(|name| PyJson(name).text())
                 .collect(),
+            op_id: record
+                .get("op_id")
+                .and_then(|op_id| PyJson(op_id).unsigned())
+                .unwrap_or(0),
         })
     }
 

@@ -20,6 +20,8 @@ pub struct TableDef {
     pub name: String,
     pub columns: Vec<(String, ColumnType)>,
     pub sort_key: Vec<String>,
+    /// The Operation that created the Table, which gives it its `pg_class` OID.
+    pub op_id: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -76,7 +78,16 @@ struct SystemCatalog<'a>(RefCell<&'a mut SystemTables>);
 impl Catalog for SystemCatalog<'_> {
     fn committed_tables(&self) -> Result<Vec<TableDef>> {
         let records = self.0.borrow_mut().committed_tables()?;
-        records.iter().map(TableDef::from_record).collect()
+        records
+            .iter()
+            .map(|record| {
+                // Python's `pg_class` rows need it, where an insert or a scan does not.
+                if !record.contains_key("op_id") {
+                    return Err(Error::key("op_id"));
+                }
+                TableDef::from_record(record)
+            })
+            .collect()
     }
 
     fn table(&self, name: &str) -> Result<TableDef> {
