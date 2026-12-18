@@ -13,7 +13,10 @@ pub struct Session {
 
 impl Default for Session {
     fn default() -> Self {
-        Self { database: DATABASE_NAME.into(), user: USER_NAME.into() }
+        Self {
+            database: DATABASE_NAME.into(),
+            user: USER_NAME.into(),
+        }
     }
 }
 

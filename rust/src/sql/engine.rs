@@ -20,7 +20,13 @@ pub struct QueryResult {
 impl QueryResult {
     /// A `None` tag becomes `SELECT n` once the last row has been read.
     pub fn new(tag: Option<String>, columns: Columns, rows: Rows) -> Self {
-        Self { columns, tag, rows, count: 0, error: None }
+        Self {
+            columns,
+            tag,
+            rows,
+            count: 0,
+            error: None,
+        }
     }
 
     pub fn tag(&self) -> Option<&str> {
@@ -60,11 +66,22 @@ pub struct Description {
 }
 
 impl Database {
-    pub fn execute(&self, _sql: &str, _params: &[Value], _session: &Session) -> Result<QueryResult> {
-        Err(Error::new(Code::Internal, "task 2: execute is not ported yet"))
+    pub fn execute(
+        &self,
+        _sql: &str,
+        _params: &[Value],
+        _session: &Session,
+    ) -> Result<QueryResult> {
+        Err(Error::new(
+            Code::Internal,
+            "task 2: execute is not ported yet",
+        ))
     }
 
     pub fn describe(&self, _sql: &str) -> Result<Description> {
-        Err(Error::new(Code::Internal, "task 2: describe is not ported yet"))
+        Err(Error::new(
+            Code::Internal,
+            "task 2: describe is not ported yet",
+        ))
     }
 }
