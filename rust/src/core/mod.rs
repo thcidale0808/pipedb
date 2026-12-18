@@ -7,3 +7,4 @@ pub mod hooks;
 pub mod jsonl;
 pub mod python;
 pub mod scan;
+pub mod system;
