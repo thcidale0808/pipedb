@@ -1,4 +1,5 @@
-//! Owned by task 1, which adds its private modules here.
+//! The storage core, mirroring `pipedb.core`.
 
 pub mod database;
+pub mod python;
 pub mod scan;

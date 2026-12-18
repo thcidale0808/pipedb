@@ -1,4 +1,12 @@
-//! Owned by task 1. Mirrors `pipedb/errors.py`.
+//! Mirrors `pipedb/errors.py`.
+//!
+//! Where Python lets a built-in exception through, such as `OSError`, `ValueError` or
+//! `KeyError`, the error has [`Code::Internal`] and the exception's `str()` as its message.
+
+use std::io;
+use std::path::Path;
+
+use crate::core::python::PyRepr;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -55,20 +63,96 @@ pub struct Error {
 
 impl Error {
     pub fn new(code: Code, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), position: None, csv: None }
+        Self {
+            code,
+            message: message.into(),
+            position: None,
+            csv: None,
+        }
+    }
+
+    pub fn locked(message: impl Into<String>) -> Self {
+        Self::new(Code::Locked, message)
+    }
+
+    pub fn table_exists(message: impl Into<String>) -> Self {
+        Self::new(Code::TableExists, message)
+    }
+
+    pub fn table_not_found(message: impl Into<String>) -> Self {
+        Self::new(Code::TableNotFound, message)
+    }
+
+    pub fn schema(message: impl Into<String>) -> Self {
+        Self::new(Code::SchemaInvalid, message)
+    }
+
+    pub fn validation(message: impl Into<String>) -> Self {
+        Self::new(Code::ValueInvalid, message)
+    }
+
+    pub fn corruption(message: impl Into<String>) -> Self {
+        Self::new(Code::DataCorrupt, message)
+    }
+
+    /// An exception that is not a `PipeDBError` in Python.
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(Code::Internal, message)
+    }
+
+    /// Python's `KeyError`, whose text is the `repr` of the missing key.
+    pub fn key(key: &str) -> Self {
+        Self::internal(PyRepr(key).to_string())
+    }
+
+    /// An operating system error, worded as Python's `OSError`.
+    pub fn os(error: &io::Error, path: Option<&Path>) -> Self {
+        let text = error.to_string();
+        let Some(errno) = error.raw_os_error() else {
+            return Self::internal(text);
+        };
+        let suffix = format!(" (os error {errno})");
+        let reason = text.strip_suffix(&suffix).unwrap_or(&text);
+        Self::internal(match path {
+            Some(path) => {
+                let path = path.to_string_lossy();
+                format!("[Errno {errno}] {reason}: {}", PyRepr(&path))
+            }
+            None => format!("[Errno {errno}] {reason}"),
+        })
     }
 }
 
+/// The same text as Python's `str()` of the exception.
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}] {}", self.code.as_str(), self.message)
+        match self.code {
+            Code::Internal => f.write_str(&self.message),
+            code => write!(f, "[{}] {}", code.as_str(), self.message),
+        }
     }
 }
 
 impl std::error::Error for Error {}
 
-impl From<std::io::Error> for Error {
-    fn from(error: std::io::Error) -> Self {
-        Self::new(Code::Internal, error.to_string())
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::os(&error, None)
+    }
+}
+
+/// Turn an `io::Result` into a pipedb [`Result`], naming the path the operation was on.
+pub(crate) trait IoContext<T> {
+    fn at(self, path: &Path) -> Result<T>;
+    fn unnamed(self) -> Result<T>;
+}
+
+impl<T> IoContext<T> for io::Result<T> {
+    fn at(self, path: &Path) -> Result<T> {
+        self.map_err(|error| Error::os(&error, Some(path)))
+    }
+
+    fn unnamed(self) -> Result<T> {
+        self.map_err(|error| Error::os(&error, None))
     }
 }
