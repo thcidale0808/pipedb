@@ -4,6 +4,7 @@ pub(crate) mod ast;
 mod binding;
 pub mod engine;
 mod executor;
+mod explain;
 pub(crate) mod lexer;
 pub(crate) mod parser;
 mod plan;
