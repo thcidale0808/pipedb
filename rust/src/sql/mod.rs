@@ -1,6 +1,8 @@
 //! Owned by task 2, which adds its private modules here. The functions below are used by task 3.
 
+pub(crate) mod ast;
 pub mod engine;
+pub(crate) mod pytext;
 
 use crate::error::Result;
 
