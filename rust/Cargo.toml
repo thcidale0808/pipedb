@@ -1,0 +1,10 @@
+[package]
+name = "pipedb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+csv = "1"
+fancy-regex = "0.16"
+flate2 = "1"
+serde_json = "1"
