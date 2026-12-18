@@ -150,6 +150,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "indexmap",
+ "libc",
  "rustix",
  "serde_json",
  "tempfile",
