@@ -1,7 +1,7 @@
 """The queries here are the exact text DBeaver 25.2.0 sends with pgjdbc 42.7.2.
 
 Those marked "connect" were logged from DBeaver as it connected. It sends the others as one browses,
-and their text comes from its source code for that version.
+and their text comes from its source code for that version. Those of psql are in ``psql_queries``.
 """
 
 import logging
@@ -18,6 +18,8 @@ from pipedb.errors import (
     ValidationError,
 )
 from pipedb.pg import compat
+
+from . import psql_queries as psql
 
 PUBLIC = 2200
 PG_CATALOG = 11
@@ -185,6 +187,65 @@ CASES = [
             ("events", "score", 2, 701, None),
         ],
     ),
+    (
+        r"psql \l",
+        psql.DATABASES.format(filters=""),
+        (),
+        ("Name", "Owner", "Encoding", "Locale Provider", "Collate", "Ctype", "Locale"),
+        [("pipedb", "pipedb", "UTF8", "libc", "C", "C", None)],
+    ),
+    (
+        r"psql \l+",
+        psql.DATABASES_VERBOSE.format(filters=""),
+        (),
+        ("Name", "Owner", "Size", "Tablespace", "Description"),
+        [("pipedb", "pipedb", None, None, None)],
+    ),
+    (
+        r"psql \dt",
+        psql.RELATIONS.format(kinds="'r','p',''", filters=psql.NO_PATTERN),
+        (),
+        ("Schema", "Name", "Type", "Owner"),
+        [("public", "events", "table", "pipedb"), ("public", "users", "table", "pipedb")],
+    ),
+    (
+        r"psql \dt+",
+        psql.RELATIONS_VERBOSE.format(kinds="'r','p',''", filters=psql.NO_PATTERN),
+        (),
+        ("Name", "Persistence", "Access method", "Size", "Description"),
+        [("events", "permanent", None, None, None), ("users", "permanent", None, None, None)],
+    ),
+    (
+        r"psql \d: find",
+        psql.FIND.format(filters=psql.named("'^(events)$'")),
+        (),
+        ("oid", "nspname", "relname"),
+        [(16385, "public", "events")],
+    ),
+    (
+        r"psql \d: table",
+        psql.TABLE,
+        (),
+        ("relchecks", "relkind", "relhasindex", "relpersistence", "relreplident", "amname"),
+        [(0, "r", False, "p", "d", None)],
+    ),
+    (
+        r"psql \d: columns",
+        psql.COLUMNS,
+        (),
+        ("attname", "format_type", "pg_get_expr", "attnotnull", "attcollation", "attidentity"),
+        [
+            ("ts", "bigint", None, True, None, ""),
+            ("score", "double precision", None, True, None, ""),
+        ],
+    ),
+    (
+        r"psql \d+: columns",
+        psql.COLUMNS_VERBOSE,
+        (),
+        ("attname", "attstorage", "attcompression", "attstattarget", "col_description"),
+        [("ts", "p", "", None, None), ("score", "p", "", None, None)],
+    ),
 ]
 
 
@@ -236,6 +297,80 @@ def test_every_rule_is_tested():
     }
 
 
+def relation_names(db, sql):
+    return [name for (name,) in select(compat.execute(db, sql), ("Name",))]
+
+
+@pytest.mark.parametrize(
+    ("literal", "names"),
+    [
+        ("'^(ev.*)$'", ["events"]),  # \dt ev*
+        ("'^(events)$'", ["events"]),
+        ("'^(Events)$'", ["Events"]),  # \dt "Events"
+        ("'^(events|users)$'", ["events", "users"]),
+        ("'^(event)$'", []),
+        ("E'^(ev\\\\.*)$'", []),  # \dt "ev."*
+        ("E'^(\\\\w+s)$'", ["Events", "events", "users"]),
+        ("'^(it''s  where)$'", []),
+    ],
+)
+def test_psql_pattern(db, literal, names):
+    db.create_table("Events", [("ts", "int")], ["ts"])
+    sql = psql.RELATIONS.format(
+        kinds="'r','p','t','s',''", filters=psql.named(literal).replace("WHERE", "  AND", 1)
+    )
+    assert relation_names(db, sql) == names
+
+
+@pytest.mark.parametrize(("schema", "found"), [("public", True), ("pub.*", True), ("nope", False)])
+def test_psql_pattern_with_a_schema(db, schema, found):
+    sql = psql.FIND.format(filters=psql.in_schema("'^(users)$'", f"'^({schema})$'"))
+    assert len(list(compat.execute(db, sql))) == found
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        "",  # \d *.*
+        "WHERE pg_catalog.pg_table_is_visible(c.oid)\n",  # \d *
+        "WHERE n.nspname OPERATOR(pg_catalog.~) '^(public)$' COLLATE pg_catalog.default\n",
+    ],
+)
+def test_psql_pattern_for_every_table(db, filters):
+    sql = psql.FIND.format(filters=filters)
+    assert select(compat.execute(db, sql), ("relname",)) == [("events",), ("users",)]
+
+
+def test_psql_pattern_for_databases(db):
+    where = "WHERE d.datname OPERATOR(pg_catalog.~) '^({})$' COLLATE pg_catalog.default\n"
+    for name, names in (("pipe.*", ["pipedb"]), ("nope", [])):
+        assert relation_names(db, psql.DATABASES.format(filters=where.format(name))) == names
+
+
+@pytest.mark.parametrize("regex", ["a(", "[[:alpha:]].*", "a{99999999999}"])
+def test_psql_pattern_that_python_cannot_match(db, regex):
+    with pytest.raises(ValidationError, match="Pattern"):
+        compat.execute(db, psql.FIND.format(filters=psql.named(f"'^({regex})$'")))
+
+
+def test_psql_list_without_tables(db):
+    sql = psql.RELATIONS.format(kinds="'v','m',''", filters=psql.NO_PATTERN)
+    assert relation_names(db, sql) == []
+
+
+def test_psql_describes_text_columns_and_verbose_tables(db):
+    sql = psql.COLUMNS_VERBOSE.replace("16385", "16386")
+    names = ("attname", "format_type", "attstorage")
+    assert select(compat.execute(db, sql), names) == [("email", "text", "x")]
+    assert list(compat.execute(db, psql.TABLE_VERBOSE)) == list(compat.execute(db, psql.TABLE))
+    assert list(compat.execute(db, psql.TABLE.replace("16385", "99999"))) == []
+
+
+@pytest.mark.parametrize("sql", psql.DETAILS.values(), ids=psql.DETAILS)
+def test_psql_details_have_no_rows(db, sql):
+    assert list(compat.execute(db, sql)) == []
+
+
 def test_rule_checks_the_number_of_parameters(db):
     with pytest.raises(ValueError, match="takes 1 parameters, got 0"):
         compat.execute(db, "select * from pg_catalog.pg_settings where name=$1")
@@ -255,6 +390,8 @@ def test_rule_checks_the_types_of_parameters(db):
         TABLES.replace("('i','I','c')", "('i') AND c.relname not in ('users')"),
         TABLES.replace("WHERE ", "JOIN pg_index i ON true WHERE i.indisvalid AND "),
         COLUMNS + " AND a.attnum > 0 AND c.oid=$1 ORDER BY a.attnum",
+        psql.FIND.format(filters="WHERE c.relkind = 'v'\n"),
+        psql.COLUMNS.replace("a.attnum > 0", "a.attnum > 1"),
     ],
 )
 def test_query_with_other_conditions_has_no_rule(db, sql):

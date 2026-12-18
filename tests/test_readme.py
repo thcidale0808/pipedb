@@ -21,6 +21,7 @@ from pipedb.sql import parser as parser_module
 from pipedb.sql.lexer import UNSUPPORTED_OPERATORS
 from pipedb.sql.parser import TYPE_NAMES, Parser, parse
 
+from .psql_queries import COMMANDS
 from .test_pg_server import Client, running
 
 README = (Path(__file__).parent.parent / "README.md").read_text(encoding="utf-8")
@@ -62,15 +63,24 @@ def without_times(output: str) -> str:
 
 
 def psql_rows(output: str) -> list[tuple[str, ...]]:
-    """Return the cells of a table that psql printed, without its header and row count."""
-    return [tuple(cell.strip() for cell in line.split("|")) for line in output.splitlines()[2:-1]]
+    """Return the cells of a table that psql printed, without its title, header and row count."""
+    _, rows = re.split(r"^-[-+]+\n", output, flags=re.M)
+    lines = [line for line in rows.splitlines() if not re.fullmatch(r"\(\d+ rows?\)", line)]
+    return [tuple(cell.strip() for cell in line.split("|")) for line in lines]
+
+
+def described_column(
+    name: str, type_name: str, default: str, not_null: str, collation: str, *_: str
+) -> tuple[str, ...]:
+    """Return what ``\\d`` prints for a row of its query for the columns of a Table."""
+    return name, type_name, collation, "not null" if not_null == "t" else "", default
 
 
 def test_walkthrough(tmp_path: Path) -> None:
     walkthrough = blocks(section("Walkthrough"))
     python = [pair for pair in pairwise(walkthrough) if pair[0][0] == "python"]
     psql = [pair for pair in pairwise(walkthrough) if pair[0][1].startswith("psql ")]
-    assert (len(python), len(psql)) == (4, 3)
+    assert (len(python), len(psql)) == (4, 4)
 
     for (_, code), (language, expected) in python:
         assert language == "text"
@@ -87,12 +97,13 @@ def test_walkthrough(tmp_path: Path) -> None:
             assert language == "text"
             *options, sql = shlex.split(command)
             assert options == ["psql", "-h", "127.0.0.1", "-c"]
-            *messages, complete = client.query(sql)
+            *messages, complete = client.query(COMMANDS.get(sql, sql))
             rows = [message.values for message in messages if isinstance(message, DataRow)]
             if rows:
-                assert [tuple(value.decode() for value in row) for row in rows] == psql_rows(
-                    expected
-                )
+                cells = [tuple((value or b"").decode() for value in row) for row in rows]
+                if sql.startswith(r"\d "):
+                    cells = [described_column(*row) for row in cells]
+                assert cells == psql_rows(expected)
                 assert complete.tag == f"SELECT {len(rows)}"
             else:
                 assert complete.tag == expected.strip()
