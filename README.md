@@ -290,7 +290,8 @@ In a `SELECT`:
 - Predicates: `BETWEEN`, `COLLATE`, `ILIKE`, `IN`, `IS`, `ISNULL`, `LIKE`,
   `NOTNULL` and `SIMILAR`, also after `NOT`.
 
-Operators, anywhere in a statement: `::`, `||`, `/`, `%`, `[`, `]` and `~`.
+Operators, anywhere in a statement: `::`, `||`, `/`, `%`, `[`, `]`, `~`,
+`^`, `&`, `|`, `#`, `!~`, `@>`, `<@`, `->` and `->>`.
 
 In a `CREATE TABLE`:
 

@@ -130,7 +130,7 @@ def test_positions_and_eof() -> None:
         ("a = 'it''s", 4, "unterminated string"),
         ('"abc', 0, "unterminated identifier"),
         ("a /* x", 2, "unterminated comment"),
-        ("a = #", 4, "unexpected character '#'"),
+        ("a = @", 4, "unexpected character '@'"),
         ("a = $", 4, "expected a number after '$'"),
         ("a = $0", 4, "numbered from $1"),
         ("12abc", 0, "invalid number"),
@@ -168,16 +168,37 @@ def test_unsupported_operators_carry_position(op: str) -> None:
     assert repr(op) in caught.value.message
 
 
-@pytest.mark.parametrize("sql", ["a : b", "a | b", "a ! b", "a # b"])
+@pytest.mark.parametrize("sql", ["a : b", "a ! b", "a @ b", "a { b"])
 def test_characters_that_only_start_an_operator_are_syntax_errors(sql: str) -> None:
     with pytest.raises(SqlSyntaxError) as caught:
         tokenize(sql)
     assert caught.value.position == 2
 
 
+@pytest.mark.parametrize(
+    ("sql", "op"),
+    [("a->b", "->"), ("a->>b", "->>"), ("a<@b", "<@"), ("a!~b", "!~"), ("a||b", "||")],
+)
+def test_longest_unsupported_operator_wins(sql: str, op: str) -> None:
+    with pytest.raises(SqlUnsupportedError) as caught:
+        tokenize(sql)
+    assert caught.value.position == 1
+    assert repr(op) in caught.value.message
+
+
+@pytest.mark.parametrize(("sql", "op"), [("a<-1", "<"), ("a>-1", ">")])
+def test_comparison_with_a_negative_number(sql: str, op: str) -> None:
+    assert kinds_values(sql) == [
+        (TokenKind.IDENT, "a"),
+        (TokenKind.OP, op),
+        (TokenKind.OP, "-"),
+        (TokenKind.NUMBER, 1),
+    ]
+
+
 def test_unsupported_operators_inside_quotes_and_comments_are_text() -> None:
-    sql = """'a::b' "c||d" /* / % */ -- [~]"""
-    assert kinds_values(sql) == [(TokenKind.STRING, "a::b"), (TokenKind.IDENT, "c||d")]
+    sql = """'a::b->c' "c||d" /* / % -> */ -- [~] ->>"""
+    assert kinds_values(sql) == [(TokenKind.STRING, "a::b->c"), (TokenKind.IDENT, "c||d")]
 
 
 def test_tokens_record_whether_an_identifier_was_quoted() -> None:
