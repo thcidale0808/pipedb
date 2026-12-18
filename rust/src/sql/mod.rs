@@ -4,6 +4,7 @@ pub(crate) mod ast;
 pub mod engine;
 pub(crate) mod lexer;
 pub(crate) mod parser;
+mod plan;
 pub(crate) mod pytext;
 
 use crate::error::Result;
