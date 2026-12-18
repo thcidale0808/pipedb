@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.89"
 
 [dependencies]
+ctrlc = "3"
 fancy-regex = "0.16"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 indexmap = "2"
