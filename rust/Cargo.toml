@@ -1,10 +1,10 @@
 [package]
 name = "pipedb"
+# Keeps the crate off crates.io until releases are set up.
+publish = false
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-# pipedb has no licence yet, so nothing may be published. Remove this once it has one.
-publish = false
 
 [dependencies]
 ctrlc = "3"
