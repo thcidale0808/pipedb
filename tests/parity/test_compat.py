@@ -4,7 +4,7 @@ The comparison is skipped until the Rust binary is built and can serve.
 """
 
 import json
-import os
+import re
 import shutil
 import socket
 import subprocess
@@ -67,11 +67,11 @@ class Server:
 
 
 @contextmanager
-def serving(command, data_dir):
+def serving(command, data_dir, *flags):
     log = data_dir.with_suffix(".log")
     with log.open("w") as stderr:
         process = subprocess.Popen(
-            [*command, "serve", str(data_dir), "--port", "0"],
+            [*command, "serve", str(data_dir), "--port", "0", *flags],
             stdout=subprocess.PIPE,
             stderr=stderr,
             text=True,
@@ -80,9 +80,6 @@ def serving(command, data_dir):
         line = process.stdout.readline()
         if not line:
             process.wait(10)
-            stubbed = "not yet implemented: task" in log.read_text()
-            if stubbed and not os.environ.get("PIPEDB_PARITY_STRICT"):
-                pytest.skip("the Rust binary cannot serve yet")
             pytest.fail(f"serve did not start: {log.read_text()}")
         server = Server(process, int(line.split(":")[-1].split()[0]), log)
         with server.socket:
@@ -92,9 +89,10 @@ def serving(command, data_dir):
         process.wait()
 
 
-@pytest.fixture(scope="module")
-def servers(rust_binary, tmp_path_factory):
+@pytest.fixture(scope="module", params=[False, True], ids=["bare", "log-queries"])
+def servers(request, rust_binary, tmp_path_factory):
     """Yield the Python and the Rust Server, each over its own copy of one data directory."""
+    flags = ["--log-queries"] if request.param else []
     root = tmp_path_factory.mktemp("compat")
     with pipedb.open(root / "python") as db:
         db.create_table("events", [("ts", "int"), ("score", "float")], ["ts"])
@@ -104,9 +102,10 @@ def servers(rust_binary, tmp_path_factory):
         db.insert_from_statement("users", ["email"], [("u.x",), ("  x",)])
     shutil.copytree(root / "python", root / "rust")
     with (
-        serving([sys.executable, "-m", "pipedb"], root / "python") as python,
-        serving([str(rust_binary)], root / "rust") as rust,
+        serving([sys.executable, "-m", "pipedb"], root / "python", *flags) as python,
+        serving([str(rust_binary)], root / "rust", *flags) as rust,
     ):
+        python.logs_time = rust.logs_time = request.param
         yield python, rust
 
 
@@ -142,9 +141,12 @@ def test_every_query_gets_the_same_bytes(servers):
             assert [comparable(reply) for reply in rust.send(*request)] == expected, sql
 
 
-def test_unknown_catalog_query_is_logged(servers):
+TIME = re.compile(r"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} ")
+
+
+def test_unknown_catalog_query_is_logged_the_same(servers):
     sql = f"{UNKNOWN} WHERE oid = 1"
-    warning = "No answer for a catalog query, returning no rows"
+    warnings = []
     for server in servers:
         before = len(server.log.read_text())
         replies = server.send(Query(sql))
@@ -154,6 +156,9 @@ def test_unknown_catalog_query_is_logged(servers):
             if sql in logged:
                 break
             time.sleep(0.01)
-        assert any(warning in line and line.endswith(f": {sql}") for line in logged.splitlines()), (
-            logged
-        )
+        lines = [line for line in logged.splitlines() if sql in line and "No answer" in line]
+        assert len(lines) == 1, logged
+        # The time is there with --log-queries, and only then.
+        assert bool(TIME.match(lines[0])) == server.logs_time, lines[0]
+        warnings.append(TIME.sub("", lines[0], count=1))
+    assert warnings[0] == warnings[1]
