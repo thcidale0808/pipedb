@@ -1,0 +1,53 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# AI review on pull requests, free for public repositories. It runs once the
+# CodeRabbit GitHub App is installed, and does not replace a maintainer's review.
+language: en-US
+reviews:
+  profile: chill
+  # Comments only: it never approves or blocks a pull request.
+  request_changes_workflow: false
+  poem: false
+  in_progress_fortune: false
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_usernames: ["dependabot[bot]"]
+  path_filters:
+    - "!**/Cargo.lock"
+    - "!tests/parity/*.json"
+  path_instructions:
+    - path: "src/pipedb/**"
+      instructions: >-
+        The Python package is the reference implementation. A change in behaviour
+        here needs the same change in rust/; point it out if it is missing.
+    - path: "rust/**"
+      instructions: >-
+        This is a port of src/pipedb/. It must read and write the same data
+        directory and answer clients as the Python version does. Flag changes in
+        behaviour that have no matching Python change or parity test. Check
+        durability (fsync order, crash recovery) and locking closely.
+    - path: "tests/**"
+      instructions: >-
+        Flag tests that can pass without exercising what they name, such as a
+        parity test that is skipped or compares two identical failures.
+    - path: ".github/**"
+      instructions: >-
+        Actions must be pinned to commit SHAs, permissions kept minimal, and no
+        secrets exposed to pull requests from forks.
+  tools:
+    clippy:
+      enabled: true
+    ruff:
+      enabled: true
+    actionlint:
+      enabled: true
+    zizmor:
+      enabled: true
+    shellcheck:
+      enabled: true
+    gitleaks:
+      enabled: true
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns: ["CLAUDE.md", "GLOSSARY.md", "docs/adr/*.md"]
