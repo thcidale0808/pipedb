@@ -32,6 +32,7 @@ ruff format --check .
 cargo test --manifest-path rust/Cargo.toml
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path rust/Cargo.toml --check
+RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path rust/Cargo.toml --no-deps
 ```
 
 The Python package is the reference for the Rust crate in `rust/`, so a change
