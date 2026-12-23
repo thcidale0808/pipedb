@@ -183,6 +183,50 @@ fn order_by_keeps_ties_in_scan_order() {
 }
 
 #[test]
+fn a_float_beyond_int64_limits_like_the_int_it_is_in_python() {
+    let (db, all) = mixed();
+    let sql = "SELECT * FROM t LIMIT ?";
+    for number in [1e30, 1e300, 9_223_372_036_854_775_808.0] {
+        assert_eq!(rows_of(db.run_with(sql, &[Float(number)])), all);
+    }
+    for (number, digits) in [
+        (-1e30, "-1000000000000000019884624838656"),
+        (-9_223_372_036_854_777_856.0, "-9223372036854777856"),
+    ] {
+        let error = db.run_with(sql, &[Float(number)]).err().unwrap();
+        let message = format!("LIMIT must be a non-negative int, got {digits}");
+        assert_eq!((error.code, error.message), (Code::ValueInvalid, message));
+    }
+    let error = db.run_with(sql, &[Float(f64::INFINITY)]).err().unwrap();
+    assert_eq!(error.message, "LIMIT must be a non-negative int, got inf");
+}
+
+#[test]
+fn a_float_beyond_int64_in_an_int_column_is_an_int_outside_the_range() {
+    let db = database();
+    for number in [1e30, -1e30, 1e300, 9_223_372_036_854_775_808.0] {
+        let error = db
+            .run_with(
+                "INSERT INTO t (a, b, c, d) VALUES (?, 'x', 1, TRUE)",
+                &[Float(number)],
+            )
+            .err()
+            .unwrap();
+        assert_eq!(
+            (error.code, error.message.as_str()),
+            (Code::ValueInvalid, "Integer is outside the int64 range")
+        );
+    }
+    // A float column keeps the float.
+    db.run_with(
+        "INSERT INTO t (a, b, c, d) VALUES (1, 'x', ?, TRUE)",
+        &[Float(1e30)],
+    )
+    .unwrap();
+    assert_eq!(rows(&db, "SELECT c FROM t"), [[Float(1e30)]]);
+}
+
+#[test]
 fn limits() {
     let (db, all) = mixed();
     for limit in [0, 1, 150, 151, 152] {

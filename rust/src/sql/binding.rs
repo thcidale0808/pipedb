@@ -8,6 +8,50 @@ use crate::pg::catalog::Session;
 use crate::sql::ast::{Expr, Literal, Select, Statement};
 use crate::types::{ColumnType, Value};
 
+/// The exact digits of a whole float beyond the int64 range, as Python's `int(number)` has them.
+///
+/// The server sends such a float on where the SQL needs an int, and Python turns it into an int
+/// there. `None` for any other float.
+pub(crate) fn beyond_int64(number: f64) -> Option<String> {
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if !number.is_finite() || number.abs() < TWO_POW_63 {
+        return None;
+    }
+    let bits = number.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as u32 - 1075;
+    const BASE: u64 = 1_000_000_000;
+    let mantissa = (bits & ((1 << 52) - 1)) | (1 << 52);
+    // Limbs of nine digits, least significant first, so that doubling is exact.
+    let mut limbs = vec![
+        mantissa % BASE,
+        mantissa / BASE % BASE,
+        mantissa / BASE / BASE,
+    ];
+    for _ in 0..exponent {
+        let mut carry = 0;
+        for limb in &mut limbs {
+            let doubled = *limb * 2 + carry;
+            *limb = doubled % BASE;
+            carry = doubled / BASE;
+        }
+        if carry > 0 {
+            limbs.push(carry);
+        }
+    }
+    let mut digits = String::new();
+    if number < 0.0 {
+        digits.push('-');
+    }
+    let mut limbs = limbs.iter().rev().skip_while(|limb| **limb == 0);
+    if let Some(first) = limbs.next() {
+        digits.push_str(&first.to_string());
+    }
+    for limb in limbs {
+        digits.push_str(&format!("{limb:09}"));
+    }
+    Some(digits)
+}
+
 /// Infers the type each parameter of a statement needs, without its value.
 ///
 /// As in Postgres, the first use of a parameter decides its type, and one that nothing else
@@ -178,6 +222,20 @@ impl<'a> Binder<'a> {
         let Expr::Literal(count) = limit else {
             return Ok(());
         };
+        if let Literal::Float(number) = count {
+            // Python makes this float an int, which no Table has that many rows for.
+            match beyond_int64(*number) {
+                Some(digits) if digits.starts_with('-') => {
+                    let message = format!("LIMIT must be a non-negative int, got {digits}");
+                    return Err(Error::new(Code::ValueInvalid, message));
+                }
+                Some(_) => {
+                    *count = Literal::Int(i64::MAX);
+                    return Ok(());
+                }
+                None => {}
+            }
+        }
         if !matches!(count, Literal::Int(0..)) {
             let message = format!("LIMIT must be a non-negative int, got {}", count.repr());
             return Err(Error::new(Code::ValueInvalid, message));
@@ -199,6 +257,30 @@ impl<'a> Binder<'a> {
                 invalid("Parameters must not be NaN")
             }
             literal => Ok(literal),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::beyond_int64;
+
+    #[test]
+    fn the_digits_of_a_whole_float_are_exact() {
+        for (number, digits) in [
+            (1e30, "1000000000000000019884624838656"),
+            (-1e30, "-1000000000000000019884624838656"),
+            (9_223_372_036_854_775_808.0, "9223372036854775808"),
+            (-9_223_372_036_854_777_856.0, "-9223372036854777856"),
+            (
+                f64::MAX,
+                "179769313486231570814527423731704356798070567525844996598917476803157260780028538760589558632766878171540458953514382464234321326889464182768467546703537516986049910576551282076245490090389328944075868508455133942304583236903222948165808559332123348274797826204144723168738177180919299881250404026184124858368",
+            ),
+        ] {
+            assert_eq!(beyond_int64(number).as_deref(), Some(digits));
+        }
+        for number in [0.0, 1.5, 9.2e18 - 1e3, f64::INFINITY, f64::NAN] {
+            assert_eq!(beyond_int64(number), None);
         }
     }
 }
