@@ -119,7 +119,13 @@ pub fn os_error_message(error: &io::Error) -> String {
 
 /// What a connection asks of the database. [`Database`] is the real one; tests supply their own.
 pub trait Engine: Send + Sync {
-    fn execute(&self, sql: &str, params: &[Value], session: &Session) -> Result<QueryResult>;
+    fn execute(
+        &self,
+        sql: &str,
+        params: &[Value],
+        session: &Session,
+        log: &Log,
+    ) -> Result<QueryResult>;
     fn describe(&self, sql: &str) -> Result<Description>;
     fn split_statements<'a>(&self, sql: &'a str) -> Vec<(usize, &'a str)>;
     fn is_empty(&self, sql: &str) -> Result<bool>;
@@ -129,8 +135,14 @@ pub trait Engine: Send + Sync {
 
 /// Statements go through `compat`, which also answers what DBeaver and psql send.
 impl Engine for Database {
-    fn execute(&self, sql: &str, params: &[Value], session: &Session) -> Result<QueryResult> {
-        compat::execute(self, sql, params, session)
+    fn execute(
+        &self,
+        sql: &str,
+        params: &[Value],
+        session: &Session,
+        log: &Log,
+    ) -> Result<QueryResult> {
+        compat::execute(self, sql, params, session, log)
     }
 
     fn describe(&self, sql: &str) -> Result<Description> {
@@ -242,6 +254,11 @@ impl Log {
     }
 
     fn error(&self, message: &str) {
+        (self.sink)(message);
+    }
+
+    /// Report something that is not an error, always, as Python's `logging` does a warning.
+    pub fn warning(&self, message: &str) {
         (self.sink)(message);
     }
 }
@@ -1035,7 +1052,7 @@ impl Connection {
                 // Only a started statement may finish.
                 return Err(Failure::Disconnected("server is closing".into()));
             }
-            let mut result = engine.execute(statement, &[], &self.session)?;
+            let mut result = engine.execute(statement, &[], &self.session, &self.shared.log)?;
             if !result.columns.is_empty() {
                 self.send_columns(&result.columns, &[])?;
             }
@@ -1205,6 +1222,7 @@ impl Connection {
                     &portal.prepared.sql,
                     &portal.params,
                     &self.session,
+                    &self.shared.log,
                 )?)
             }
             // Running it again would repeat an INSERT.

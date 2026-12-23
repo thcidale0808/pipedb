@@ -483,6 +483,51 @@ text or the binary format, except that `numeric` parameters must be text.
 `BEGIN`, `COMMIT` and `ROLLBACK` undo nothing, because every `INSERT`
 commits at once; a result read in batches stays open between them.
 
+## Rust version
+
+`rust/` holds a port of pipedb to Rust: the database and the Server,
+without the Python API or the DB-API driver. It reads and writes the same
+data directory, and answers clients as the Python version does. Timings
+and compressed bytes differ, and so does the wording of the error for an
+invalid `psql` `\d` pattern. It needs Rust 1.89 or later.
+
+Build it from the repository root:
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml
+```
+
+Then start the Server, and connect to it with [psql](#psql) or
+[DBeaver](#dbeaver) as above. It creates `data` if needed, and takes
+`--port` and `--log-queries` like the Python one:
+
+```bash
+rust/target/release/pipedb serve data
+```
+
+Stop it with Ctrl-C. Only one Server, of either version, can have a data
+directory open. The demo is there too:
+
+```bash
+rust/target/release/pipedb demo
+```
+
+To test it, run its own tests, and then the ones that compare it with the
+Python version. Those use the debug build, or the binary that
+`PIPEDB_RUST_BINARY` names, and are skipped if there is none:
+
+```bash
+cargo test --manifest-path rust/Cargo.toml
+cargo build --manifest-path rust/Cargo.toml
+pytest tests/parity
+```
+
+With Docker, `tests/parity/psql_check.sh` also runs psql 18 against both
+Servers and compares what it prints.
+
+The Python version is the reference, so a change to what it does needs the
+same change in Rust.
+
 ## Development
 
 ```bash

@@ -85,7 +85,13 @@ impl Script {
 }
 
 impl Engine for Script {
-    fn execute(&self, sql: &str, params: &[Value], session: &Session) -> Result<QueryResult> {
+    fn execute(
+        &self,
+        sql: &str,
+        params: &[Value],
+        session: &Session,
+        _log: &Log,
+    ) -> Result<QueryResult> {
         self.ran.lock().unwrap().push(sql.trim().to_owned());
         let words = Self::words(sql);
         let int = [("a", ColumnType::Int)];
@@ -164,7 +170,8 @@ impl Engine for Script {
                 columns: column("a", ColumnType::Int),
             },
             "VALUES" => {
-                let columns = self.execute(sql, &[], &Session::default())?.columns;
+                let log = Log::new(false, |_| {});
+                let columns = self.execute(sql, &[], &Session::default(), &log)?.columns;
                 Description {
                     param_types: vec![],
                     columns,
