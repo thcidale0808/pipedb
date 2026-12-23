@@ -29,42 +29,6 @@ pub fn equals_ignoring_case(left: &str, right: &str) -> bool {
     left.chars().map(lower).eq(right.chars().map(lower))
 }
 
-/// `value` as Python's `repr` writes a string.
-pub fn repr(value: &str) -> String {
-    static UNPRINTABLE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"[\p{C}\p{Z}]").expect("valid"));
-    let quote = if value.contains('\'') && !value.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut out = String::from(quote);
-    for c in value.chars() {
-        match c {
-            '\\' => out.push_str(r"\\"),
-            '\n' => out.push_str(r"\n"),
-            '\r' => out.push_str(r"\r"),
-            '\t' => out.push_str(r"\t"),
-            _ if c == quote => out.extend(['\\', c]),
-            _ if c != ' '
-                && UNPRINTABLE
-                    .is_match(c.encode_utf8(&mut [0; 4]))
-                    .unwrap_or(false) =>
-            {
-                let code = u32::from(c);
-                out.push_str(&match code {
-                    0..=0xff => format!("\\x{code:02x}"),
-                    0x100..=0xffff => format!("\\u{code:04x}"),
-                    _ => format!("\\U{code:08x}"),
-                });
-            }
-            _ => out.push(c),
-        }
-    }
-    out.push(quote);
-    out
-}
-
 /// Return the byte offset after the quoted text at `start`, or None if it is not closed.
 ///
 /// A doubled quote stands for one quote, and is never read as the closing one.

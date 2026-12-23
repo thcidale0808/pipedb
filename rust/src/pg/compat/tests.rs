@@ -8,7 +8,7 @@ use crate::pg::compat::answers::matches;
 use crate::pg::compat::find_rule;
 use crate::pg::compat::grid::GridQuery;
 use crate::pg::compat::rules::RULES;
-use crate::pg::compat::text::{blank_literals, repr};
+use crate::pg::compat::text::blank_literals;
 
 static CASES: LazyLock<Json> = LazyLock::new(|| {
     let text = include_str!("../../../../tests/parity/compat_cases.json");
@@ -80,10 +80,4 @@ fn an_unclosed_comment_is_a_syntax_error_at_its_character() {
     let error = blank_literals("é /* /* */").expect_err("unclosed");
     assert_eq!(error.position, Some(2));
     assert_eq!(error.message, "unterminated comment at position 2");
-}
-
-#[test]
-fn strings_are_quoted_as_python_does() {
-    assert_eq!(repr("it's"), r#""it's""#);
-    assert_eq!(repr("'\"\\\n\u{a0}é\u{200b}"), r#"'\'"\\\n\xa0é\u200b'"#);
 }

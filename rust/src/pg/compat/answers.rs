@@ -6,10 +6,10 @@ use std::sync::LazyLock;
 use fancy_regex::Regex;
 
 use crate::core::database::Database;
+use crate::core::python::PyRepr;
 use crate::error::{Code, Error, Result};
 use crate::pg::catalog::{Session, Settings};
 use crate::pg::compat::pattern::Pattern;
-use crate::pg::compat::text::repr;
 use crate::types::Value;
 
 /// One row by column name. A column that a row leaves out is NULL.
@@ -333,7 +333,7 @@ pub fn matches(literal: Option<&str>, value: &str) -> Result<bool> {
     let invalid = |problem: String| {
         Error::new(
             Code::ValueInvalid,
-            format!("Pattern {} {problem}", repr(regex)),
+            format!("Pattern {} {problem}", PyRepr(regex)),
         )
     };
     if BRACKET.is_match(regex).unwrap_or(false) {

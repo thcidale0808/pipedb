@@ -15,13 +15,12 @@ mod rules;
 mod text;
 mod unknown;
 
-use std::io::Write;
-
 use crate::core::database::Database;
 use crate::error::{Code, Error, Result};
 use crate::pg::catalog::Session;
+use crate::pg::server::Log;
 use crate::sql::engine::{Columns, Description, QueryResult, Rows};
-use crate::types::{ColumnType, Value};
+use crate::types::{Input, Value};
 
 use answers::{Captures, ClientCatalog};
 use grid::GridQuery;
@@ -39,6 +38,7 @@ pub fn execute(
     sql: &str,
     params: &[Value],
     session: &Session,
+    log: &Log,
 ) -> Result<QueryResult> {
     if let Some((rule, captures)) = Rule::find(sql) {
         return answer(db, rule, &captures, params, session);
@@ -52,11 +52,9 @@ pub fn execute(
                 return Err(error);
             }
             let columns = unknown.describe()?.columns;
-            // A closed stderr must not fail the query.
-            let _ = writeln!(
-                std::io::stderr(),
+            log.warning(&format!(
                 "No answer for a catalog query, returning no rows ({error}): {sql}"
-            );
+            ));
             return Ok(buffered(columns, Vec::new()));
         }
         Err(error) => return Err(error),
@@ -131,7 +129,7 @@ fn answer(
         return Err(Error::new(Code::ParamCount, message));
     }
     for (value, expected) in params.iter().zip(rule.params) {
-        validate(value, *expected)?;
+        expected.validate(&Input::from(value))?;
     }
     let columns = rule.columns(db)?;
     let catalog = ClientCatalog { db, session };
@@ -146,27 +144,6 @@ fn answer(
         })
         .collect();
     Ok(buffered(columns, rows))
-}
-
-/// A Rule's parameters are all integers or strings.
-fn validate(value: &Value, expected: ColumnType) -> Result<()> {
-    let found = match value {
-        Value::Int(_) if expected == ColumnType::Int => return Ok(()),
-        Value::Str(_) if expected == ColumnType::Str => return Ok(()),
-        Value::Null => "NoneType",
-        Value::Int(_) => "int",
-        Value::Float(_) => "float",
-        Value::Str(_) => "str",
-        Value::Bool(_) => "bool",
-    };
-    let expected = match expected {
-        ColumnType::Int => "int",
-        ColumnType::Float => "float",
-        ColumnType::Str => "str",
-        ColumnType::Bool => "bool",
-    };
-    let message = format!("Expected {expected}, got {found}");
-    Err(Error::new(Code::ValueInvalid, message))
 }
 
 #[cfg(test)]
