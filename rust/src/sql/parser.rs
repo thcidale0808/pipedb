@@ -150,12 +150,23 @@ impl Parser {
         &self.tokens[(self.index + 1).min(self.tokens.len() - 1)]
     }
 
-    fn advance(&mut self) -> Token {
-        let token = self.current().clone();
-        if token.kind != TokenKind::Eof {
+    fn advance(&mut self) {
+        if !self.at_eof() {
             self.index += 1;
         }
-        token
+    }
+
+    /// Moves the current number, string or boolean out of its token and steps past it, so a
+    /// large text is not copied. Nothing reads a token after the parser has passed it.
+    fn take_literal(&mut self) -> Option<Literal> {
+        let literal = match &mut self.tokens[self.index].kind {
+            TokenKind::Number(value) => std::mem::replace(value, Literal::Int(0)),
+            TokenKind::Str(value) => Literal::Str(std::mem::take(value)),
+            TokenKind::Boolean(value) => Literal::Bool(*value),
+            _ => return None,
+        };
+        self.advance();
+        Some(literal)
     }
 
     fn at_eof(&self) -> bool {
@@ -236,11 +247,14 @@ impl Parser {
         Ok(())
     }
 
-    fn expect_op(&mut self, op: &str) -> Result<Token> {
+    /// Returns the position of the operator.
+    fn expect_op(&mut self, op: &str) -> Result<usize> {
         if !self.at_op(op) {
             return Err(self.error(&format!("expected {}", pytext::repr_str(op))));
         }
-        Ok(self.advance())
+        let position = self.position();
+        self.advance();
+        Ok(position)
     }
 
     fn expect_word(&mut self, word: &str) -> Result<()> {
@@ -541,16 +555,16 @@ impl Parser {
     }
 
     fn parse_limit(&mut self) -> Result<Expr> {
-        let token = self.current().clone();
-        match token.kind {
+        let at = self.index;
+        match self.current().kind {
             TokenKind::Param(number) => {
                 self.advance();
-                Ok(Expr::Param(self.param_index(number, &token)?))
+                Ok(Expr::Param(self.param_index(number, at)?))
             }
             TokenKind::Keyword("ALL") => Err(self.unsupported("LIMIT ALL is not supported")),
-            TokenKind::Number(count @ (Literal::Int(_) | Literal::BigInt(_))) => {
-                self.advance();
-                Ok(Expr::Literal(count))
+            TokenKind::Number(Literal::Int(_) | Literal::BigInt(_)) => {
+                let count = self.take_literal();
+                Ok(Expr::Literal(count.unwrap_or(Literal::Int(0))))
             }
             _ => Err(self.error("expected a non-negative integer after LIMIT")),
         }
@@ -620,13 +634,7 @@ impl Parser {
         if self.at_keyword(&["NOT", "NULL"]) || self.at_word(COLUMN_CONSTRAINT_WORDS) {
             return Err(self.unsupported("column constraints are not supported"));
         }
-        let type_name = match column_type {
-            ColumnType::Int => "int",
-            ColumnType::Float => "float",
-            ColumnType::Str => "str",
-            ColumnType::Bool => "bool",
-        };
-        Ok((name, type_name.into()))
+        Ok((name, column_type.name().into()))
     }
 
     fn parse_type(&mut self) -> Result<ColumnType> {
@@ -713,7 +721,7 @@ impl Parser {
     }
 
     fn parse_row(&mut self, width: usize) -> Result<Vec<Expr>> {
-        let start = self.expect_op("(")?.pos;
+        let start = self.expect_op("(")?;
         let mut values = vec![self.parse_value()?];
         while self.at_op(",") {
             self.advance();
@@ -730,7 +738,7 @@ impl Parser {
 
     fn parse_value(&mut self) -> Result<Expr> {
         const NO_EXPRESSIONS: &str = "expressions are not supported in VALUES";
-        let token = self.current().clone();
+        let at = self.index;
         if self.at_word(&["default"]) {
             return Err(self.not_supported());
         }
@@ -739,7 +747,7 @@ impl Parser {
         }
         let value = self.parse_operand()?;
         if !matches!(value, Expr::Literal(_) | Expr::Param(_)) {
-            return Err(self.error_at("expected a constant or parameter", &token));
+            return Err(self.error_at("expected a constant or parameter", &self.tokens[at]));
         }
         if self.at_comparison() || self.at_keyword(&["AND", "OR"]) {
             return Err(self.unsupported(NO_EXPRESSIONS));
@@ -824,13 +832,14 @@ impl Parser {
     }
 
     fn parse_setting_value(&mut self) -> Result<Literal> {
-        match self.current().kind.clone() {
+        match &self.current().kind {
             TokenKind::Ident { name, .. } => {
+                let name = name.clone();
                 self.advance();
                 Ok(Literal::Str(name))
             }
             // Such as ON.
-            TokenKind::Keyword(word) => {
+            &TokenKind::Keyword(word) => {
                 self.advance();
                 Ok(Literal::Str(word.to_ascii_lowercase()))
             }
@@ -1050,40 +1059,30 @@ impl Parser {
     }
 
     fn parse_operand(&mut self) -> Result<Expr> {
-        let token = self.current().clone();
-        match &token.kind {
-            TokenKind::Number(value) => {
-                self.advance();
-                return Ok(Expr::Literal(value.clone()));
-            }
-            TokenKind::Str(value) => {
-                self.advance();
-                return Ok(Expr::Literal(Literal::Str(value.clone())));
-            }
-            TokenKind::Boolean(value) => {
-                self.advance();
-                return Ok(Expr::Literal(Literal::Bool(*value)));
-            }
-            _ => {}
+        if let Some(literal) = self.take_literal() {
+            return Ok(Expr::Literal(literal));
         }
+        let at = self.index;
         if self.at_keyword(&["NULL"]) {
             return Err(self.not_supported());
         }
         if self.at_function() {
             return Ok(Expr::Function(self.parse_function()?));
         }
-        if matches!(token.kind, TokenKind::Ident { .. }) || self.at_keyword(NON_RESERVED_KEYWORDS) {
+        if matches!(self.current().kind, TokenKind::Ident { .. })
+            || self.at_keyword(NON_RESERVED_KEYWORDS)
+        {
             let name = self.expect_ident("a column name")?;
             if self.at_op("(") {
                 return Err(self.unsupported("functions are not supported"));
             }
             return Ok(Expr::Column(name));
         }
-        if let TokenKind::Param(number) = token.kind {
+        if let TokenKind::Param(number) = self.current().kind {
             self.advance();
-            return Ok(Expr::Param(self.param_index(number, &token)?));
+            return Ok(Expr::Param(self.param_index(number, at)?));
         }
-        if let TokenKind::Op(sign @ ("-" | "+")) = token.kind {
+        if let TokenKind::Op(sign @ ("-" | "+")) = self.current().kind {
             self.advance();
             let TokenKind::Number(value) = self.current().kind.clone() else {
                 let sign = pytext::repr_str(sign);
@@ -1113,14 +1112,15 @@ impl Parser {
         Err(self.error("expected an expression"))
     }
 
-    fn param_index(&mut self, number: Option<u32>, token: &Token) -> Result<u32> {
+    /// The index of the parameter in the token at `at`.
+    fn param_index(&mut self, number: Option<u32>, at: usize) -> Result<u32> {
         let style = if number.is_none() {
             ParamStyle::Qmark
         } else {
             ParamStyle::Numeric
         };
         if *self.param_style.get_or_insert(style) != style {
-            return Err(self.error_at("cannot mix '?' and '$n' parameters", token));
+            return Err(self.error_at("cannot mix '?' and '$n' parameters", &self.tokens[at]));
         }
         Ok(number.unwrap_or_else(|| {
             let index = self.next_qmark;
