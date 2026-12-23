@@ -7,11 +7,10 @@ use crate::core::database::{Catalog, PartEntry, PartStats, TableDef};
 use crate::core::scan::OnRead;
 use crate::error::{Code, Error, Result};
 use crate::pg::catalog::Session;
-use crate::sql::ast::Literal;
-use crate::sql::engine::{Backend, Engine, QueryResult, Rows, check_value};
+use crate::sql::engine::{Backend, Engine, QueryResult, Rows};
 use crate::sql::executor::{Guard, PartReader};
 use crate::sql::pytext;
-use crate::types::{ColumnType, Row, Value};
+use crate::types::{ColumnType, Input, Row, Value};
 
 pub(crate) struct MemoryPart {
     pub entry: PartEntry,
@@ -204,7 +203,7 @@ impl Backend for MemoryDb {
         Ok(self.catalog.add_table(name, &columns, &sort_key))
     }
 
-    fn insert(&self, table: &str, columns: &[String], rows: &[Vec<Value>]) -> Result<u64> {
+    fn insert(&self, table: &str, columns: &[String], rows: &[Input]) -> Result<u64> {
         let def = self.catalog.table(table)?;
         let position = |name: &String| columns.iter().position(|column| column == name);
         let order: Option<Vec<usize>> =
@@ -213,24 +212,16 @@ impl Backend for MemoryDb {
             let message = "Insert columns must match the Table columns without duplicates";
             return Err(Error::new(Code::SchemaInvalid, message));
         };
+        let mut part = Vec::with_capacity(rows.len());
         for row in rows {
+            let items = row.as_row().unwrap_or_default();
+            let mut values = Vec::with_capacity(order.len());
             for (&from, (_, column_type)) in order.iter().zip(&def.columns) {
-                if let Some(value) = Option::<Literal>::from(&row[from]) {
-                    check_value(&value, *column_type)?;
-                }
+                values.push(column_type.validate(&items[from])?);
             }
+            part.push(values);
         }
-        let rows = rows.iter().map(|row| {
-            let value = |(&from, (_, column_type)): (&usize, &(String, ColumnType))| match (
-                &row[from],
-                column_type,
-            ) {
-                (Value::Int(value), ColumnType::Float) => Value::Float(*value as f64),
-                (value, _) => value.clone(),
-            };
-            order.iter().zip(&def.columns).map(value).collect()
-        });
-        self.catalog.add_part(table, rows.collect());
+        self.catalog.add_part(table, part);
         Ok(0)
     }
 }

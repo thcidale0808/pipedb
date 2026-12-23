@@ -58,7 +58,11 @@ fn mixed() -> (MemoryDb, Vec<Row>) {
             })
             .collect();
         let columns = ["a", "b", "c", "d"].map(String::from);
-        db.insert("t", &columns, &part).unwrap();
+        let inputs: Vec<Input> = part
+            .iter()
+            .map(|row| Input::List(row.iter().map(Input::from).collect()))
+            .collect();
+        db.insert("t", &columns, &inputs).unwrap();
         part.sort_by(|x, y| compare_rows(&x[..2].to_vec(), &y[..2].to_vec()));
         all.extend(part);
     }

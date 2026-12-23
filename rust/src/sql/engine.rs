@@ -100,7 +100,8 @@ pub(crate) trait Backend {
         columns: &[(String, String)],
         sort_key: &[String],
     ) -> Result<u64>;
-    fn insert(&self, table: &str, columns: &[String], rows: &[Vec<Value>]) -> Result<u64>;
+    /// Insert rows, each an `Input::List`, as one Part.
+    fn insert(&self, table: &str, columns: &[String], rows: &[Input]) -> Result<u64>;
 }
 
 impl Backend for Database {
@@ -128,8 +129,8 @@ impl Backend for Database {
         Database::create_table(self, name, columns, sort_key)
     }
 
-    fn insert(&self, table: &str, columns: &[String], rows: &[Vec<Value>]) -> Result<u64> {
-        self.insert_from_statement(table, columns, rows)
+    fn insert(&self, table: &str, columns: &[String], rows: &[Input]) -> Result<u64> {
+        self.insert_inputs(table, columns, rows)
     }
 }
 
@@ -203,7 +204,7 @@ impl<B: Backend> Engine<'_, B> {
             } => {
                 VirtualTable::reject_write("CREATE TABLE", schema.as_deref(), &table, start)?;
                 self.0.create_table(&table, &columns, &sort_key)?;
-                Ok(done("CREATE TABLE", guard))
+                Ok(done("CREATE TABLE"))
             }
             Statement::Insert {
                 table,
@@ -212,10 +213,10 @@ impl<B: Backend> Engine<'_, B> {
                 schema,
             } => {
                 VirtualTable::reject_write("INSERT", schema.as_deref(), &table, start)?;
-                let rows = self.values(&table, &columns, &rows)?;
+                let rows = Self::inputs(rows)?;
                 self.0.insert(&table, &columns, &rows)?;
                 // Postgres's tag is `INSERT oid rows`, and its oid is always 0 since 12.
-                Ok(done(&format!("INSERT 0 {}", rows.len()), guard))
+                Ok(done(&format!("INSERT 0 {}", rows.len())))
             }
             Statement::Show(name) => {
                 let Some((spelling, value)) = Settings::find(&name, session) else {
@@ -230,13 +231,13 @@ impl<B: Backend> Engine<'_, B> {
                     guard,
                 ))
             }
-            Statement::Set { .. } | Statement::SetTransaction { .. } => Ok(done("SET", guard)),
-            Statement::Begin(_) => Ok(done("BEGIN", guard)),
-            Statement::Commit => Ok(done("COMMIT", guard)),
-            Statement::Rollback => Ok(done("ROLLBACK", guard)),
+            Statement::Set { .. } | Statement::SetTransaction { .. } => Ok(done("SET")),
+            Statement::Begin(_) => Ok(done("BEGIN")),
+            Statement::Commit => Ok(done("COMMIT")),
+            Statement::Rollback => Ok(done("ROLLBACK")),
             // Prepared statements belong to a Server connection, which drops them itself.
-            Statement::Deallocate(None) => Ok(done("DEALLOCATE ALL", guard)),
-            Statement::Deallocate(Some(_)) => Ok(done("DEALLOCATE", guard)),
+            Statement::Deallocate(None) => Ok(done("DEALLOCATE ALL")),
+            Statement::Deallocate(Some(_)) => Ok(done("DEALLOCATE")),
         }
     }
 
@@ -293,70 +294,23 @@ impl<B: Backend> Engine<'_, B> {
         })
     }
 
-    /// The bound values of an INSERT. An int beyond int64 has no `Value`, so for a statement
-    /// with one, the values are checked here in the order the insert would check them.
-    fn values(
-        &self,
-        table: &str,
-        columns: &[String],
-        rows: &[Vec<Expr>],
-    ) -> Result<Vec<Vec<Value>>> {
-        let mut values: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-        let mut big = false;
-        for row in rows {
-            let value = |expr: &Expr| match expr {
-                Expr::Literal(Literal::Int(value)) => Ok(Value::Int(*value)),
-                Expr::Literal(Literal::Float(value)) => Ok(Value::Float(*value)),
-                Expr::Literal(Literal::Str(value)) => Ok(Value::Str(value.clone())),
-                Expr::Literal(Literal::Bool(value)) => Ok(Value::Bool(*value)),
-                Expr::Literal(Literal::BigInt(text)) => {
-                    big = true;
-                    // Correctly rounded, as `float(int)`; infinite when it is too large.
-                    Ok(Value::Float(text.parse().unwrap_or(f64::INFINITY)))
-                }
-                _ => Err(Error::new(Code::Internal, "an INSERT value was not bound")),
-            };
-            values.push(row.iter().map(value).collect::<Result<_>>()?);
-        }
-        if big {
-            self.check_values(table, columns, rows)?;
-        }
-        Ok(values)
-    }
-
-    fn check_values(&self, table: &str, columns: &[String], rows: &[Vec<Expr>]) -> Result<()> {
-        let table = self.0.with_catalog(|catalog| catalog.table(table))?;
-        let position = |name: &String| columns.iter().position(|column| column == name);
-        let ordered: Option<Vec<_>> = table
-            .columns
-            .iter()
-            .map(|(name, column_type)| Some((position(name)?, *column_type)))
-            .collect();
-        let Some(ordered) = ordered.filter(|ordered| ordered.len() == columns.len()) else {
-            let message = "Insert columns must match the Table columns without duplicates";
-            return Err(Error::new(Code::SchemaInvalid, message));
+    /// The bound values of an INSERT, which may be ints beyond int64.
+    fn inputs(rows: Vec<Vec<Expr>>) -> Result<Vec<Input>> {
+        let input = |expr: Expr| match expr {
+            Expr::Literal(Literal::Int(value)) => Ok(Input::Int(value)),
+            Expr::Literal(Literal::BigInt(digits)) => Ok(Input::BigInt(digits)),
+            Expr::Literal(Literal::Float(value)) => Ok(Input::Float(value)),
+            Expr::Literal(Literal::Str(value)) => Ok(Input::Str(value)),
+            Expr::Literal(Literal::Bool(value)) => Ok(Input::Bool(value)),
+            _ => Err(Error::new(Code::Internal, "an INSERT value was not bound")),
         };
-        for row in rows {
-            for &(index, column_type) in &ordered {
-                if let Expr::Literal(value) = &row[index] {
-                    check_value(value, column_type)?;
-                }
-            }
-        }
-        Ok(())
+        let row = |row: Vec<Expr>| {
+            Ok(Input::List(
+                row.into_iter().map(input).collect::<Result<_>>()?,
+            ))
+        };
+        rows.into_iter().map(row).collect()
     }
-}
-
-/// Fail as `validate` does for a value from SQL text or a parameter.
-pub(crate) fn check_value(value: &Literal, column_type: ColumnType) -> Result<()> {
-    let input = match value {
-        Literal::Int(value) => Input::Int(*value),
-        Literal::BigInt(digits) => Input::BigInt(digits.clone()),
-        Literal::Float(value) => Input::Float(*value),
-        Literal::Str(value) => Input::Str(value.clone()),
-        Literal::Bool(value) => Input::Bool(*value),
-    };
-    column_type.validate(&input).map(drop)
 }
 
 /// A result with its rows already computed.
@@ -365,9 +319,10 @@ fn finished(tag: &str, columns: Columns, rows: Vec<Row>, guard: Guard) -> QueryR
     QueryResult::new(Some(tag.into()), columns, Guarded::rows(rows, guard))
 }
 
-/// The result of a statement that returns no rows.
-fn done(tag: &str, guard: Guard) -> QueryResult {
-    finished(tag, Vec::new(), Vec::new(), guard)
+/// The result of a statement that returns no rows. It stays readable after the Database closes,
+/// as the statement has already run.
+fn done(tag: &str) -> QueryResult {
+    QueryResult::new(Some(tag.into()), Vec::new(), Box::new(std::iter::empty()))
 }
 
 #[cfg(test)]
