@@ -530,6 +530,9 @@ same change in Rust.
 
 ## Development
 
+GitHub Actions runs these checks, and the Rust and parity tests on Linux and
+macOS, on every pull request.
+
 ```bash
 pytest           # run tests
 ruff check .     # lint
