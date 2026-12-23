@@ -21,7 +21,10 @@ gh attestation verify pipedb-x86_64-unknown-linux-gnu.tar.gz --repo thcidale0808
 
 ## Turning releases on
 
-The release jobs are skipped until all of this is done.
+Publishing, tagging and the release pull request are skipped until all of this
+is done. The Binaries workflow is not gated by it: it builds on pull requests
+that change it or the Cargo manifest or lock file, and a manual run attaches
+binaries to whichever existing release you name.
 
 1. **Licence and metadata.** The repository needs its `LICENSE` files, and
    `rust/Cargo.toml` needs `license`, `description` and `repository`.
@@ -31,8 +34,29 @@ The release jobs are skipped until all of this is done.
    `private = { ignore = true }`, and allow the licence if it is not listed.
 3. Publish the first version by hand, because crates.io only accepts trusted
    publishing for a crate that already exists:
-   `cargo publish --manifest-path rust/Cargo.toml`. Then tag that commit
-   `v0.1.0` and push the tag.
+
+   1. Write its changelog, and commit `rust/CHANGELOG.md` to `main` with the
+      changes from step 2:
+
+      ```bash
+      release-plz update --manifest-path rust/Cargo.toml --config rust/release-plz.toml
+      ```
+
+   2. From that commit on `main`, publish, tag and create the GitHub release:
+
+      ```bash
+      cargo publish --manifest-path rust/Cargo.toml
+      git tag v0.1.0
+      git push origin v0.1.0
+      gh release create v0.1.0 --verify-tag --title v0.1.0 --generate-notes
+      ```
+
+   3. Attach the binaries, which needs the release to exist:
+
+      ```bash
+      gh workflow run binaries.yml -f tag=v0.1.0
+      ```
+
 4. On crates.io, under the crate's Settings, add a trusted publisher:
    repository `thcidale0808/pipedb`, workflow `release.yml`, environment
    `release`.
