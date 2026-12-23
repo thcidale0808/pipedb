@@ -176,8 +176,8 @@ fn optional(value: Option<i64>) -> Value {
 
 use Value::Bool as boolean;
 
-/// The position of a user Table's OID. The Operation that created the Table identifies it, also
-/// after a restart.
+/// The OID of a user Table: the Operation that created the Table identifies it, also after a
+/// restart.
 fn table_oid(table: &TableDef) -> i64 {
     FIRST_USER_OID + table.op_id as i64
 }
