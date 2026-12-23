@@ -1,0 +1,45 @@
+"""Record what Python pipedb does, as fixtures for the Rust tests to replay without Python.
+
+After a change in behaviour, write them again with ``python -m tests.parity.golden``.
+"""
+
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import pipedb
+
+from . import test_sql as sql
+
+FIXTURES = Path(__file__).parents[2] / "rust" / "tests" / "fixtures"
+
+
+def build_sql(root):
+    requests = [
+        {"sql": statement, "params": params, "describe": describe}
+        for statement, params in [*((setup, []) for setup in sql._SETUP), *sql._PARAMETERS]
+        for describe in (True, False)
+    ]
+    with pipedb.open(root / "db") as db:
+        return [
+            {**request, "answer": json.loads(sql.masked(sql.answer(db, request)))}
+            for request in requests
+        ]
+
+
+BUILDERS = {"sql": build_sql}
+
+
+def build(name):
+    """A JSON list with one entry on each line, so that a diff stays small."""
+    with tempfile.TemporaryDirectory() as directory:
+        entries = BUILDERS[name](Path(directory).resolve())
+    return "[\n" + ",\n".join(json.dumps(e, separators=(",", ":")) for e in entries) + "\n]\n"
+
+
+if __name__ == "__main__":
+    FIXTURES.mkdir(exist_ok=True)
+    for name in sys.argv[1:] or BUILDERS:
+        (FIXTURES / f"{name}.json").write_text(build(name), encoding="utf-8")
+        print(name, (FIXTURES / f"{name}.json").stat().st_size)
