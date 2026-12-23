@@ -162,4 +162,77 @@ mod tests {
         let again = part.write(&["key".into()], vec![]).unwrap_err();
         assert!(again.message.starts_with("[Errno 17] File exists"));
     }
+
+    fn part(path: PathBuf) -> Part {
+        Part::new(path, &schema(&[("key", "int"), ("label", "str")])).unwrap()
+    }
+
+    #[test]
+    fn an_empty_part_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = part(dir.path().join("p"));
+        assert_eq!(part.write(&["key".into()], vec![]).unwrap(), None);
+        assert!(part.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_bad_sort_key_or_row_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p");
+        for sort_key in [&[][..], &["unknown"], &["key", "key"]] {
+            let sort_key: Vec<String> = sort_key.iter().map(|&name| name.into()).collect();
+            let error = part(path.clone()).write(&sort_key, vec![]).unwrap_err();
+            assert_eq!(error.code, crate::error::Code::SchemaInvalid);
+        }
+        let narrow = vec![vec![Value::Int(1)]];
+        let error = part(path.clone())
+            .write(&["key".into()], narrow)
+            .unwrap_err();
+        assert_eq!(error.code, crate::error::Code::ValueInvalid);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_failed_write_keeps_its_files_and_cannot_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p");
+        let failing = part(path.clone()).with_hooks(Hooks::new(|step| match step {
+            Step::ColumnWritten(_) => Err(Error::internal("interrupted")),
+            _ => Ok(()),
+        }));
+        failing
+            .write(&["key".into()], vec![row(1, "x")])
+            .unwrap_err();
+        assert!(path.join("key.col").is_file());
+        part(path)
+            .write(&["key".into()], vec![row(1, "x")])
+            .unwrap_err();
+    }
+
+    #[test]
+    fn inconsistent_columns_are_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let ids = Part::new(dir.path(), &schema(&[("id", "int")])).unwrap();
+        ColumnFile(&dir.path().join("id.col"))
+            .write(ColumnType::Int, [&Value::Int(1)])
+            .unwrap();
+        ids.read().unwrap();
+        let both = Part::new(dir.path(), &schema(&[("id", "int"), ("value", "str")])).unwrap();
+        let value = dir.path().join("value.col");
+        let corrupt = || {
+            assert_eq!(
+                both.read().unwrap_err().code,
+                crate::error::Code::DataCorrupt
+            )
+        };
+        corrupt(); // missing
+        ColumnFile(&value)
+            .write(ColumnType::Bool, [&Value::Bool(true)])
+            .unwrap();
+        corrupt(); // another type
+        ColumnFile(&value)
+            .write(ColumnType::Str, std::iter::empty::<&Value>())
+            .unwrap();
+        corrupt(); // another number of rows
+    }
 }
