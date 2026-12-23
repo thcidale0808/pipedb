@@ -3,6 +3,8 @@ name = "pipedb"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+# Remove once the project has a licence; see docs/releasing.md.
+publish = false
 
 [dependencies]
 ctrlc = "3"

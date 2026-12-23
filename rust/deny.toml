@@ -1,0 +1,25 @@
+# cargo-deny: https://embarkstudios.github.io/cargo-deny/
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+# Permissive licences only. Add one when a new dependency needs it.
+allow = ["MIT", "Apache-2.0", "Zlib"]
+# pipedb has no licence yet. Remove this together with `publish = false` in Cargo.toml.
+private = { ignore = true }
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
