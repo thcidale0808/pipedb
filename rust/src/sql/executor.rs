@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use crate::core::database::{PartEntry, TableDef};
+use crate::core::hooks::Hooks;
 use crate::core::scan::{OnRead, SnapshotScan};
 use crate::error::{Code, Error, Result};
 use crate::sql::ast::{CompareOp, Datum, Expr, Literal, OrderItem};
@@ -29,8 +30,8 @@ pub(crate) trait PartReader {
     ) -> Result<Rows>;
 }
 
-/// The Parts in a data directory.
-pub(crate) struct DiskParts(pub PathBuf);
+/// The Parts in a data directory, read with the hooks of its Database.
+pub(crate) struct DiskParts(pub PathBuf, pub Hooks);
 
 impl PartReader for DiskParts {
     fn read(
@@ -41,7 +42,7 @@ impl PartReader for DiskParts {
         on_read: Option<OnRead>,
     ) -> Result<Rows> {
         let scan = SnapshotScan::new(&self.0, table, parts, Some(columns), on_read)?;
-        Ok(Box::new(scan))
+        Ok(Box::new(scan.with_hooks(self.1.clone())))
     }
 }
 

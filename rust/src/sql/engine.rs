@@ -12,7 +12,7 @@ use crate::sql::executor::{DiskParts, Executor, Guard, Guarded, PartReader};
 use crate::sql::explain::{self, Explainer};
 use crate::sql::parser::Parser;
 use crate::sql::planner::Planner;
-use crate::types::{ColumnType, Row, Value};
+use crate::types::{ColumnType, Input, Row, Value};
 
 pub type Columns = Vec<(String, ColumnType)>;
 pub type Rows = Box<dyn Iterator<Item = Result<Row>> + Send>;
@@ -116,7 +116,7 @@ impl Backend for Database {
     }
 
     fn reader(&self) -> DiskParts {
-        DiskParts(Path::to_path_buf(self.data_dir()))
+        DiskParts(Path::to_path_buf(self.data_dir()), self.hooks())
     }
 
     fn create_table(
@@ -347,34 +347,16 @@ impl<B: Backend> Engine<'_, B> {
     }
 }
 
-/// Fail as `core.types.validate` would for a value from SQL text or a parameter.
+/// Fail as `validate` does for a value from SQL text or a parameter.
 pub(crate) fn check_value(value: &Literal, column_type: ColumnType) -> Result<()> {
-    let invalid = |message: String| Err(Error::new(Code::ValueInvalid, message));
-    let finite = |number: f64, message: &str| {
-        if number.is_finite() {
-            Ok(())
-        } else {
-            invalid(message.into())
-        }
+    let input = match value {
+        Literal::Int(value) => Input::Int(*value),
+        Literal::BigInt(digits) => Input::BigInt(digits.clone()),
+        Literal::Float(value) => Input::Float(*value),
+        Literal::Str(value) => Input::Str(value.clone()),
+        Literal::Bool(value) => Input::Bool(*value),
     };
-    match (column_type, value) {
-        (ColumnType::Int, Literal::Int(_))
-        | (ColumnType::Str, Literal::Str(_))
-        | (ColumnType::Bool, Literal::Bool(_))
-        | (ColumnType::Float, Literal::Int(_)) => Ok(()),
-        (ColumnType::Int, Literal::BigInt(_)) => {
-            invalid("Integer is outside the int64 range".into())
-        }
-        (ColumnType::Float, Literal::BigInt(text)) => {
-            let number = text.parse().unwrap_or(f64::INFINITY);
-            finite(number, "Number is outside the float64 range")
-        }
-        (ColumnType::Float, Literal::Float(number)) => finite(*number, "Float must be finite"),
-        _ => {
-            let got = value.column_type().name();
-            invalid(format!("Expected {}, got {got}", column_type.name()))
-        }
-    }
+    column_type.validate(&input).map(drop)
 }
 
 /// A result with its rows already computed.
