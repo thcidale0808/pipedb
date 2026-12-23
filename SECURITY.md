@@ -15,6 +15,14 @@ maintainer will arrange one.
 ## What pipedb does not protect against
 
 The Server has no authentication and no TLS. It listens only on `127.0.0.1`,
-and anyone who can connect from that machine can read every Table and insert
-into it. Do not forward its port to a network you do not trust. These are
-limits of the design, not vulnerabilities.
+so any program or user on the same machine can connect, under any user name.
+Whoever connects can:
+
+- list every Table and its columns, and read every row;
+- create Tables and insert rows, which stay: the SQL has no `DELETE` or `DROP`;
+- use up disk space, memory and CPU time, and take all 100 connections, so that
+  others cannot connect;
+- see file paths of the data directory in some error messages.
+
+Do not forward or proxy its port to a network or a user you do not trust. These
+are limits of the design, not vulnerabilities.
