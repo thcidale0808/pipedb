@@ -1,11 +1,21 @@
+"""The wire server's tests.
+
+Those that only need the wire run against the Python Server and, once it is built
+(``cargo build --manifest-path rust/Cargo.toml``), against the Rust ``pipedb serve``.
+``python_only`` marks the ones that reach into the server's process.
+"""
+
+import functools
 import os
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from struct import pack
 
 import pytest
@@ -56,6 +66,17 @@ from pipedb.pg.server import SQLSTATES, Server, TextFormat
 CREATE = "CREATE TABLE t (a BIGINT, b TEXT, c DOUBLE PRECISION, d BOOLEAN) ORDER BY (a)"
 INSERT = "INSERT INTO t (a, b, c, d) VALUES (2, 'é', 2.0, FALSE), (1, '', 0.5, TRUE)"
 STARTUP = StartupMessage((("user", "ada"), ("database", "db")))
+
+RUST_BINARY = Path(
+    os.environ.get(
+        "PIPEDB_RUST_BINARY", Path(__file__).parents[1] / "rust" / "target" / "debug" / "pipedb"
+    )
+)
+COMMANDS = {"python": [sys.executable, "-m", "pipedb"], "rust": [str(RUST_BINARY)]}
+IMPLEMENTATIONS = tuple(COMMANDS)
+
+python_only = pytest.mark.python_only
+needs_compat = pytest.mark.needs_compat
 
 
 class Client:
@@ -125,10 +146,119 @@ def running(server):
             thread.join()
 
 
+class ServerProcess:
+    """A ``serve`` command of either implementation, listening on a free port."""
+
+    def __init__(self, implementation, data_dir, *flags):
+        self._errors = tempfile.TemporaryFile()
+        command = [*COMMANDS[implementation], "serve", str(data_dir), "--port", "0", *flags]
+        self.process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=self._errors,
+            text=True,
+            env={**os.environ, "PYTHONUNBUFFERED": "1"},
+        )
+        self.banner = self.process.stdout.readline()
+        if not self.banner:
+            self.process.wait()
+            raise RuntimeError(f"serve did not start: {self.errors()}")
+        port = int(self.banner.split("127.0.0.1:")[1].split()[0])
+        self.server_address = ("127.0.0.1", port)
+
+    def errors(self):
+        """Return what the server has written to stderr."""
+        # pread leaves the offset alone, which the server shares and writes at.
+        file = self._errors.fileno()
+        return os.pread(file, os.fstat(file).st_size, 0).decode()
+
+    def interrupt(self):
+        """Stop the server as Ctrl-C does, and return its exit status."""
+        self.process.send_signal(signal.SIGINT)
+        return self.process.wait(timeout=20)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        if self.process.poll() is None:
+            self.interrupt()
+        self.process.stdout.close()
+        self._errors.close()
+
+
+@functools.cache
+def rust_unavailable():
+    """Return why the Rust server cannot answer a query yet, or None if it can.
+
+    Only a missing binary or an unported layer counts; other failures are left to the tests.
+    """
+    if not RUST_BINARY.is_file():
+        return f"Rust binary not built: {RUST_BINARY}"
+    with tempfile.TemporaryDirectory() as data_dir:
+        process = subprocess.Popen(
+            [str(RUST_BINARY), "serve", data_dir, "--port", "0"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            if banner := process.stdout.readline():
+                client = Client(int(banner.split("127.0.0.1:")[1].split()[0]))
+                client.start()
+                client.query("SELECT current_user")
+                client.socket.close()
+        except (AssertionError, OSError):
+            pass
+        finally:
+            process.kill()
+            errors = process.communicate()[1]
+    unported = ("not yet implemented", "not ported yet")
+    if any(text in errors for text in unported):
+        return "the Rust storage or SQL layer is not ported yet"
+    return None
+
+
+@functools.cache
+def rust_has_compat():
+    """Return False while ``pg/compat.rs`` still passes every query to the engine."""
+    with tempfile.TemporaryDirectory() as data_dir, ServerProcess("rust", data_dir) as server:
+        client = Client(server.server_address[1])
+        client.start()
+        [first, *_] = client.query("SELECT 'a'::regclass FROM pg_catalog.pg_index")
+        client.socket.close()
+    return not isinstance(first, ErrorResponse)
+
+
+def skip_unless_rust_has_compat():
+    if not rust_has_compat():
+        pytest.skip("pg/compat.rs is not ported yet")
+
+
+def skip_unless_rust_can_serve():
+    if reason := rust_unavailable():
+        pytest.skip(reason)
+
+
+@pytest.fixture(params=IMPLEMENTATIONS)
+def implementation(request):
+    """Which server a test that only needs the wire runs against."""
+    if request.param == "rust" and (marker := request.node.get_closest_marker("python_only")):
+        pytest.skip(f"not run against Rust: {marker.args[0]}")
+    return request.param
+
+
 @pytest.fixture
-def server(db):
-    with running(Server(db, port=0)) as server:
-        yield server
+def server(implementation, request):
+    if implementation == "rust":
+        skip_unless_rust_can_serve()
+        if request.node.get_closest_marker("needs_compat"):
+            skip_unless_rust_has_compat()
+        with ServerProcess("rust", request.getfixturevalue("data_dir")) as server:
+            yield server
+    else:
+        with running(Server(request.getfixturevalue("db"), port=0)) as server:
+            yield server
 
 
 @pytest.fixture
@@ -145,6 +275,12 @@ def connect(server):
     yield connect
     for client in clients:
         client.socket.close()
+
+
+def assert_quiet(server):
+    """Check a server process's stderr; capfd checks a Server in this process."""
+    if isinstance(server, ServerProcess):
+        assert server.errors() == ""
 
 
 def assert_fatal(client, sqlstate):
@@ -302,10 +438,11 @@ def test_select_without_rows_still_describes_its_columns(connect):
     assert complete == CommandComplete("SELECT 0")
 
 
-def test_result_larger_than_the_send_buffer(connect, db):
+def test_result_larger_than_the_send_buffer(connect):
     client = connect()
     client.query(CREATE)
-    db.insert_from_statement("t", "abcd", [(n, "x" * 100, 0.5, True) for n in range(5000)])
+    rows = ", ".join(f"({n}, '{'x' * 100}', 0.5, TRUE)" for n in range(5000))
+    client.query(f"INSERT INTO t (a, b, c, d) VALUES {rows}")
 
     _, *rows, complete = client.query("SELECT a FROM t")
     assert [int(row.values[0]) for row in rows] == list(range(5000))
@@ -347,7 +484,7 @@ def test_several_statements_in_one_query(loaded):
         ("SELECT a FROM missing", "42P01", None),
     ],
 )
-def test_error_skips_the_remaining_statements(connect, db, bad, sqlstate, position):
+def test_error_skips_the_remaining_statements(connect, bad, sqlstate, position):
     client = connect()
     client.query(CREATE)
     before = f"{INSERT}; "
@@ -358,11 +495,11 @@ def test_error_skips_the_remaining_statements(connect, db, bad, sqlstate, positi
     assert error.sqlstate == sqlstate
     expected = None if position is None else str(len(before) + position)
     assert dict(error.fields).get("P") == expected
-    assert len(list(db.scan("t"))) == 2
+    assert numbers(client.query("SELECT a FROM t")) == [1, 2]
     assert only_error(client.query("SELECT a FROM u")).sqlstate == "42P01"
 
 
-def test_semicolons_in_strings_and_comments_do_not_split(connect, db):
+def test_semicolons_in_strings_and_comments_do_not_split(connect):
     client = connect()
     client.query(CREATE)
 
@@ -370,9 +507,10 @@ def test_semicolons_in_strings_and_comments_do_not_split(connect, db):
         "INSERT INTO t (a, b, c, d) /* ; /* ; */ ; */ VALUES -- ; '\n"
         " (1, 'x;''; y', 0.5, TRUE); COMMIT"
     ) == [CommandComplete("INSERT 0 1"), CommandComplete("COMMIT")]
-    assert [row[1] for row in db.execute("SELECT * FROM t")] == ["x;'; y"]
+    assert client.query("SELECT b FROM t")[1:-1] == [DataRow((b"x;'; y",))]
 
 
+@needs_compat
 def test_catalog_query_beyond_the_engine_among_several_statements(connect):
     sql = "SELECT 'a;b'::regclass FROM pg_catalog.pg_class c; COMMIT"
     description, *complete = connect().query(sql)
@@ -428,6 +566,7 @@ def test_error_position_counts_from_the_start_of_the_query(connect):
     assert (error.sqlstate, dict(error.fields)["P"]) == ("0A000", "9")
 
 
+@python_only("closes the Database in process")
 def test_closing_the_database_ends_the_connection_at_its_next_query(connect, db):
     client = connect()
     client.query(CREATE)
@@ -445,7 +584,7 @@ def test_every_pipedb_code_has_a_sqlstate():
     assert codes | {"PROTOCOL_VIOLATION"} == set(SQLSTATES)
 
 
-def test_error_while_reading_rows_follows_the_rows_already_sent(connect, db, data_dir):
+def test_error_while_reading_rows_follows_the_rows_already_sent(connect, data_dir):
     client = connect()
     client.query(CREATE)
     client.query(INSERT)
@@ -459,6 +598,7 @@ def test_error_while_reading_rows_follows_the_rows_already_sent(connect, db, dat
     assert client.query("COMMIT") == [CommandComplete("COMMIT")]
 
 
+@python_only("makes the Database raise in process")
 @pytest.mark.parametrize("exception", [OSError, ValueError, ConnectionError])
 def test_unexpected_exception_is_logged_and_hidden(connect, db, monkeypatch, caplog, exception):
     def fail(sql, **options):
@@ -607,6 +747,7 @@ def test_catalog_queries(loaded, sql, params, oids, rows):
         assert loaded.query(sql) == [columns, *data, complete]
 
 
+@python_only("watches column reads in process")
 def test_explain_takes_parameters_and_runs_only_at_execute(loaded, monkeypatch):
     reads = []
     read_column = scan.read_column
@@ -650,12 +791,12 @@ def test_describe_statement_without_rows(loaded, sql, oids):
     assert (params, columns) == (ParameterDescription(oids), NoData())
 
 
-def test_parse_and_describe_run_nothing(loaded, db):
+def test_parse_and_describe_run_nothing(loaded):
     insert = "INSERT INTO t (a, b, c, d) VALUES (9, 'x', 1, TRUE)"
     loaded.batch(Parse("", insert), Bind("", ""), Describe("P"))
     loaded.batch(Parse("", CREATE.replace("TABLE t", "TABLE u")), Describe("S"))
 
-    assert len(list(db.scan("t"))) == 5
+    assert numbers(loaded.query("SELECT a FROM t")) == [0, 1, 2, 3, 4]
     assert only_error(loaded.query("SELECT a FROM u")).sqlstate == "42P01"
 
 
@@ -742,19 +883,19 @@ def test_portals_end_at_sync_unless_in_a_block(loaded):
     assert only_error(loaded.batch(Execute("p", 1))).sqlstate == "34000"
 
 
-def test_a_portal_never_inserts_twice(loaded, db):
+def test_a_portal_never_inserts_twice(loaded):
     sql = "INSERT INTO t (a, b, c, d) VALUES (9, 'x', 1, TRUE)"
     *_, complete, error = loaded.batch(Parse("", sql), Bind("", ""), Execute(), Execute())
 
     assert (complete, error.sqlstate) == (CommandComplete("INSERT 0 1"), "55000")
-    assert len(list(db.scan("t"))) == 6
+    assert numbers(loaded.query("SELECT a FROM t")) == [0, 1, 2, 3, 4, 9]
 
 
 def test_empty_statement(connect):
     assert connect().run(" ; ") == [ParseComplete(), BindComplete(), EmptyQueryResponse()]
 
 
-def test_error_mid_batch_skips_to_sync_and_sends_one_ready(loaded, db):
+def test_error_mid_batch_skips_to_sync_and_sends_one_ready(loaded):
     insert = "INSERT INTO t (a, b, c, d) VALUES (9, 'x', 1, TRUE)"
     loaded.send(
         Parse("", "SELECT a FROM t WHERE a = $1"),
@@ -773,7 +914,7 @@ def test_error_mid_batch_skips_to_sync_and_sends_one_ready(loaded, db):
     assert (parsed, error.sqlstate) == (ParseComplete(), "22P02")
     # The next reply is the COMMIT's, so the failed batch sent exactly one ReadyForQuery.
     assert loaded.until_ready() == [CommandComplete("COMMIT")]
-    assert len(list(db.scan("t"))) == 5
+    assert numbers(loaded.query("SELECT a FROM t")) == [0, 1, 2, 3, 4]
 
 
 def test_error_is_sent_before_sync(loaded):
@@ -884,9 +1025,10 @@ def test_text_format_decode_rejects_bad_values(data, oid, error):
         TextFormat.decode(data, oid)
 
 
-def test_numeric_parameter_is_exact_for_large_integers(loaded, db):
+def test_numeric_parameter_is_exact_for_large_integers(loaded):
     big = 2**53
-    db.insert_from_statement("t", "abcd", [(big, "even", 1, True), (big + 1, "odd", 1, True)])
+    rows = f"({big}, 'even', 1, TRUE), ({big + 1}, 'odd', 1, TRUE)"
+    loaded.query(f"INSERT INTO t (a, b, c, d) VALUES {rows}")
     replies = loaded.run("SELECT b FROM t WHERE a = $1", str(big + 1).encode(), types=(1700,))
     assert replies[2:] == [DataRow((b"odd",)), CommandComplete("SELECT 1")]
 
@@ -927,6 +1069,7 @@ def test_deallocate_drops_prepared_statements(loaded, extended):
     assert only_error(loaded.batch(Describe("S", "three"))).sqlstate == "26000"
 
 
+@python_only("makes decoding raise in process")
 def test_unexpected_exception_logs_the_sql_of_its_own_statement(loaded, monkeypatch, caplog):
     def fail(data, oid):
         raise OSError("secret detail")
@@ -954,6 +1097,7 @@ def test_extended_set_refuses_other_client_encodings(connect):
     assert client.run("SET client_encoding TO 'UTF8'")[-1] == CommandComplete("SET")
 
 
+@python_only("closes the Database in process")
 @pytest.mark.parametrize("step", [Parse("", "COMMIT"), Execute("")])
 def test_closing_the_database_ends_the_connection_in_a_batch(loaded, db, step):
     loaded.run("BEGIN")
@@ -976,7 +1120,7 @@ def test_broken_framing_is_fatal(connect):
     assert_fatal(client, "08P01")
 
 
-def test_terminate_and_disconnects_leave_the_server_running(connect, capfd):
+def test_terminate_and_disconnects_leave_the_server_running(connect, server, capfd):
     polite = connect()
     polite.send(Terminate())
     assert polite.receive() is None
@@ -987,6 +1131,7 @@ def test_terminate_and_disconnects_leave_the_server_running(connect, capfd):
 
     assert connect().query("COMMIT") == [CommandComplete("COMMIT")]
     assert capfd.readouterr().err == ""
+    assert_quiet(server)
 
 
 def test_client_that_resets_the_connection_at_once_is_ignored(connect, server, capfd):
@@ -997,8 +1142,10 @@ def test_client_that_resets_the_connection_at_once_is_ignored(connect, server, c
 
     assert connect().query("COMMIT") == [CommandComplete("COMMIT")]
     assert capfd.readouterr().err == ""
+    assert_quiet(server)
 
 
+@python_only("shortens the startup timeout in process")
 def test_client_that_never_starts_is_disconnected(connect, monkeypatch, capfd):
     monkeypatch.setattr(server_module, "_STARTUP_TIMEOUT", 0.05)
     assert connect(start=False).receive() is None
@@ -1122,8 +1269,11 @@ def test_text_format(value, text):
     assert TextFormat.encode(value) == text
 
 
-def test_serve_command(data_dir):
-    command = [sys.executable, "-m", "pipedb", "serve", str(data_dir), "--port", "0"]
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+def test_serve_command(data_dir, implementation):
+    if implementation == "rust":
+        skip_unless_rust_can_serve()
+    command = [*COMMANDS[implementation], "serve", str(data_dir), "--port", "0"]
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
     with subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env
@@ -1151,9 +1301,13 @@ def test_serve_command(data_dir):
 
 
 @pytest.mark.parametrize("arguments", [[], ["serve"], ["serve", "d", "--port", "70000"]])
-def test_bad_command_line(arguments):
+@pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
+def test_bad_command_line(implementation, arguments):
+    if implementation == "rust":
+        if not RUST_BINARY.is_file():
+            pytest.skip(f"Rust binary not built: {RUST_BINARY}")
     result = subprocess.run(
-        [sys.executable, "-m", "pipedb", *arguments], capture_output=True, text=True, check=False
+        [*COMMANDS[implementation], *arguments], capture_output=True, text=True, check=False
     )
     assert result.returncode == 2
     assert "usage:" in result.stderr
@@ -1207,6 +1361,7 @@ def test_binary_results(connect):
     assert row == DataRow((pack("!q", 1), b"", b"0.5", b"t"))
 
 
+@python_only("reads the in-process log")
 def test_catalog_queries_beyond_the_engine(loaded, caplog):
     """Both protocols answer a known query and an unknown one, even if they do not tokenize."""
     known = (
@@ -1232,6 +1387,7 @@ def test_null_is_sent_as_null_in_both_formats(connect):
     assert DataRow((None,)) in binary
 
 
+@needs_compat
 def test_catalog_rules_use_the_names_of_the_connection(connect):
     """DBeaver looks for the database it connected to, whatever its name."""
     client = connect()  # as user "ada" to database "db"
@@ -1251,6 +1407,7 @@ def test_catalog_rules_use_the_names_of_the_connection(connect):
     assert roles[1].values[2] == b"ada"
 
 
+@needs_compat
 def test_bad_parameters_of_catalog_queries_are_the_clients_error(loaded):
     parse = Parse("", "SELECT a FROM pg_enum WHERE x = $5000000000")
     assert only_error(loaded.batch(parse)).sqlstate == "42601"
@@ -1259,6 +1416,7 @@ def test_bad_parameters_of_catalog_queries_are_the_clients_error(loaded):
     assert loaded.run(settings, b"1", types=(INT8_OID,))[-1].sqlstate == "22000"
 
 
+@python_only("reads the in-process log")
 def test_debug_log_has_every_run_of_a_statement(loaded, caplog):
     caplog.set_level("DEBUG", "pipedb.pg")
     sql = "SELECT a FROM t"

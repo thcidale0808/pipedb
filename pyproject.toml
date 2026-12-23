@@ -18,6 +18,10 @@ packages = ["src/pipedb"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "python_only(reason): does not run against the Rust server",
+    "needs_compat: needs pg/compat.rs on the Rust server",
+]
 
 [tool.ruff]
 line-length = 100

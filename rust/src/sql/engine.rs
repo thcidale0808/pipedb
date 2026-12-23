@@ -7,7 +7,7 @@ use crate::core::database::{Catalog, Database};
 use crate::error::{Code, Error, Result};
 use crate::pg::catalog::{Session, Settings, VirtualTable};
 use crate::sql::ast::{Expr, Literal, Select, Statement};
-use crate::sql::binding::{Binder, ParamTypes};
+use crate::sql::binding::{Binder, ParamTypes, beyond_int64};
 use crate::sql::executor::{DiskParts, Executor, Guard, Guarded, PartReader};
 use crate::sql::explain::{self, Explainer};
 use crate::sql::parser::Parser;
@@ -213,7 +213,13 @@ impl<B: Backend> Engine<'_, B> {
                 schema,
             } => {
                 VirtualTable::reject_write("INSERT", schema.as_deref(), &table, start)?;
-                let rows = Self::inputs(rows)?;
+                // Without the Table, the INSERT itself reports what is wrong.
+                let types = self
+                    .0
+                    .with_catalog(|catalog| catalog.table(&table))
+                    .map(|def| Self::column_types(&def.columns, &columns))
+                    .unwrap_or_default();
+                let rows = Self::inputs(rows, &types)?;
                 self.0.insert(&table, &columns, &rows)?;
                 // Postgres's tag is `INSERT oid rows`, and its oid is always 0 since 12.
                 Ok(done(&format!("INSERT 0 {}", rows.len())))
@@ -294,9 +300,24 @@ impl<B: Backend> Engine<'_, B> {
         })
     }
 
+    /// The type of each column that an INSERT names, or of all of them if it names none.
+    fn column_types(table: &[(String, ColumnType)], named: &[String]) -> Vec<Option<ColumnType>> {
+        let find = |name: &str| table.iter().find(|(column, _)| column == name).map(|c| c.1);
+        if named.is_empty() {
+            return table.iter().map(|(_, ty)| Some(*ty)).collect();
+        }
+        named.iter().map(|name| find(name)).collect()
+    }
+
     /// The bound values of an INSERT, which may be ints beyond int64.
-    fn inputs(rows: Vec<Vec<Expr>>) -> Result<Vec<Input>> {
-        let input = |expr: Expr| match expr {
+    fn inputs(rows: Vec<Vec<Expr>>, types: &[Option<ColumnType>]) -> Result<Vec<Input>> {
+        let input = |(index, expr): (usize, Expr)| match expr {
+            // Python makes a whole float an int where the column needs one.
+            Expr::Literal(Literal::Float(value))
+                if types.get(index) == Some(&Some(ColumnType::Int)) =>
+            {
+                Ok(beyond_int64(value).map_or(Input::Float(value), Input::BigInt))
+            }
             Expr::Literal(Literal::Int(value)) => Ok(Input::Int(value)),
             Expr::Literal(Literal::BigInt(digits)) => Ok(Input::BigInt(digits)),
             Expr::Literal(Literal::Float(value)) => Ok(Input::Float(value)),
@@ -306,7 +327,10 @@ impl<B: Backend> Engine<'_, B> {
         };
         let row = |row: Vec<Expr>| {
             Ok(Input::List(
-                row.into_iter().map(input).collect::<Result<_>>()?,
+                row.into_iter()
+                    .enumerate()
+                    .map(input)
+                    .collect::<Result<_>>()?,
             ))
         };
         rows.into_iter().map(row).collect()
