@@ -11,8 +11,6 @@ import subprocess
 from pathlib import Path
 from types import ModuleType
 
-import pytest
-
 import pipedb
 from pipedb.errors import PipeDBError
 
@@ -125,6 +123,10 @@ _VIRTUAL = [
         "pg_catalog.pg_class",
         "pg_attribute",
         "pg_type",
+        "pg_catalog.pg_namespace",
+        "pg_catalog.pg_database",
+        "pg_catalog.pg_attribute",
+        "pg_catalog.pg_type",
         "information_schema.tables",
         "information_schema.columns",
         "tables",
@@ -271,8 +273,6 @@ def run_rust(binary: Path, data_dir: Path, sent: list[dict]) -> list[dict]:
     done = subprocess.run(
         [binary, "sql", data_dir], input=lines.encode(), capture_output=True, timeout=120
     )
-    if b"not yet implemented: task 1" in done.stderr:
-        pytest.skip("Rust storage is not ported yet")
     assert done.returncode == 0, done.stderr.decode()
     # Not splitlines(), which also splits at U+2028 inside a string.
     return [json.loads(line) for line in done.stdout.decode().split("\n") if line]
