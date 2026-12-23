@@ -23,9 +23,10 @@ gh attestation verify pipedb-x86_64-unknown-linux-gnu.tar.gz --repo thcidale0808
 
 The release jobs are skipped until all of this is done.
 
-1. **Choose a licence.** Add the `LICENSE` file or files and set `license` in
-   `rust/Cargo.toml` and `pyproject.toml`. Nothing may be published before
-   this.
+1. **Licence and metadata.** The repository needs its `LICENSE` files, and
+   `rust/Cargo.toml` needs `license`, `description` and `repository`.
+   crates.io rejects a crate without the first two, and nothing should be
+   published before there is a licence.
 2. In `rust/Cargo.toml`, remove `publish = false`. In `rust/deny.toml`, remove
    `private = { ignore = true }`, and allow the licence if it is not listed.
 3. Publish the first version by hand, because crates.io only accepts trusted
