@@ -1,0 +1,92 @@
+name: Binaries
+
+on:
+  # Attach binaries to a release.
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  # Attach them again by hand, if the release run failed.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, such as v0.2.0
+        required: true
+        type: string
+  # Only build them, to catch a change that breaks the build before a release needs it.
+  pull_request:
+    paths:
+      - .github/workflows/binaries.yml
+      - rust/Cargo.toml
+      - rust/Cargo.lock
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest Ubuntu runner, so that the binary needs only an old glibc.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+        env:
+          TARGET: ${{ matrix.target }}
+      # Archives and checksums only; the upload job holds the write permissions.
+      - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1.30.2
+        with:
+          bin: pipedb
+          archive: pipedb-$target
+          target: ${{ matrix.target }}
+          manifest-path: rust/Cargo.toml
+          locked: true
+          checksum: sha256
+          dry-run: true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            pipedb-${{ matrix.target }}.tar.gz
+            pipedb-${{ matrix.target }}.sha256
+          if-no-files-found: error
+
+  upload:
+    name: Attest and upload
+    if: inputs.tag != ''
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}

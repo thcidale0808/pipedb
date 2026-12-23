@@ -1,0 +1,83 @@
+name: Release
+
+# Off until the repository variable RELEASE_ENABLED is "true". See docs/releasing.md.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  # Publishes a version that is not on crates.io yet, and tags it.
+  release:
+    name: Publish to crates.io
+    if: vars.RELEASE_ENABLED == 'true' && github.repository == 'thcidale0808/pipedb'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write # crates.io trusted publishing, so no registry token is stored
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - id: release-plz
+        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release
+          manifest_path: rust/Cargo.toml
+          config: rust/release-plz.toml
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - id: tag
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: echo "tag=$(jq -r '.[0].tag // empty' <<<"$RELEASES")" >> "$GITHUB_OUTPUT"
+
+  # Opens or updates the pull request with the next version and its changelog.
+  release-pr:
+    name: Release pull request
+    if: vars.RELEASE_ENABLED == 'true' && github.repository == 'thcidale0808/pipedb'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-pr
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
+        with:
+          command: release-pr
+          manifest_path: rust/Cargo.toml
+          config: rust/release-plz.toml
+        env:
+          # A pull request opened with GITHUB_TOKEN does not start CI.
+          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
+
+  # Called here rather than triggered by the tag: a tag pushed with GITHUB_TOKEN starts nothing.
+  binaries:
+    name: Binaries
+    needs: release
+    if: needs.release.outputs.tag != ''
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    # "$/" says the same, but actionlint does not know it yet.
+    uses: ./.github/workflows/binaries.yml # zizmor: ignore[self-repository]
+    with:
+      tag: ${{ needs.release.outputs.tag }}

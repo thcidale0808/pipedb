@@ -1,5 +1,10 @@
 [package]
 name = "pipedb"
+description = "A small column-oriented database that Postgres clients can connect to"
+repository = "https://github.com/thcidale0808/pipedb"
+readme = "../README.md"
+keywords = ["database", "columnar", "sql", "postgres"]
+categories = ["database-implementations"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
