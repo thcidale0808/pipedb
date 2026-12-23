@@ -4,6 +4,7 @@ The comparison is skipped until the Rust binary is built and can serve.
 """
 
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -79,7 +80,8 @@ def serving(command, data_dir):
         line = process.stdout.readline()
         if not line:
             process.wait(10)
-            if "not yet implemented: task" in log.read_text():
+            stubbed = "not yet implemented: task" in log.read_text()
+            if stubbed and not os.environ.get("PIPEDB_PARITY_STRICT"):
                 pytest.skip("the Rust binary cannot serve yet")
             pytest.fail(f"serve did not start: {log.read_text()}")
         server = Server(process, int(line.split(":")[-1].split()[0]), log)
@@ -141,11 +143,17 @@ def test_every_query_gets_the_same_bytes(servers):
 
 
 def test_unknown_catalog_query_is_logged(servers):
+    sql = f"{UNKNOWN} WHERE oid = 1"
+    warning = "No answer for a catalog query, returning no rows"
     for server in servers:
-        replies = server.send(Query(UNKNOWN))
+        before = len(server.log.read_text())
+        replies = server.send(Query(sql))
         assert not [reply for reply in replies if reply[:1] in (b"D", b"E")]
         for _ in range(100):
-            if UNKNOWN in (log := server.log.read_text()):
+            logged = server.log.read_text()[before:]
+            if sql in logged:
                 break
             time.sleep(0.01)
-        assert "No answer for a catalog query, returning no rows" in log
+        assert any(warning in line and line.endswith(f": {sql}") for line in logged.splitlines()), (
+            logged
+        )

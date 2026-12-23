@@ -514,7 +514,8 @@ rust/target/release/pipedb demo
 
 To test it, run its own tests, and then the ones that compare it with the
 Python version. Those use the debug build, or the binary that
-`PIPEDB_RUST_BINARY` names, and are skipped if there is none:
+`PIPEDB_RUST_BINARY` names, and are skipped if there is none. Set `PIPEDB_PARITY_STRICT=1` to fail,
+not skip, when the server cannot start:
 
 ```bash
 cargo test --manifest-path rust/Cargo.toml
