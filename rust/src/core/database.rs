@@ -244,9 +244,28 @@ impl Database {
     }
 }
 
+impl Drop for Database {
+    /// A Database that goes out of scope is closed, so its unfinished scans fail as they do
+    /// after [`Database::close`].
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dropping_a_database_ends_its_unfinished_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let guard = db.open_guard();
+        assert!(guard.check().is_ok());
+        drop(db);
+        assert_eq!(guard.check().unwrap_err().code, crate::error::Code::Locked);
+        Database::open(dir.path()).unwrap();
+    }
 
     #[test]
     fn can_be_shared_between_connection_threads() {
