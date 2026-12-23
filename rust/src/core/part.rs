@@ -200,13 +200,11 @@ mod tests {
             Step::ColumnWritten(_) => Err(Error::internal("interrupted")),
             _ => Ok(()),
         }));
-        failing
-            .write(&["key".into()], vec![row(1, "x")])
-            .unwrap_err();
+        let write = |part: Part| part.write(&["key".into()], vec![row(1, "x")]);
+        assert_eq!(write(failing).unwrap_err().message, "interrupted");
         assert!(path.join("key.col").is_file());
-        part(path)
-            .write(&["key".into()], vec![row(1, "x")])
-            .unwrap_err();
+        let retried = write(part(path)).unwrap_err().message;
+        assert!(retried.starts_with("[Errno 17] File exists"), "{retried}");
     }
 
     #[test]
