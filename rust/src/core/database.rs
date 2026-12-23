@@ -1,0 +1,277 @@
+//! Mirrors the storage half of `pipedb/core/database.py`.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use crate::core::create::TableCreation;
+use crate::core::hooks::Hooks;
+use crate::core::insert::Insertion;
+use crate::core::lock::DirLock;
+use crate::core::python::PyPath;
+use crate::core::scan::SnapshotScan;
+use crate::core::system::SystemTables;
+use crate::error::{Code, Error, Result};
+use crate::types::{ColumnType, Input, Row, Value};
+
+#[derive(Debug, Clone)]
+pub struct TableDef {
+    pub name: String,
+    pub columns: Vec<(String, ColumnType)>,
+    pub sort_key: Vec<String>,
+    /// The Operation that created the Table, which gives it its `pg_class` OID.
+    pub op_id: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartStats {
+    pub min: Row,
+    pub max: Row,
+}
+
+#[derive(Debug, Clone)]
+pub struct PartEntry {
+    pub part_id: String,
+    /// Relative to the data directory.
+    pub path: String,
+    pub row_count: u64,
+    pub stats: Option<PartStats>,
+}
+
+/// What a query planner reads. Tests can supply their own.
+pub trait Catalog {
+    fn committed_tables(&self) -> Result<Vec<TableDef>>;
+    /// Fails with `TABLE_NOT_FOUND`.
+    fn table(&self, name: &str) -> Result<TableDef>;
+    /// In Part ID order.
+    fn active_parts(&self, table: &str) -> Result<Vec<PartEntry>>;
+}
+
+/// Lets lazy rows fail with `LOCKED` once their Database closes.
+#[derive(Debug, Clone)]
+pub struct OpenGuard {
+    data_dir: PathBuf,
+    closed: Arc<AtomicBool>,
+}
+
+impl OpenGuard {
+    pub fn check(&self) -> Result<()> {
+        if self.closed.load(Ordering::SeqCst) {
+            let message = format!("Database is closed: {}", self.data_dir.display());
+            return Err(Error::new(Code::Locked, message));
+        }
+        Ok(())
+    }
+}
+
+/// What an Operation needs exclusive access to.
+#[derive(Debug)]
+struct State {
+    system: SystemTables,
+    lock: DirLock,
+}
+
+/// The [`Catalog`] over the System Tables of a Database whose operation lock is held.
+struct SystemCatalog<'a>(RefCell<&'a mut SystemTables>);
+
+impl Catalog for SystemCatalog<'_> {
+    fn committed_tables(&self) -> Result<Vec<TableDef>> {
+        let records = self.0.borrow_mut().committed_tables()?;
+        records
+            .iter()
+            .map(|record| {
+                // Python's `pg_class` rows need it, where an insert or a scan does not.
+                if !record.contains_key("op_id") {
+                    return Err(Error::key("op_id"));
+                }
+                TableDef::from_record(record)
+            })
+            .collect()
+    }
+
+    fn table(&self, name: &str) -> Result<TableDef> {
+        TableDef::find(&mut self.0.borrow_mut(), name)
+    }
+
+    fn active_parts(&self, table: &str) -> Result<Vec<PartEntry>> {
+        let records = self.0.borrow_mut().active_parts(table)?;
+        records.iter().map(PartEntry::from_record).collect()
+    }
+}
+
+/// Shared between connection threads, so it must stay `Send + Sync`.
+pub struct Database {
+    data_dir: PathBuf,
+    closed: Arc<AtomicBool>,
+    /// The operation lock, over what Operations change.
+    state: Mutex<State>,
+    hooks: Hooks,
+}
+
+impl Database {
+    /// Create the data directory if needed, lock it, and recover its System Tables.
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with(path, Hooks::default())
+    }
+
+    /// [`Database::open`] with hooks for tests.
+    pub fn open_with(path: &Path, hooks: Hooks) -> Result<Self> {
+        let data_dir = PyPath(path).absolute()?;
+        PyPath(&data_dir).mkdir_parents(true)?;
+        let mut lock = DirLock::new(&data_dir);
+        lock.acquire()?;
+        let mut system = SystemTables::bootstrap_with(&data_dir, hooks.clone())?;
+        system.recover()?;
+        Ok(Self {
+            data_dir,
+            closed: Arc::default(),
+            state: Mutex::new(State { system, lock }),
+            hooks,
+        })
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, State> {
+        // A panic leaves the files as a crash would, which the System Tables allow for.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the operation lock of a Database that is still open.
+    fn open_state(&self) -> Result<MutexGuard<'_, State>> {
+        let state = self.lock_state();
+        self.open_guard().check()?;
+        Ok(state)
+    }
+
+    /// Run `action` on the System Tables under the operation lock.
+    pub fn with_system<T>(&self, action: impl FnOnce(&mut SystemTables) -> Result<T>) -> Result<T> {
+        action(&mut self.open_state()?.system)
+    }
+
+    /// Create a Table and return its Operation ID.
+    pub fn create_table(
+        &self,
+        name: &str,
+        columns: &[(String, String)],
+        sort_key: &[String],
+    ) -> Result<u64> {
+        let mut state = self.open_state()?;
+        TableCreation {
+            data_dir: &self.data_dir,
+            system: &mut state.system,
+            hooks: &self.hooks,
+        }
+        .create(name, columns, sort_key)
+    }
+
+    /// Insert rows as one Part and return the Operation ID.
+    pub fn insert_from_statement(
+        &self,
+        table: &str,
+        columns: &[String],
+        rows: &[Vec<Value>],
+    ) -> Result<u64> {
+        let rows: Vec<Input> = rows
+            .iter()
+            .map(|row| Input::List(row.iter().map(Input::from).collect()))
+            .collect();
+        self.insert_inputs(table, columns, &rows)
+    }
+
+    /// [`Database::insert_from_statement`] for values of any type, such as integers outside the
+    /// int64 range.
+    pub fn insert_inputs(&self, table: &str, columns: &[String], rows: &[Input]) -> Result<u64> {
+        let mut state = self.open_state()?;
+        self.insertion(&mut state)
+            .from_statement(table, columns, rows)
+    }
+
+    /// Insert a CSV file as one Part per Chunk and return the Operation IDs.
+    pub fn insert_from_file(
+        &self,
+        table: &str,
+        path: &Path,
+        chunk_size: usize,
+    ) -> Result<Vec<u64>> {
+        let mut state = self.open_state()?;
+        self.insertion(&mut state)
+            .from_file(table, path, chunk_size)
+    }
+
+    fn insertion<'a>(&'a self, state: &'a mut State) -> Insertion<'a> {
+        Insertion {
+            data_dir: &self.data_dir,
+            system: &mut state.system,
+            hooks: &self.hooks,
+        }
+    }
+
+    /// Capture the Active Parts and return their rows lazily in Sort Key order.
+    pub fn scan(&self, table: &str, columns: Option<&[String]>) -> Result<SnapshotScan> {
+        let (definition, parts) = self.with_system(|system| {
+            let definition = TableDef::find_for_scan(system, table)?;
+            let parts = SystemCatalog(RefCell::new(system)).active_parts(table)?;
+            Ok((definition, parts))
+        })?;
+        let scan = SnapshotScan::new(&self.data_dir, &definition, parts, columns, None)?;
+        Ok(scan
+            .with_hooks(self.hooks.clone())
+            .guarded(self.open_guard()))
+    }
+
+    /// Run `f` under the operation lock, failing if the Database is closed.
+    pub fn with_catalog<R>(&self, f: impl FnOnce(&dyn Catalog) -> Result<R>) -> Result<R> {
+        let mut state = self.open_state()?;
+        f(&SystemCatalog(RefCell::new(&mut state.system)))
+    }
+
+    pub fn open_guard(&self) -> OpenGuard {
+        OpenGuard {
+            data_dir: self.data_dir.clone(),
+            closed: self.closed.clone(),
+        }
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Release the data directory lock.
+    pub fn close(&self) {
+        let mut state = self.lock_state();
+        state.lock.release();
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Database {
+    /// A Database that goes out of scope is closed, so its unfinished scans fail as they do
+    /// after [`Database::close`].
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_database_ends_its_unfinished_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path()).unwrap();
+        let guard = db.open_guard();
+        assert!(guard.check().is_ok());
+        drop(db);
+        assert_eq!(guard.check().unwrap_err().code, crate::error::Code::Locked);
+        Database::open(dir.path()).unwrap();
+    }
+
+    #[test]
+    fn can_be_shared_between_connection_threads() {
+        fn shared<T: Send + Sync>() {}
+        fn sent<T: Send>() {}
+        shared::<Database>();
+        sent::<SnapshotScan>();
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "pipedb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+
+[dependencies]
+fancy-regex = "0.16"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+indexmap = "2"
+rustix = { version = "1", features = ["fs"] }
+# arbitrary_precision keeps a number's text, so that 1, 1.0 and huge ints read as in Python.
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+unicode-general-category = "1"
+
+[dev-dependencies]
+tempfile = "3"
