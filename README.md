@@ -487,9 +487,9 @@ commits at once; a result read in batches stays open between them.
 
 `rust/` holds a port of pipedb to Rust: the database and the Server,
 without the Python API or the DB-API driver. It reads and writes the same
-data directory, and is meant to answer clients as the Python version
-does. Timings and compressed bytes differ, and so does the wording of the
-error for an invalid `psql` `\d` pattern. It needs Rust 1.88 or later.
+data directory, and answers clients as the Python version does. Timings
+and compressed bytes differ, and so does the wording of the error for an
+invalid `psql` `\d` pattern. It needs Rust 1.89 or later.
 
 Build it from the repository root:
 
@@ -514,14 +514,16 @@ rust/target/release/pipedb demo
 
 To test it, run its own tests, and then the ones that compare it with the
 Python version. Those use the debug build, or the binary that
-`PIPEDB_RUST_BINARY` names, and are skipped if there is none. Set `PIPEDB_PARITY_STRICT=1` to fail,
-not skip, when the server cannot start:
+`PIPEDB_RUST_BINARY` names, and are skipped if there is none:
 
 ```bash
 cargo test --manifest-path rust/Cargo.toml
 cargo build --manifest-path rust/Cargo.toml
 pytest tests/parity
 ```
+
+With Docker, `tests/parity/psql_check.sh` also runs psql 18 against both
+Servers and compares what it prints.
 
 The Python version is the reference, so a change to what it does needs the
 same change in Rust.
