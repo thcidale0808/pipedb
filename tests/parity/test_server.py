@@ -536,6 +536,8 @@ def test_same_command_line(rust_binary, arguments):
         result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=20)
         # The Rust program is named differently; argparse also wraps its usage to fit.
         output = (result.stdout + "\0" + result.stderr).replace("python -m pipedb", "pipedb")
+        # Whether argparse quotes the choices changes between Python patch releases.
+        output = output.replace("'serve', 'demo'", "serve, demo")
         return result.returncode, " ".join(output.split())
 
     python, rust = map(run, IMPLEMENTATIONS)
