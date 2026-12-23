@@ -15,7 +15,7 @@ use crate::error::{IoContext, Result};
 pub struct PyRepr<'a>(pub &'a str);
 
 impl PyRepr<'_> {
-    fn is_printable(c: char) -> bool {
+    pub(crate) fn is_printable(c: char) -> bool {
         use GeneralCategory::*;
         !matches!(
             get_general_category(c),

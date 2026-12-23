@@ -232,6 +232,11 @@ impl Database {
         }
     }
 
+    /// The hooks this Database was opened with, for the readers of the SQL engine.
+    pub(crate) fn hooks(&self) -> Hooks {
+        self.hooks.clone()
+    }
+
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
     }
