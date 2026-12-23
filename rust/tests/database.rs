@@ -129,11 +129,9 @@ fn a_scan_reads_the_projected_and_sort_key_columns_only() {
     );
     faults.disarm();
 
-    let rows: Vec<Row> = db
-        .scan("t", Some(&strings(&["b"])))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
+    let scan = db.scan("t", Some(&strings(&["b"]))).unwrap();
+    assert!(faults.seen("read_column").is_empty());
+    let rows: Vec<Row> = scan.map(Result::unwrap).collect();
 
     assert_eq!(rows, [vec![text("x")]]);
     assert_eq!(
