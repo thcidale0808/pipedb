@@ -184,6 +184,17 @@ jobs:
       - workflows
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
     steps:
-      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped')
-        run: exit 1
+      # Not `needs.*.result`: it does not report a job that was cancelled because no runner
+      # took it, so this reads what each job of this run concluded.
+      - name: Require every other job to have succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          gh api --paginate "$RUN/jobs" --jq '.jobs[] | select(.name != "CI passed") | [.conclusion // "unfinished", .name] | @tsv' > jobs.tsv
+          cat jobs.tsv
+          test -s jobs.tsv
+          ! grep -v '^success' jobs.tsv
