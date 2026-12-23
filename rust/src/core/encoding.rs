@@ -63,20 +63,29 @@ impl ColumnFile<'_> {
         data.push(VERSION);
         data.push(Self::type_code(column_type));
         data.extend(row_count.to_le_bytes());
-        Self::compress(&payload, &mut data)?;
+        Self::compress(&payload, &mut data, u32::MAX as usize)?;
         fs::write(self.0, data).at(self.0)
     }
 
-    /// Append the zlib stream of `payload` to `data`.
-    fn compress(payload: &[u8], data: &mut Vec<u8>) -> Result<()> {
+    /// Append the zlib stream of `payload` to `data`, handing the library at most `call_limit`
+    /// bytes of input a call, as it takes no more than 4 GiB.
+    fn compress(payload: &[u8], data: &mut Vec<u8>, call_limit: usize) -> Result<()> {
         let mut stream = Compress::new(Compression::default(), true);
         loop {
             data.reserve(32 * 1024);
             let consumed = stream.total_in() as usize;
+            let rest = &payload[consumed..];
+            // Only the call that gets the last of the input ends the stream.
+            let (input, flush) = if rest.len() <= call_limit {
+                (rest, FlushCompress::Finish)
+            } else {
+                (&rest[..call_limit], FlushCompress::None)
+            };
             let status = stream
-                .compress_vec(&payload[consumed..], data, FlushCompress::Finish)
+                .compress_vec(input, data, flush)
                 .map_err(|error| Error::internal(error.to_string()))?;
             if status == Status::StreamEnd {
+                debug_assert_eq!(stream.total_in() as usize, payload.len());
                 return Ok(());
             }
         }
@@ -214,6 +223,29 @@ impl ColumnFile<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_over_the_call_limit_is_compressed_whole() {
+        let payload: Vec<u8> = (0..100_000u32)
+            .flat_map(|n| (n % 251).to_le_bytes())
+            .collect();
+        for call_limit in [
+            1,
+            7,
+            4096,
+            payload.len() - 1,
+            payload.len(),
+            payload.len() + 1,
+        ] {
+            let mut data = Vec::new();
+            ColumnFile::compress(&payload, &mut data, call_limit).unwrap();
+            assert_eq!(
+                ColumnFile::decompress(&data).unwrap(),
+                payload,
+                "{call_limit}"
+            );
+        }
+    }
 
     #[test]
     fn columns_round_trip() {
