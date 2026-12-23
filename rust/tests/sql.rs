@@ -172,3 +172,27 @@ fn closing_stops_a_select_that_has_yielded_nothing() {
         assert_eq!(error.code, Code::Locked, "{rest}");
     }
 }
+
+#[test]
+fn a_statement_without_rows_can_be_read_after_the_database_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = database(dir.path(), &Reads::default());
+    let statements = [
+        (
+            "INSERT INTO t (a, b, c, d) VALUES (1, 'x', 1, TRUE)",
+            "INSERT 0 1",
+        ),
+        ("CREATE TABLE u (a INT) ORDER BY (a)", "CREATE TABLE"),
+        ("SET datestyle = 'ISO'", "SET"),
+        ("BEGIN", "BEGIN"),
+    ];
+    let mut results: Vec<_> = statements
+        .iter()
+        .map(|(sql, _)| run(&db, sql).unwrap())
+        .collect();
+    db.close();
+    for (result, (_, tag)) in results.iter_mut().zip(statements) {
+        assert!(result.next().is_none());
+        assert_eq!(result.tag(), Some(tag));
+    }
+}
