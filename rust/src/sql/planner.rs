@@ -11,15 +11,6 @@ use crate::sql::ast::{CompareOp, Datum, Expr, Literal, OrderItem, Select};
 use crate::sql::plan::{PlanNode, Scan, VirtualScan, format_expr};
 use crate::types::ColumnType;
 
-pub(crate) fn type_name(column_type: ColumnType) -> &'static str {
-    match column_type {
-        ColumnType::Int => "int",
-        ColumnType::Float => "float",
-        ColumnType::Str => "str",
-        ColumnType::Bool => "bool",
-    }
-}
-
 /// Plans one `SELECT`, which reads exactly one Table or virtual table.
 ///
 /// A `Param` has no type yet, so it is accepted wherever a value is. Whoever binds the
@@ -164,9 +155,9 @@ impl<'a> Planner<'a> {
                 {
                     let message = format!(
                         "Cannot compare {} {} {} in {}",
-                        type_name(left),
+                        left.name(),
                         op.as_str(),
-                        type_name(right),
+                        right.name(),
                         format_expr(expr)
                     );
                     return Err(Error::new(Code::ValueInvalid, message));
@@ -186,7 +177,7 @@ impl<'a> Planner<'a> {
         match self.type_of(expr)? {
             None | Some(ColumnType::Bool) => Ok(()),
             Some(other) => {
-                let (got, text) = (type_name(other), format_expr(expr));
+                let (got, text) = (other.name(), format_expr(expr));
                 let message = format!("Expected a bool condition, got {got} {text}");
                 Err(Error::new(Code::ValueInvalid, message))
             }

@@ -11,7 +11,7 @@ use crate::sql::binding::{Binder, ParamTypes};
 use crate::sql::executor::{DiskParts, Executor, Guard, Guarded, PartReader};
 use crate::sql::explain::{self, Explainer};
 use crate::sql::parser::Parser;
-use crate::sql::planner::{Planner, type_name};
+use crate::sql::planner::Planner;
 use crate::types::{ColumnType, Row, Value};
 
 pub type Columns = Vec<(String, ColumnType)>;
@@ -371,8 +371,8 @@ pub(crate) fn check_value(value: &Literal, column_type: ColumnType) -> Result<()
         }
         (ColumnType::Float, Literal::Float(number)) => finite(*number, "Float must be finite"),
         _ => {
-            let got = type_name(value.column_type());
-            invalid(format!("Expected {}, got {got}", type_name(column_type)))
+            let got = value.column_type().name();
+            invalid(format!("Expected {}, got {got}", column_type.name()))
         }
     }
 }

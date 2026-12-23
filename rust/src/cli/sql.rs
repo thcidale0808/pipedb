@@ -86,11 +86,7 @@ impl Request {
     fn answer(&self, db: &Database) -> Result<Json> {
         if self.describe {
             let description = db.describe(&self.sql)?;
-            let types: Vec<_> = description
-                .param_types
-                .iter()
-                .map(|t| type_name(*t))
-                .collect();
+            let types: Vec<_> = description.param_types.iter().map(|t| t.name()).collect();
             return Ok(json!({"param_types": types, "columns": columns(&description.columns)}));
         }
         let mut result = db.execute(&self.sql, &self.params, &self.session)?;
@@ -102,19 +98,10 @@ impl Request {
     }
 }
 
-fn type_name(column_type: ColumnType) -> &'static str {
-    match column_type {
-        ColumnType::Int => "int",
-        ColumnType::Float => "float",
-        ColumnType::Str => "str",
-        ColumnType::Bool => "bool",
-    }
-}
-
 fn columns(columns: &[(String, ColumnType)]) -> Vec<(&str, &str)> {
     columns
         .iter()
-        .map(|(name, t)| (name.as_str(), type_name(*t)))
+        .map(|(name, t)| (name.as_str(), t.name()))
         .collect()
 }
 
