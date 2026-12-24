@@ -11,10 +11,15 @@ release.
    updates a pull request with the next version and `rust/CHANGELOG.md`. Both
    come from the [Conventional Commits](https://www.conventionalcommits.org/)
    that touch `rust/`, and `cargo-semver-checks` checks the library's API.
-2. Merging that pull request publishes the crate to crates.io, tags
-   `v<version>` and creates the GitHub release.
+2. **Squash merge** that pull request, never with a merge commit. This publishes
+   the crate to crates.io, tags `v<version>` and creates the GitHub release.
 3. The same run builds binaries for Linux and macOS, on x86_64 and arm64,
    records their build provenance and attaches them to the release.
+
+With a merge commit, release-plz would publish the pull request's last commit,
+which is not the one CI passed on `main`, so the release stops before
+publishing. That version then has to be published by hand, as the first one is
+below, from a commit of `main` that passed CI.
 
 Anyone can check where a downloaded archive was built:
 

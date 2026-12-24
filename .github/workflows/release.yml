@@ -51,6 +51,10 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Require that release-plz publishes the commit CI passed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/release_head.sh
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - id: release-plz
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
