@@ -27,6 +27,9 @@ cargo fmt --manifest-path rust/Cargo.toml      # add --check to only check
 
 The parity tests are skipped when the binary is not built, and test a stale one as it is.
 
+`rust/tests/fixtures/` records what Python does, and `pytest` fails when it is out of date.
+After a change in behaviour, record it again with `python -m tests.parity.golden`.
+
 ## Commit messages
 
 Use [Conventional Commits](https://www.conventionalcommits.org/):
