@@ -1,0 +1,28 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened
+      description: And what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      description: The SQL, commands or code, and the full error.
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: pipedb version or commit
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Operating system and client
+      placeholder: Ubuntu 24.04, psql 18
+  - type: markdown
+    attributes:
+      value: Do not report a vulnerability here. See the security policy.
