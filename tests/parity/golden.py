@@ -5,6 +5,7 @@ After a change in behaviour, write them again with ``python -m tests.parity.gold
 
 import json
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -246,6 +247,75 @@ def build_crashes(root):
     return cases
 
 
+# --- Damage -----------------------------------------------------------------
+
+
+def build_paths(root):
+    area = Area(root, "paths")
+    (area.root / "file").write_text("")
+    (area.root / "blocked").mkdir()
+    (area.root / "blocked" / "_system").write_text("")
+    return [
+        {"path": name, "replies": area.run([], name)} for name in ["file", "file/below", "blocked"]
+    ]
+
+
+def diff(base, changed):
+    """What turns ``base`` into ``changed``; a removed path is false."""
+    changes = {key: value for key, value in changed.items() if base.get(key, False) != value}
+    return changes | {key: False for key in base if key not in changed}
+
+
+def build_corruptions(root):
+    base = Area(root, "corrupt-base")
+    columns = storage.COLUMNS
+    rows = [[1, "a", 1.0, True], [2, "b", 2.0, False]]
+    base.run(
+        [
+            storage.create("events", storage.EVENTS["columns"], ["user", "ts"]),
+            storage.insert("events", columns, rows),
+            storage.insert("events", columns, [[3, "a", 1.5, True]]),
+        ]
+    )
+    base_image = base.image()
+    commands = [
+        storage.scan(),
+        storage.insert("events", columns, [[9, "z", 9, True]]),
+        storage.create("other", [["a", "int"]], ["a"]),
+        storage.scan(),
+    ]
+    cases = []
+    for index, (name, corrupt) in enumerate(storage.CORRUPTIONS.items()):
+        area = Area(root, f"corrupt-{index}")
+        shutil.copytree(base.root / "db", area.root / "db")
+        corrupt(area.root / "db")
+        changes = diff(base_image, area.image())
+        cases.append({"name": name, "changes": changes, "replies": area.run(commands)})
+
+    column_cases = {}
+    for column in columns:
+        area = Area(root, f"column-{column}")
+        shutil.copytree(base.root / "db", area.root / "db")
+        path = area.root / "db" / storage.FIRST_PART / f"{column}.col"
+        engine = storage.PythonEngine(area.root / "db")
+        # The listed damage, and the first of the random ones.
+        damaged = list(storage.corrupt_columns(path.read_bytes()))[:78]
+        replies = []
+        for data in damaged:
+            path.write_bytes(data)
+            replies.append({"data": data.hex(), "reply": area.masked(engine.run(storage.scan()))})
+        engine.close()
+        column_cases[column] = replies
+
+    return {
+        "base": base_image,
+        "commands": commands,
+        "cases": cases,
+        "column_path": storage.FIRST_PART.as_posix(),
+        "columns": column_cases,
+    }
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -253,6 +323,8 @@ BUILDERS = {
     "storage_workload": lambda root: workload(Area(root, "workload")),
     "storage_invalid": build_invalid_statements,
     "storage_crashes": build_crashes,
+    "storage_corruption": build_corruptions,
+    "storage_paths": build_paths,
 }
 
 
