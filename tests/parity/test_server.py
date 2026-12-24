@@ -11,6 +11,7 @@ import re
 import socket
 import struct
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 
@@ -52,11 +53,33 @@ from tests.test_pg_server import (
 
 TABLE = "SELECT * FROM t"
 
+# The Python Server, but slow to get back from starting a connection's thread, as a busy machine
+# can be.
+SLOW_THREAD_START = """
+import threading, time
+from pipedb.__main__ import main
+start = threading.Thread.start
+threading.Thread.start = lambda thread: (start(thread), time.sleep(0.5))
+main()
+"""
+
 
 @pytest.fixture
 def engine(rust_binary):
     """Skip unless the Rust server can answer queries."""
     skip_unless_rust_can_serve()
+
+
+def wait_for_connections_to_start(connect):
+    """Wait until Python is done starting every connection opened so far.
+
+    A connection can answer before that, and Ctrl-C in between closes it under its thread, so it
+    gets no reply and one more line in the log. Connections are accepted in turn, so a later one
+    is handled only after that. A cancel request leaves nothing behind.
+    """
+    probe = connect(start=False)
+    probe.send(CancelRequest(1, 2))
+    probe.drain()
 
 
 class Recorder(Client):
@@ -423,12 +446,17 @@ def test_same_connection_limit(engine, tmp_path):
     assert rust == python
 
 
-def test_same_shutdown(engine, tmp_path):
+@pytest.mark.parametrize("slow_thread_start", [False, True])
+def test_same_shutdown(engine, tmp_path, monkeypatch, slow_thread_start):
+    if slow_thread_start:
+        monkeypatch.setitem(COMMANDS, "python", [sys.executable, "-c", SLOW_THREAD_START])
+
     def shut_down(implementation):
         with ServerProcess(implementation, tmp_path / implementation) as server:
             with clients(server.server_address[1]) as connect:
                 started, silent = connect(), connect(start=False)
-                silent.refused(SSLRequest())  # so that it is surely accepted
+                silent.refused(SSLRequest())
+                wait_for_connections_to_start(connect)
                 status = server.interrupt()
                 started.drain()
                 silent.drain()
@@ -438,7 +466,11 @@ def test_same_shutdown(engine, tmp_path):
     assert rust == python
 
 
-def test_same_log(engine, tmp_path):
+@pytest.mark.parametrize("slow_thread_start", [False, True])
+def test_same_log(engine, tmp_path, monkeypatch, slow_thread_start):
+    if slow_thread_start:
+        monkeypatch.setitem(COMMANDS, "python", [sys.executable, "-c", SLOW_THREAD_START])
+
     def log(implementation):
         data_dir = tmp_path / implementation
         with ServerProcess(implementation, data_dir, "--log-queries") as server:
@@ -454,6 +486,7 @@ def test_same_log(engine, tmp_path):
                     assert time.monotonic() < deadline
                     time.sleep(0.01)
                 connect().query("COMMIT")  # still connected when the server stops
+                wait_for_connections_to_start(connect)
                 server.interrupt()
             text = re.sub(r"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} ", "<time> ", server.errors())
         return re.sub(r"\('127\.0\.0\.1', \d+\)", "<client>", text).splitlines()

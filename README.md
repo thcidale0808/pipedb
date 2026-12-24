@@ -546,3 +546,14 @@ Log and Part Registry, and the recovery marker.
 
 `tests/test_readme.py` runs this README's Python, SQL and `psql` snippets
 and checks the output shown.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md)
+and the [security policy](SECURITY.md). Changes are listed in
+[CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+Licensed under either of the [Apache License, Version 2.0](LICENSE-APACHE) or
+the [MIT license](LICENSE-MIT), at your option.
