@@ -1300,6 +1300,33 @@ def test_serve_command(data_dir, implementation):
         assert list(db.scan("t")) == []
 
 
+# The Python Server, with a Ctrl-C that arrives while its accept loop runs a weakref callback, as
+# the one that forgets a finished thread.
+SIGINT_IN_CALLBACK = """
+import signal, weakref
+from pipedb.__main__ import main
+from pipedb.pg.server import Server
+process_request = Server.process_request
+class Target:
+    pass
+def interrupted(server, *arguments):
+    process_request(server, *arguments)
+    target = Target()
+    reference = weakref.ref(target, lambda _: signal.raise_signal(signal.SIGINT))
+    del target
+Server.process_request = interrupted
+main()
+"""
+
+
+def test_serve_stops_on_a_ctrl_c_during_a_callback(data_dir, monkeypatch):
+    monkeypatch.setitem(COMMANDS, "python", [sys.executable, "-c", SIGINT_IN_CALLBACK])
+    with ServerProcess("python", data_dir) as server:
+        with socket.create_connection(server.server_address, timeout=10):
+            assert server.process.wait(timeout=10) == 0
+        assert server.errors() == ""
+
+
 @pytest.mark.parametrize("arguments", [[], ["serve"], ["serve", "d", "--port", "70000"]])
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 def test_bad_command_line(implementation, arguments):
