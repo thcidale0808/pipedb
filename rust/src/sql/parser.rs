@@ -21,8 +21,9 @@ const SUPPORTED_STATEMENTS: &[&str] = &[
 
 /// SQL that pipedb recognises but does not run: lexer keywords, then words that reach the parser
 /// as unquoted identifiers.
-const UNSUPPORTED_STATEMENTS: &[&str] = &["ANALYZE", "DELETE", "DROP", "TABLE", "UPDATE", "VALUES"];
-const UNSUPPORTED_STATEMENT_WORDS: &[&str] = &[
+pub(crate) const UNSUPPORTED_STATEMENTS: &[&str] =
+    &["ANALYZE", "DELETE", "DROP", "TABLE", "UPDATE", "VALUES"];
+pub(crate) const UNSUPPORTED_STATEMENT_WORDS: &[&str] = &[
     "abort",
     "alter",
     "call",
@@ -57,10 +58,10 @@ const UNSUPPORTED_STATEMENT_WORDS: &[&str] = &[
     "vacuum",
     "with",
 ];
-const UNSUPPORTED_CLAUSES: &[&str] = &[
+pub(crate) const UNSUPPORTED_CLAUSES: &[&str] = &[
     "JOIN", "INNER", "LEFT", "RIGHT", "GROUP", "HAVING", "UNION", "OFFSET",
 ];
-const UNSUPPORTED_CLAUSE_WORDS: &[&str] = &[
+pub(crate) const UNSUPPORTED_CLAUSE_WORDS: &[&str] = &[
     "cross",
     "except",
     "fetch",
@@ -71,10 +72,10 @@ const UNSUPPORTED_CLAUSE_WORDS: &[&str] = &[
     "tablesample",
     "window",
 ];
-const PREDICATE_WORDS: &[&str] = &[
+pub(crate) const PREDICATE_WORDS: &[&str] = &[
     "between", "collate", "ilike", "in", "is", "isnull", "like", "notnull", "similar",
 ];
-const TABLE_CONSTRAINT_WORDS: &[&str] = &[
+pub(crate) const TABLE_CONSTRAINT_WORDS: &[&str] = &[
     "check",
     "constraint",
     "foreign",
@@ -82,7 +83,7 @@ const TABLE_CONSTRAINT_WORDS: &[&str] = &[
     "primary",
     "unique",
 ];
-const COLUMN_CONSTRAINT_WORDS: &[&str] = &[
+pub(crate) const COLUMN_CONSTRAINT_WORDS: &[&str] = &[
     "check",
     "collate",
     "constraint",
@@ -92,7 +93,7 @@ const COLUMN_CONSTRAINT_WORDS: &[&str] = &[
     "references",
     "unique",
 ];
-const TABLE_OPTION_WORDS: &[&str] = &[
+pub(crate) const TABLE_OPTION_WORDS: &[&str] = &[
     "engine",
     "inherits",
     "partition",
