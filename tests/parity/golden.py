@@ -16,15 +16,10 @@ FIXTURES = Path(__file__).parents[2] / "rust" / "tests" / "fixtures"
 
 
 def build_sql(root):
-    requests = [
-        {"sql": statement, "params": params, "describe": describe}
-        for statement, params in [*((setup, []) for setup in sql._SETUP), *sql._PARAMETERS]
-        for describe in (True, False)
-    ]
     with pipedb.open(root / "db") as db:
         return [
             {**request, "answer": json.loads(sql.masked(sql.answer(db, request)))}
-            for request in requests
+            for request in sql.requests()
         ]
 
 
