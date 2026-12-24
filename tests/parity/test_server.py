@@ -455,6 +455,7 @@ def test_same_shutdown(engine, tmp_path, monkeypatch, slow_thread_start):
         with ServerProcess(implementation, tmp_path / implementation) as server:
             with clients(server.server_address[1]) as connect:
                 started, silent = connect(), connect(start=False)
+                silent.refused(SSLRequest())
                 wait_for_connections_to_start(connect)
                 status = server.interrupt()
                 started.drain()
