@@ -7,7 +7,7 @@ on:
       tag:
         required: true
         type: string
-  # Attach them again by hand, if the release run failed.
+  # Attach them again by hand, if the release run failed. Run it on the tag: --ref <tag>.
   workflow_dispatch:
     inputs:
       tag:
@@ -46,8 +46,8 @@ jobs:
           TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # On its own line, so that a failed lookup stops the step.
-          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          # On its own line, so that a failed check stops the step.
+          sha=$(.github/scripts/tag_commit.sh "$TAG")
           .github/scripts/require_ci.sh "$sha"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 

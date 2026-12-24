@@ -27,7 +27,16 @@ gh attestation verify pipedb-x86_64-unknown-linux-gnu.tar.gz --repo thcidale0808
 Publishing, tagging and the release pull request are skipped until all of this
 is done. The Binaries workflow is not gated by it: it builds on pull requests
 that change it or the Cargo manifest or lock file, and a manual run attaches
-binaries to whichever existing release you name.
+binaries to the existing release of the tag it runs on.
+
+If a release has no binaries, or only some, run it again on that tag:
+
+```bash
+gh workflow run binaries.yml --ref v0.2.0 -f tag=v0.2.0
+```
+
+Without `--ref` the run is on `main`, and the build provenance would name the
+wrong commit, so it stops unless `main` is still at the tag.
 
 1. **Licence and metadata.** The repository needs its `LICENSE` files, and
    `rust/Cargo.toml` needs `license`, `description` and `repository`.
@@ -59,7 +68,7 @@ binaries to whichever existing release you name.
    3. Attach the binaries, which needs the release to exist:
 
       ```bash
-      gh workflow run binaries.yml -f tag=v0.1.0
+      gh workflow run binaries.yml --ref v0.1.0 -f tag=v0.1.0
       ```
 
 4. On crates.io, under the crate's Settings, add a trusted publisher:
