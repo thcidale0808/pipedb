@@ -4,6 +4,7 @@ After a change in behaviour, write them again with ``python -m tests.parity.gold
 """
 
 import json
+import random
 import re
 import shutil
 import socket
@@ -316,6 +317,93 @@ def build_corruptions(root):
     }
 
 
+# --- CSV --------------------------------------------------------------------
+
+
+def build_csv_fields(root):
+    cases = {}
+    for column_type in ["int", "float", "str", "bool"]:
+        area = Area(root, f"fields-{column_type}")
+        files, commands = {}, [storage.create("t", [["v", column_type], ["k", "int"]], ["k"])]
+        for index, field in enumerate(storage.FIELDS):
+            quoted = field.replace('"', '""')
+            files[f"{index}.csv"] = segments((f'v,k\n"{quoted}",1\n'.encode(), 1))
+            path = write_csv(area, f"{index}.csv", files[f"{index}.csv"])
+            commands.append(storage.insert_csv(path, table="t"))
+        commands.append(storage.scan("t"))
+        cases[column_type] = {
+            "files": files,
+            "commands": area.masked(commands),
+            "replies": area.run(commands),
+        }
+    return cases
+
+
+def csv_segments():
+    """``storage.csv_files``, with its long runs written once."""
+    header = b"ts,user,score,ok\n"
+    row = b"1,a,1,true\n"
+    rows = header + row * 2000
+    for data in storage.csv_files():
+        if len(data) == len(rows) + 1:
+            offset = data.index(b"\xff")
+            whole, part = divmod(offset - len(header), len(row))
+            yield segments(
+                (header, 1),
+                (row, whole),
+                (row[:part] + b"\xff" + row[part:], 1),
+                (row, 2000 - whole - 1),
+            )
+        elif run := re.search(rb"x{1000,}|a{1000,}|(?:\xc3\xa9){1000,}", data):
+            unit = run.group()[: 2 if run.group()[0] == 0xC3 else 1]
+            times = len(run.group()) // len(unit)
+            yield segments((data[: run.start()], 1), (unit, times), (data[run.end() :], 1))
+        else:
+            yield segments((data, 1))
+
+
+def build_csv_failures(root):
+    files = {}
+    for index, (pairs, data) in enumerate(zip(csv_segments(), storage.csv_files(), strict=True)):
+        assert contents(pairs) == data
+        files[f"{index}.csv"] = pairs
+    cases = {}
+    for chunk_size in [1, 3, 700]:
+        area = Area(root, f"failures-{chunk_size}")
+        commands = [storage.EVENTS]
+        for name, pairs in files.items():
+            path = write_csv(area, name, pairs)
+            size = chunk_size if path.stat().st_size < 1000 else max(chunk_size, 300)
+            commands.append(storage.insert_csv(path, chunk_size=size))
+        commands += [
+            storage.insert_csv(area.root / "missing.csv"),
+            storage.insert_csv(area.root),
+            storage.insert_csv(area.root / "0.csv", chunk_size=0),
+            storage.insert_csv(area.root / "0.csv", chunk_size=-1),
+            storage.insert_csv(area.root / "0.csv", table="missing"),
+        ]
+        replies = area.run([*commands, storage.scan()])
+        cases[str(chunk_size)] = {
+            "commands": area.masked(commands),
+            "replies": replies[:-1],
+            "rows": len(replies[-1]["ok"]),
+        }
+    return {"files": files, "cases": cases}
+
+
+def build_csv_random(root):
+    area = Area(root, "random")
+    random_text = random.Random(1)
+    files, commands = {}, [storage.create("t", [["v", "str"], ["w", "str"]], ["v", "w"])]
+    for index in range(300):
+        body = "".join(random_text.choices('a1,"\r\n ', k=random_text.randrange(1, 25)))
+        files[f"{index}.csv"] = segments((f"v,w\n{body}".encode(), 1))
+        path = write_csv(area, f"{index}.csv", files[f"{index}.csv"])
+        commands.append(storage.insert_csv(path, chunk_size=2, table="t"))
+    commands.append(storage.scan("t"))
+    return {"files": files, "commands": area.masked(commands), "replies": area.run(commands)}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -325,6 +413,9 @@ BUILDERS = {
     "storage_crashes": build_crashes,
     "storage_corruption": build_corruptions,
     "storage_paths": build_paths,
+    "csv_fields": build_csv_fields,
+    "csv_failures": build_csv_failures,
+    "csv_random": build_csv_random,
 }
 
 
