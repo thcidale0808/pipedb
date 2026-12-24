@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::Path;
 
+use fancy_regex::Regex;
 use pipedb::core::database::Database;
 use pipedb::error::{Error, Result};
 use pipedb::pg::catalog::Session;
@@ -57,6 +58,16 @@ fn error(error: Error) -> Json {
     }})
 }
 
+/// The times and compressed sizes of `EXPLAIN ANALYZE` differ from run to run, so the fixture
+/// masks them.
+fn masked(answer: Json) -> Json {
+    let text = answer.to_string();
+    let time = Regex::new(r"(time=|Time: )\d+\.\d{3} ms").unwrap();
+    let text = time.replace_all(&text, "${1}_ ms");
+    let bytes = Regex::new(r"bytes_read=\d+").unwrap();
+    serde_json::from_str(&bytes.replace_all(&text, "bytes_read=_")).unwrap()
+}
+
 /// Floats by value, as Python and Rust spell some differently, such as `1e+16`. An integer still
 /// differs from a float, and `-0.0` from `0.0`.
 fn normalized(value: &Json) -> Json {
@@ -83,7 +94,7 @@ fn statements_answer_as_python_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
     for entry in &entries {
-        let actual = answer(&db, entry).unwrap_or_else(error);
+        let actual = masked(answer(&db, entry).unwrap_or_else(error));
         assert_eq!(
             normalized(&actual),
             normalized(&entry["answer"]),

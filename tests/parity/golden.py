@@ -15,10 +15,14 @@ from . import test_sql as sql
 FIXTURES = Path(__file__).parents[2] / "rust" / "tests" / "fixtures"
 
 
+# The corpus starts with the setup, then two statements for each WHERE clause and ORDER BY list.
+_CLAUSES = len(sql._SETUP) + 2 * len(sql._WHERE) + 2 * len(sql._ORDER_BY)
+
+
 def build_sql(root):
     requests = [
         {"sql": statement, "params": params, "describe": describe}
-        for statement, params in [*((setup, []) for setup in sql._SETUP), *sql._PARAMETERS]
+        for statement, params in [*sql.corpus()[:_CLAUSES], *sql._PARAMETERS]
         for describe in (True, False)
     ]
     with pipedb.open(root / "db") as db:
