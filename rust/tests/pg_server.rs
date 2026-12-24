@@ -1518,3 +1518,10 @@ fn binary_format_decode() {
     assert!(!BinaryFormat::supports(1700));
     assert_eq!(BinaryFormat::decode(&[], 16), Err(DecodeError::Malformed));
 }
+
+#[test]
+fn the_server_listens_on_loopback_only() {
+    let script = Arc::new(Script::default());
+    let server = Server::bind(script, 0, Limits::default(), Log::new(false, |_| {})).unwrap();
+    assert!(server.address().ip().is_loopback());
+}
