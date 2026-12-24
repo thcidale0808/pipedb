@@ -25,8 +25,37 @@ permissions:
   contents: read
 
 jobs:
+  # Fixes the commit of the tag once, so that what is checked is what gets built.
+  source:
+    name: Released commit
+    if: inputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require CI, macOS on arm64 included, on the tagged commit
+        id: commit
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # On its own line, so that a failed lookup stops the step.
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          .github/scripts/require_ci.sh "$sha"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.target }}
+    needs: source
+    # Without a tag there is no source job. With one, only its output lets the build run.
+    if: "!cancelled() && (inputs.tag == '' || needs.source.outputs.sha != '')"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -41,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || '' }}
+          ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
         env:
@@ -66,24 +95,15 @@ jobs:
 
   upload:
     name: Attest and upload
-    if: inputs.tag != ''
-    needs: build
+    needs: [source, build]
+    if: "!cancelled() && needs.source.outputs.sha != '' && needs.build.result == 'success'"
     runs-on: ubuntu-latest
-    timeout-minutes: 345
+    timeout-minutes: 10
     permissions:
-      actions: read
       contents: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Require CI, macOS on arm64 included, on the released commit
-        env:
-          TAG: ${{ inputs.tag }}
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/require_ci.sh "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist

@@ -164,6 +164,7 @@ jobs:
         with:
           tool: zizmor
       - run: .github/scripts/ci_gate_test.sh
+      - run: .github/scripts/require_ci_test.sh
       - run: zizmor .github
         env:
           GH_TOKEN: ${{ github.token }}

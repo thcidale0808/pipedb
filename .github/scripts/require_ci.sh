@@ -5,14 +5,23 @@
 # Usage: GH_TOKEN=... require_ci.sh <commit sha>
 set -euo pipefail
 
-sha=$1
+sha=${1:-}
+# An empty one would make GitHub answer with the latest run of any commit.
+if [[ ! $sha =~ ^[0-9a-f]{40}$ ]]; then
+  echo "::error::Not a commit SHA: \"$sha\"."
+  exit 1
+fi
 repo=${GITHUB_REPOSITORY:-thcidale0808/pipedb}
 deadline=$((SECONDS + ${WAIT_MINUTES:-330} * 60))
 
 while :; do
   run=$(gh api "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main" \
-    --jq '.workflow_runs[0] // empty | "\(.id) \(.status)"')
-  read -r id status <<< "$run" || true
+    --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.head_sha)"')
+  read -r id status head <<< "$run" || true
+  if [[ -n $run && ${head:-} != "$sha" ]]; then
+    echo "::error::Asked for the CI run of $sha and got one of ${head:-no commit}."
+    exit 1
+  fi
   [[ ${status:-} == completed ]] && break
   if ((SECONDS >= deadline)); then
     echo "::error::No finished CI run on main for $sha."
