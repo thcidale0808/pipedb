@@ -9,7 +9,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  # One group per commit outside pull requests: a shared one drops the runs still waiting.
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -44,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
     defaults:
       run:
         working-directory: rust
@@ -103,9 +104,6 @@ jobs:
       matrix:
         os: [ubuntu-latest]
         python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-        include:
-          - os: macos-latest
-            python: "3.14"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -165,14 +163,13 @@ jobs:
       - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: zizmor
+      - run: .github/scripts/ci_gate_test.sh
       - run: zizmor .github
         env:
           GH_TOKEN: ${{ github.token }}
 
-  # The one check to require in branch protection, so that the jobs above can change freely.
-  ci-ok:
-    name: CI passed
-    if: always()
+  linux:
+    name: Linux passed
     needs:
       - rust-lint
       - rust-test
@@ -184,17 +181,61 @@ jobs:
       - workflows
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    steps:
+      - run: echo "Every Linux job passed."
+
+  # macOS runners are scarce, so there is one macOS job, and only once Linux has passed.
+  macos:
+    name: macOS (arm64)
+    needs: linux
+    runs-on: macos-latest
+    timeout-minutes: 45
+    outputs:
+      started: ${{ steps.start.outputs.started }}
+    steps:
+      # First, so that a job without this output never reached a runner.
+      - id: start
+        run: echo "started=true" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/macos-checks # zizmor: ignore[self-repository]
+
+  # Stands in only for an arm64 job that never started, never for one that failed.
+  macos-intel:
+    name: macOS (Intel fallback)
+    needs: [linux, macos]
+    if: ${{ !cancelled() && needs.linux.result == 'success' && needs.macos.outputs.started != 'true' }}
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/macos-checks # zizmor: ignore[self-repository]
+
+  # The one check to require in branch protection, so that the jobs above can change freely.
+  ci-ok:
+    name: CI passed
+    if: always()
+    needs: [linux, macos, macos-intel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
+      contents: read
       actions: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Not `needs.*.result`: it does not report a job that was cancelled because no runner
       # took it, so this reads what each job of this run concluded.
-      - name: Require every other job to have succeeded
+      - name: Require Linux and one full macOS pass
         env:
           GH_TOKEN: ${{ github.token }}
           RUN: repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          ARM64_STARTED: ${{ needs.macos.outputs.started }}
         run: |
           gh api --paginate "$RUN/jobs" --jq '.jobs[] | select(.name != "CI passed") | [.conclusion // "unfinished", .name] | @tsv' > jobs.tsv
           cat jobs.tsv
-          test -s jobs.tsv
-          ! grep -v '^success' jobs.tsv
+          .github/scripts/ci_gate.sh jobs.tsv

@@ -2,7 +2,10 @@
 
 Releases cover the Rust crate in `rust/`. The Python package is not published.
 
-Once it is on, a release is a merge:
+Once it is on, a release is a merge. Nothing is published unless [CI](ci.md)
+passed on that commit of `main`, with `macOS (arm64)` itself green; an Intel
+fallback pass is not enough. If it did not, re-run CI there and then the
+release.
 
 1. On each push to `main`, [release-plz](https://release-plz.dev) opens or
    updates a pull request with the next version and `rust/CHANGELOG.md`. Both
@@ -42,9 +45,11 @@ binaries to whichever existing release you name.
       release-plz update --manifest-path rust/Cargo.toml --config rust/release-plz.toml
       ```
 
-   2. From that commit on `main`, publish, tag and create the GitHub release:
+   2. From that commit on `main`, check CI, then publish, tag and create the
+      GitHub release:
 
       ```bash
+      .github/scripts/require_ci.sh "$(git rev-parse HEAD)"
       cargo publish --manifest-path rust/Cargo.toml
       git tag v0.1.0
       git push origin v0.1.0

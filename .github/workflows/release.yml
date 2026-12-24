@@ -9,10 +9,34 @@ permissions:
   contents: read
 
 jobs:
+  # Nothing is published from a commit that CI has not passed, macOS on arm64 included.
+  verify:
+    name: CI passed on this commit
+    if: vars.RELEASE_ENABLED == 'true' && github.repository == 'thcidale0808/pipedb'
+    runs-on: ubuntu-latest
+    timeout-minutes: 345
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      passed: ${{ steps.ci.outputs.passed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          .github/scripts/require_ci.sh "$GITHUB_SHA"
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+
   # Publishes a version that is not on crates.io yet, and tags it.
   release:
     name: Publish to crates.io
-    if: vars.RELEASE_ENABLED == 'true' && github.repository == 'thcidale0808/pipedb'
+    needs: verify
+    # The output, not only `needs`: a job that no runner took can still read as a success.
+    if: needs.verify.outputs.passed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: release
@@ -74,6 +98,7 @@ jobs:
     needs: release
     if: needs.release.outputs.tag != ''
     permissions:
+      actions: read
       contents: write
       id-token: write
       attestations: write

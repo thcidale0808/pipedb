@@ -32,16 +32,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # The oldest Ubuntu runner, so that the binary needs only an old glibc.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-22.04
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-22.04-arm
-          - target: x86_64-apple-darwin
-            os: macos-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
+        # Linux uses the oldest Ubuntu runner, so that the binary needs only an old glibc.
+        # A pull request builds Linux only: CI's macOS job already builds both Apple targets.
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-22.04-arm"}]'
+          || '[{"target":"x86_64-unknown-linux-gnu","os":"ubuntu-22.04"},{"target":"aarch64-unknown-linux-gnu","os":"ubuntu-22.04-arm"},{"target":"x86_64-apple-darwin","os":"macos-latest"},{"target":"aarch64-apple-darwin","os":"macos-latest"}]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,12 +69,21 @@ jobs:
     if: inputs.tag != ''
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 345
     permissions:
+      actions: read
       contents: write
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require CI, macOS on arm64 included, on the released commit
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/require_ci.sh "$(gh api "repos/$GITHUB_REPOSITORY/commits/$TAG" --jq .sha)"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
@@ -86,6 +91,11 @@ jobs:
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: dist/*.tar.gz
+      # A build that never ran must not leave a release with some platforms missing.
+      - run: |
+          for target in {x86_64,aarch64}-{unknown-linux-gnu,apple-darwin}; do
+            test -f "dist/pipedb-$target.tar.gz"
+          done
       - run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
         env:
           TAG: ${{ inputs.tag }}
