@@ -5,6 +5,12 @@ publish = false
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+description = "A small column-oriented database that speaks the Postgres protocol"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/thcidale0808/pipedb"
+readme = "../README.md"
+keywords = ["database", "columnar", "sql", "postgres"]
+categories = ["database-implementations", "command-line-utilities"]
 
 [dependencies]
 ctrlc = "3"
