@@ -531,7 +531,7 @@ same change in Rust.
 ## Development
 
 GitHub Actions runs these checks, and the Rust and parity tests on Linux and
-macOS, on every pull request.
+macOS, on every pull request. See [docs/ci.md](docs/ci.md).
 
 ```bash
 pytest           # run tests
