@@ -11,6 +11,7 @@ import re
 import socket
 import struct
 import subprocess
+import sys
 import time
 from contextlib import contextmanager
 
@@ -51,6 +52,16 @@ from tests.test_pg_server import (
 )
 
 TABLE = "SELECT * FROM t"
+
+# The Python Server, but slow to get back from starting a connection's thread, as a busy machine
+# can be.
+SLOW_THREAD_START = """
+import threading, time
+from pipedb.__main__ import main
+start = threading.Thread.start
+threading.Thread.start = lambda thread: (start(thread), time.sleep(0.5))
+main()
+"""
 
 
 @pytest.fixture
@@ -423,12 +434,20 @@ def test_same_connection_limit(engine, tmp_path):
     assert rust == python
 
 
-def test_same_shutdown(engine, tmp_path):
+@pytest.mark.parametrize("slow_thread_start", [False, True])
+def test_same_shutdown(engine, tmp_path, monkeypatch, slow_thread_start):
+    if slow_thread_start:
+        monkeypatch.setitem(COMMANDS, "python", [sys.executable, "-c", SLOW_THREAD_START])
+
     def shut_down(implementation):
         with ServerProcess(implementation, tmp_path / implementation) as server:
             with clients(server.server_address[1]) as connect:
                 started, silent = connect(), connect(start=False)
                 silent.refused(SSLRequest())  # so that it is surely accepted
+                # Python closes a connection outright if Ctrl-C arrives while its thread is still
+                # being started. Connections are accepted in turn, so an answer to a later one
+                # shows that `silent` is past that.
+                connect(start=False).refused(SSLRequest())
                 status = server.interrupt()
                 started.drain()
                 silent.drain()
