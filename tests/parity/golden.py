@@ -15,7 +15,7 @@ from . import test_sql as sql
 FIXTURES = Path(__file__).parents[2] / "rust" / "tests" / "fixtures"
 
 
-# The corpus starts with the setup, then every WHERE clause and ORDER BY key list, each run two ways.
+# The corpus starts with the setup, then two statements for each WHERE clause and ORDER BY list.
 _CLAUSES = len(sql._SETUP) + 2 * len(sql._WHERE) + 2 * len(sql._ORDER_BY)
 
 
