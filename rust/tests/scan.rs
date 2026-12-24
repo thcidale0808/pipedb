@@ -39,9 +39,11 @@ fn scan_merges_parts_keeping_ties_in_part_order_and_reading_them_lazily() {
     assert_eq!(scan.next().unwrap().unwrap(), [earliest[0].clone()]);
     // Only the Part with the first row has been read.
     assert_eq!(faults.seen("read_column").len(), 3);
+    // Nor are rows added while it is being read.
+    add(&db, &[entry("during", 3, 1)]);
     let rest: Vec<Row> = scan.map(Result::unwrap).collect();
     assert_eq!(rest, [&first, &second, &last].map(|r| vec![r[0].clone()]));
-    assert_eq!(rows(&db, "events").len(), 5);
+    assert_eq!(rows(&db, "events").len(), 6);
 }
 
 #[test]

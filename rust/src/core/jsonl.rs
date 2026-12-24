@@ -203,6 +203,32 @@ mod tests {
     }
 
     #[test]
+    fn records_are_read_in_order_up_to_a_torn_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = JsonlFile::new(dir.path().join("log.jsonl"));
+        for tail in [&b"{\"op_id\":"[..], b"{\"op_id\":3}"] {
+            let lines = [b"{\"op_id\":1}\n{\"op_id\":2}\n", tail].concat();
+            fs::write(file.path(), lines).unwrap();
+            let expected = [record(json!({"op_id": 1})), record(json!({"op_id": 2}))];
+            assert_eq!(file.read_all().unwrap(), expected);
+        }
+        // A torn first line leaves no record, and is dropped whole.
+        fs::write(file.path(), b"{\"op_id\":1}").unwrap();
+        assert!(file.read_all().unwrap().is_empty());
+        file.append(&record(json!({"op_id": 2}))).unwrap();
+        assert_eq!(fs::read(file.path()).unwrap(), b"{\"op_id\":2}\n");
+    }
+
+    #[test]
+    fn a_bad_line_in_the_middle_is_reported_by_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = JsonlFile::new(dir.path().join("log.jsonl"));
+        fs::write(file.path(), b"{\"op_id\":1}\ninvalid\n{\"op_id\":2}\n").unwrap();
+        let error = file.read_all().unwrap_err();
+        assert!(error.message.ends_with("invalid JSONL at line 2"));
+    }
+
+    #[test]
     fn invalid_complete_lines_are_reported_by_number() {
         let dir = tempfile::tempdir().unwrap();
         let file = JsonlFile::new(dir.path().join("log.jsonl"));
