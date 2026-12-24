@@ -70,6 +70,18 @@ def engine(rust_binary):
     skip_unless_rust_can_serve()
 
 
+def wait_for_connections_to_start(connect):
+    """Wait until Python is done starting every connection opened so far.
+
+    A connection can answer before that, and Ctrl-C in between closes it under its thread, so it
+    gets no reply and one more line in the log. Connections are accepted in turn, so a later one
+    is handled only after that. A cancel request leaves nothing behind.
+    """
+    probe = connect(start=False)
+    probe.send(CancelRequest(1, 2))
+    probe.drain()
+
+
 class Recorder(Client):
     """A Client that keeps the bytes of every reply."""
 
@@ -443,11 +455,7 @@ def test_same_shutdown(engine, tmp_path, monkeypatch, slow_thread_start):
         with ServerProcess(implementation, tmp_path / implementation) as server:
             with clients(server.server_address[1]) as connect:
                 started, silent = connect(), connect(start=False)
-                silent.refused(SSLRequest())  # so that it is surely accepted
-                # Python closes a connection outright if Ctrl-C arrives while its thread is still
-                # being started. Connections are accepted in turn, so an answer to a later one
-                # shows that `silent` is past that.
-                connect(start=False).refused(SSLRequest())
+                wait_for_connections_to_start(connect)
                 status = server.interrupt()
                 started.drain()
                 silent.drain()
@@ -477,12 +485,7 @@ def test_same_log(engine, tmp_path, monkeypatch, slow_thread_start):
                     assert time.monotonic() < deadline
                     time.sleep(0.01)
                 connect().query("COMMIT")  # still connected when the server stops
-                # Its thread can answer before Python is done starting it, and Ctrl-C in between
-                # logs one more disconnection. A later connection is accepted only after that, and
-                # a cancel request leaves no line in the log.
-                probe = connect(start=False)
-                probe.send(CancelRequest(1, 2))
-                probe.drain()
+                wait_for_connections_to_start(connect)
                 server.interrupt()
             text = re.sub(r"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} ", "<time> ", server.errors())
         return re.sub(r"\('127\.0\.0\.1', \d+\)", "<client>", text).splitlines()
