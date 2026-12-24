@@ -457,7 +457,11 @@ def test_same_shutdown(engine, tmp_path, monkeypatch, slow_thread_start):
     assert rust == python
 
 
-def test_same_log(engine, tmp_path):
+@pytest.mark.parametrize("slow_thread_start", [False, True])
+def test_same_log(engine, tmp_path, monkeypatch, slow_thread_start):
+    if slow_thread_start:
+        monkeypatch.setitem(COMMANDS, "python", [sys.executable, "-c", SLOW_THREAD_START])
+
     def log(implementation):
         data_dir = tmp_path / implementation
         with ServerProcess(implementation, data_dir, "--log-queries") as server:
@@ -473,6 +477,12 @@ def test_same_log(engine, tmp_path):
                     assert time.monotonic() < deadline
                     time.sleep(0.01)
                 connect().query("COMMIT")  # still connected when the server stops
+                # Its thread can answer before Python is done starting it, and Ctrl-C in between
+                # logs one more disconnection. A later connection is accepted only after that, and
+                # a cancel request leaves no line in the log.
+                probe = connect(start=False)
+                probe.send(CancelRequest(1, 2))
+                probe.drain()
                 server.interrupt()
             text = re.sub(r"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} ", "<time> ", server.errors())
         return re.sub(r"\('127\.0\.0\.1', \d+\)", "<client>", text).splitlines()
