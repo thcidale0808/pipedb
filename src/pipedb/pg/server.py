@@ -29,7 +29,7 @@ from itertools import islice
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from struct import Struct
 from struct import error as StructError
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread, main_thread
 from time import monotonic
 
 from pipedb.core.interface import Database
@@ -200,11 +200,14 @@ class Server(ThreadingTCPServer):
         super().__init__((HOST, port), _Connection)
 
     def stop_on_sigint(self) -> None:
-        """Make Ctrl-C end ``serve_forever`` with ``KeyboardInterrupt``. Call from the main thread.
+        """Make Ctrl-C end ``serve_forever`` with ``KeyboardInterrupt``.
 
         Python's own handler raises wherever the main thread is, and the exception is lost if that
-        is a callback, such as the one that forgets the thread of a finished connection.
+        is a callback, such as the one that forgets the thread of a finished connection. Does
+        nothing off the main thread, which cannot set handlers, or if ``SIGINT`` is not Python's.
         """
+        if current_thread() is not main_thread():
+            return
         if signal.getsignal(signal.SIGINT) is signal.default_int_handler:  # not if it is ignored
             signal.signal(signal.SIGINT, self._interrupt)
 

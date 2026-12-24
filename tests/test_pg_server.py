@@ -1327,6 +1327,58 @@ def test_serve_stops_on_a_ctrl_c_during_a_callback(data_dir, monkeypatch):
         assert server.errors() == ""
 
 
+# The Python Server, but stuck closing, as when a statement or a client takes long.
+SLOW_CLOSE = """
+import time
+from pipedb.__main__ import main
+from pipedb.pg.server import Server
+def server_close(server):
+    print("closing", flush=True)
+    time.sleep(60)
+Server.server_close = server_close
+main()
+"""
+
+
+def test_a_second_ctrl_c_does_not_wait_for_the_close(data_dir, monkeypatch):
+    monkeypatch.setitem(COMMANDS, "python", [sys.executable, "-c", SLOW_CLOSE])
+    with ServerProcess("python", data_dir) as server:
+        server.process.send_signal(signal.SIGINT)
+        assert server.process.stdout.readline() == "closing\n"
+        assert server.interrupt() == 0
+        assert server.errors() == ""
+
+
+@pytest.mark.parametrize(
+    "launcher",
+    [
+        # SIGINT ignored, as for a background job of a shell.
+        "import signal; signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "from pipedb.__main__ import main; main()",
+        # Served off the main thread, which cannot set signal handlers.
+        "import threading; from pipedb.__main__ import main\n"
+        "thread = threading.Thread(target=main, daemon=True); thread.start(); thread.join()",
+    ],
+    ids=["ignored_sigint", "off_the_main_thread"],
+)
+def test_serve_without_its_ctrl_c_handler(data_dir, monkeypatch, launcher):
+    monkeypatch.setitem(COMMANDS, "python", [sys.executable, "-c", launcher])
+    with ServerProcess("python", data_dir) as server:
+        try:
+            if "SIG_IGN" in launcher:
+                server.process.send_signal(signal.SIGINT)
+                with pytest.raises(subprocess.TimeoutExpired):
+                    server.process.wait(timeout=1)
+            client = Client(server.server_address[1])
+            client.start()
+            assert client.query(CREATE) == [CommandComplete("CREATE TABLE")]
+            client.socket.close()
+        finally:
+            server.process.kill()
+            server.process.wait()
+        assert server.errors() == ""
+
+
 @pytest.mark.parametrize("arguments", [[], ["serve"], ["serve", "d", "--port", "70000"]])
 @pytest.mark.parametrize("implementation", IMPLEMENTATIONS)
 def test_bad_command_line(implementation, arguments):
