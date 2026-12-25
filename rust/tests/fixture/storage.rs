@@ -1,0 +1,136 @@
+//! A data directory as the fixtures hold one, and the commands run against it.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use pipedb::core::database::Database;
+use pipedb::error::{Code, Error, Result};
+use pipedb::types::{Input, Value};
+use serde_json::{Value as Json, json};
+
+use super::{entries, list, text};
+
+/// A temporary directory that the fixtures call `<TMP>`, with a data directory in it.
+pub struct Area(pub tempfile::TempDir);
+
+impl Area {
+    pub fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.0.path().join("db")
+    }
+
+    pub fn mask(&self, value: &Json) -> Json {
+        let tmp = tmp_of(&self.data_dir());
+        serde_json::from_str(&value.to_string().replace(&tmp, "<TMP>")).unwrap()
+    }
+
+    pub fn unmask(&self, value: &Json) -> Json {
+        let tmp = tmp_of(&self.data_dir());
+        serde_json::from_str(&value.to_string().replace("<TMP>", &tmp)).unwrap()
+    }
+
+    /// The files that the commands read, given as `[text, repeats]` pairs.
+    pub fn write_files(&self, files: &Json) {
+        for (name, pairs) in entries(files) {
+            let data: Vec<u8> = list(pairs)
+                .iter()
+                .flat_map(|pair| {
+                    let unit: Vec<u8> = text(&pair[0]).chars().map(|c| c as u8).collect();
+                    unit.repeat(usize::try_from(pair[1].as_u64().unwrap()).unwrap())
+                })
+                .collect();
+            fs::write(self.0.path().join(name), data).unwrap();
+        }
+    }
+
+    /// Open the data directory, run the commands and close; return every reply.
+    pub fn run(&self, commands: &[Json]) -> Json {
+        self.run_at(&self.data_dir(), commands)
+    }
+
+    pub fn run_at(&self, data_dir: &Path, commands: &[Json]) -> Json {
+        let mut replies = Vec::new();
+        match Database::open(data_dir) {
+            Ok(db) => {
+                replies.push(json!({"ok": null}));
+                for command in commands {
+                    replies.push(reply(run(&db, &self.unmask(command))));
+                }
+            }
+            Err(error) => replies.push(reply(Err(error))),
+        }
+        self.mask(&Json::from(replies))
+    }
+}
+
+pub fn reply(result: Result<Json>) -> Json {
+    match result {
+        Ok(value) => json!({"ok": value}),
+        Err(error) => json!({"error": {
+            "code": (error.code != Code::Internal).then(|| error.code.as_str()),
+            "message": error.message,
+            "csv": error.csv.map(|csv| {
+                json!({"op_ids": csv.op_ids, "chunk": csv.chunk, "row": csv.row})
+            }),
+        }}),
+    }
+}
+
+pub fn strings(items: &Json) -> Vec<String> {
+    list(items)
+        .iter()
+        .map(|item| text(item).to_owned())
+        .collect()
+}
+
+/// A command of the fixtures: `create_table`, `insert`, `insert_csv` or `scan`.
+pub fn run(db: &Database, command: &Json) -> Result<Json> {
+    match text(&command["op"]) {
+        "create_table" => {
+            let columns: Vec<(String, String)> = list(&command["columns"])
+                .iter()
+                .map(|column| (text(&column[0]).into(), text(&column[1]).into()))
+                .collect();
+            let sort_key = strings(&command["sort_key"]);
+            let op_id = db.create_table(text(&command["name"]), &columns, &sort_key)?;
+            Ok(json!(op_id))
+        }
+        "insert" => {
+            let rows: Vec<Input> = list(&command["rows"]).iter().map(Input::from).collect();
+            let columns = strings(&command["columns"]);
+            Ok(json!(db.insert_inputs(
+                text(&command["table"]),
+                &columns,
+                &rows
+            )?))
+        }
+        "insert_csv" => {
+            let path = Path::new(text(&command["path"]));
+            // A negative size is refused with the same message as zero.
+            let chunk_size = command["chunk_size"].as_u64().unwrap_or(0);
+            let chunk_size = usize::try_from(chunk_size).unwrap();
+            Ok(json!(db.insert_from_file(
+                text(&command["table"]),
+                path,
+                chunk_size
+            )?))
+        }
+        "scan" => {
+            let columns = (!command["columns"].is_null()).then(|| strings(&command["columns"]));
+            let rows = db
+                .scan(text(&command["table"]), columns.as_deref())?
+                .map(|row| Ok(row?.iter().map(Value::to_json).collect()))
+                .collect::<Result<Vec<Vec<Json>>>>()?;
+            Ok(json!(rows))
+        }
+        op => Err(Error::internal(format!("unknown op {op}"))),
+    }
+}
+
+/// The directory that holds `data_dir`, which the fixtures write as `<TMP>`.
+pub fn tmp_of(data_dir: &Path) -> String {
+    data_dir.parent().expect("a parent").display().to_string()
+}

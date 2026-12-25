@@ -2,6 +2,8 @@
 
 #![allow(dead_code)] // Each test binary uses its own part of this.
 
+pub mod storage;
+
 use std::fs;
 use std::path::Path;
 
@@ -42,4 +44,12 @@ fn normalized(value: &Json) -> Json {
 
 pub fn text(value: &Json) -> &str {
     value.as_str().expect("a string")
+}
+
+pub fn list(value: &Json) -> &[Json] {
+    value.as_array().expect("a list")
+}
+
+pub fn entries(value: &Json) -> impl Iterator<Item = (&String, &Json)> {
+    value.as_object().expect("an object").iter()
 }
