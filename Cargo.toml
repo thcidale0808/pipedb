@@ -25,5 +25,10 @@ rustix = { version = "1", features = ["fs"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 unicode-general-category = "1"
 
+# librdkafka's `configure` builds for the host, so it cannot cross-compile between the two Apple
+# targets, as CI does. CMake can.
+[target.'cfg(target_os = "macos")'.dependencies]
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build"] }
+
 [dev-dependencies]
 tempfile = "3"

@@ -5,7 +5,8 @@ clients such as `psql` and DBeaver, or as a Rust [library](#library).
 
 ## Setup
 
-pipedb runs on Linux and macOS, and needs Rust 1.89 or later. The crate is not
+pipedb runs on Linux and macOS, and needs Rust 1.89 or later. To build its Kafka
+client it also needs a C compiler, `make` and, on macOS, CMake. The crate is not
 published, so install the `pipedb` binary from a clone:
 
 ```bash
@@ -465,6 +466,97 @@ The Server also rejects `SET client_encoding` to anything but UTF8. It
 accepts a few more `SELECT` forms than this list, only so that DBeaver's
 data grid works.
 
+## Streams
+
+The [Server](#server) can read a Kafka topic into a Table. Create the Table,
+then the Stream that fills it:
+
+```sql
+CREATE TABLE clicks (id BIGINT, user TEXT, score DOUBLE PRECISION, ok BOOLEAN) ORDER BY (id);
+CREATE STREAM clicks_in INTO clicks FROM 'clicks' ENGINE KAFKA (brokers = '127.0.0.1:9092');
+```
+
+`INTO` names the Table, `FROM` the source, which for Kafka is a topic, and
+`ENGINE` says what kind of source it is. `KAFKA` is the only one so far. Its
+options are:
+
+| Option | Meaning |
+| --- | --- |
+| `brokers` | Required: `host:port`, or several separated by commas |
+| `group_id` | The consumer group that holds the Stream's offsets. By default a new one for this Stream, `pipedb-`, its name, `-` and a number |
+
+pipedb connects to the brokers in plaintext, without TLS or SASL.
+
+The Stream is saved in the data directory, and the Server starts it at once.
+Every later `pipedb serve` of that directory resumes it from the offsets its
+group committed, without another `CREATE STREAM`. A new group starts at the
+oldest record the topic still holds. Queries run while Streams insert.
+
+A Database opened as a [library](#library) saves a Stream but does not read
+from it, unless the program starts a
+`pipedb::stream::runner::StreamRunner`. There is no `DROP STREAM` or
+`ALTER STREAM` yet.
+
+### Records
+
+Each record's value is a JSON object with exactly the Table's columns:
+
+```json
+{"id": 1, "user": "ada", "score": 2.5, "ok": true}
+```
+
+`BIGINT` takes a whole number without a point or exponent, `DOUBLE PRECISION`
+any finite number, `TEXT` a string and `BOOLEAN` `true` or `false`. The
+record's key and headers are ignored.
+
+Records are inserted in batches, one Part each, once a batch has 10,000
+records or 16 MiB, or is a second old. A topic with a few records each second
+therefore makes many small Parts, which pipedb does not merge yet.
+
+### Replayed records
+
+Delivery is at least once. A Stream commits the offsets of a batch only after
+its Part is committed, so a crash never loses a record that Kafka still has.
+A crash, or a failed commit, between the two makes the Stream insert the
+batch again, and the Table then holds those rows twice. Nothing removes them.
+If that matters, give each record a unique ID, so that whoever reads the
+Table can tell a replayed row from a new one.
+
+Kafka removes old records by its retention settings. Records removed while
+the Server is stopped, or while a Stream is stopped, are lost.
+
+### Malformed records
+
+A record that is not such an object, including one without a value, stops its
+whole Stream. What came before it is inserted and committed; it and what
+follows are not, so it is never skipped. Queries and other Streams go on. The
+Server's log says where it is:
+
+```text
+Stream 'clicks_in' stopped, and reads no more until the Server restarts: [VALUE_INVALID] bad record in partition 0 at offset 42: Field 'id': Expected int, got str
+```
+
+Restarting the Server reads the same record, and stops there again. Kafka
+cannot change a record, so to go on you have to skip it. Stop the Server, then
+move the group past it with Kafka's own tool. The group is named in the line
+the Stream logs when it starts, `... as consumer group '...'`:
+
+```bash
+kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9092 \
+    --group pipedb-clicks_in-18f3a2 --topic clicks:0 \
+    --reset-offsets --to-offset 43 --execute
+```
+
+`clicks:0` is the topic and partition from the message, and the offset is one
+past the bad record. Kafka refuses while the group has members, which after a
+killed Server it has for about 10 seconds. To keep the record, send a
+corrected copy to the topic. Then start the Server again.
+
+### Failures
+
+While a broker is away, or a topic does not exist, the Stream logs it and
+keeps trying. It does the same when an insert fails, such as on a full disk.
+
 ## Errors
 
 The library returns `pipedb::error::Error`, which has a `code` and a
@@ -558,7 +650,8 @@ with `pipedb demo`.
 `cargo test` checks this README's SQL statements, unsupported examples, type
 names, error codes, SQLSTATEs and library program. CI also runs the
 walkthrough's `psql` commands and compares what they print, with
-`tests/walkthrough_check.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
+`tests/walkthrough_check.sh`, and the Stream tests against a Kafka broker,
+with `tests/kafka_check.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
 checks, and [docs/ci.md](docs/ci.md) for what runs on a pull request.
 
 ## Contributing

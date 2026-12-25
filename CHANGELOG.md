@@ -16,6 +16,8 @@ The first public version.
 - SQL: `CREATE TABLE`, `INSERT`, `SELECT` with `WHERE`, `ORDER BY` and `LIMIT`,
   `EXPLAIN` and `EXPLAIN ANALYZE`.
 - A Server for Postgres clients, tested with `psql` 18 and DBeaver.
+- Streams: `CREATE STREAM ... ENGINE KAFKA` inserts a Kafka topic's JSON
+  records into a Table, at least once, and resumes when the Server restarts.
 - The `pipedb` binary (`serve` and `demo`) and a Rust library.
 - MIT and Apache-2.0 licenses.
 
