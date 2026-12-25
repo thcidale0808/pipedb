@@ -94,6 +94,26 @@ class Area:
     def masked(self, value):
         return json.loads(self.mask(json.dumps(value)))
 
+    def image(self, name="db"):
+        """Every file and directory of a data directory: null, text or hex."""
+        data_dir = self.root / name
+        image = {}
+        for path in sorted(data_dir.rglob("*")):
+            key = path.relative_to(data_dir).as_posix()
+            if path.is_dir():
+                image[key] = None
+                continue
+            data = path.read_bytes()
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+            if text is None or path.suffix == ".col":
+                image[key] = {"hex": data.hex()}
+            else:
+                image[key] = self.mask(text)
+        return image
+
     def run(self, commands, name="db"):
         """Open the data directory, run the commands and close; return every reply."""
         engine = storage.PythonEngine(self.root / name)
@@ -141,6 +161,7 @@ def workload(area):
         "files": {"events.csv": segments((storage.CSV.encode(), 1))},
         "commands": area.masked(commands),
         "replies": replies,
+        "image": area.image(),
     }
 
 
