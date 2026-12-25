@@ -72,6 +72,26 @@ fn a_query_that_reads_no_catalog_still_fails() {
 }
 
 #[test]
+fn a_user_table_with_a_catalog_like_name_keeps_its_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    create(&db, "pg_mine", &[("ts", "int")], &["ts"]);
+    create(&db, "pg_index", &[("ts", "int")], &["ts"]);
+    let (log, lines) = log();
+    for sql in [
+        "SELECT nope FROM pg_mine",
+        "SELECT * FROM PG_MINE WHERE ts IN (1)",
+        "SELECT nope FROM public.pg_index",
+        "SELECT m.* FROM pg_mine m WHERE m.nope = 1",
+    ] {
+        let result = compat::execute(&db, sql, &[], &Session::default(), &log);
+        assert!(result.is_err(), "{sql}");
+        assert!(compat::describe(&db, sql).is_err(), "{sql}");
+    }
+    assert!(lines.lock().unwrap().is_empty());
+}
+
+#[test]
 fn explain_analyze_takes_parameters_and_reads_only_when_it_runs() {
     let dir = tempfile::tempdir().unwrap();
     let faults = Faults::default();
