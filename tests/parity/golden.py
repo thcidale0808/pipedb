@@ -11,6 +11,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from itertools import groupby
 from pathlib import Path
 
 import pytest
@@ -362,6 +363,17 @@ def csv_segments():
             yield segments((data, 1))
 
 
+def row_runs(rows):
+    """Runs of equal rows as ``[row, count]``, with each long string as ``[character, count]``."""
+
+    def short(value):
+        if isinstance(value, str) and len(value) > 100:
+            return [[character, len(list(run))] for character, run in groupby(value)]
+        return value
+
+    return [[[short(value) for value in row], len(list(run))] for row, run in groupby(rows)]
+
+
 def build_csv_failures(root):
     files = {}
     for index, (pairs, data) in enumerate(zip(csv_segments(), storage.csv_files(), strict=True)):
@@ -386,7 +398,7 @@ def build_csv_failures(root):
         cases[str(chunk_size)] = {
             "commands": area.masked(commands),
             "replies": replies[:-1],
-            "rows": len(replies[-1]["ok"]),
+            "rows": row_runs(replies[-1]["ok"]),
         }
     return {"files": files, "cases": cases}
 

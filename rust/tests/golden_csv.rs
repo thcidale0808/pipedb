@@ -15,8 +15,7 @@ fn check(case: &Json, files: &Json, name: &str) -> Area {
     let commands = list(&case["commands"]);
     let replies = area.run(commands);
     let expected = list(&case["replies"]);
-    // Where a case counts rows instead, it has no reply for the last scan.
-    assert!(list(&replies).len() >= expected.len() && !expected.is_empty());
+    assert_eq!(list(&replies).len(), expected.len(), "{name}");
     for (index, (actual, expected)) in list(&replies).iter().zip(expected).enumerate() {
         let command = match index {
             0 => "open".to_string(),
@@ -24,8 +23,26 @@ fn check(case: &Json, files: &Json, name: &str) -> Area {
         };
         assert_same(actual, expected, &format!("{name}: {command}"));
     }
-    assert_eq!(list(&replies).len(), commands.len() + 1, "{name}");
     area
+}
+
+/// Runs of equal rows as `[row, count]`, with each long string as `[character, count]`.
+fn row_runs(rows: &[Json]) -> Json {
+    let short = |value: &Json| match value.as_str() {
+        Some(text) if text.chars().count() > 100 => {
+            let characters: Vec<char> = text.chars().collect();
+            let runs = characters.chunk_by(|a, b| a == b);
+            runs.map(|run| json!([run[0].to_string(), run.len()]))
+                .collect()
+        }
+        _ => value.clone(),
+    };
+    rows.chunk_by(|a, b| a == b)
+        .map(|run| {
+            let row: Json = list(&run[0]).iter().map(short).collect();
+            json!([row, run.len()])
+        })
+        .collect()
 }
 
 #[test]
@@ -51,7 +68,7 @@ fn failures_report_the_same_chunk() {
         let name = format!("chunk size {chunk_size}");
         let area = check(case, &recorded["files"], &name);
         let scanned = area.run(&[json!({"op": "scan", "table": "events"})]);
-        let rows = list(&scanned[1]["ok"]).len() as u64;
-        assert_eq!(Some(rows), case["rows"].as_u64(), "{name}");
+        let rows = row_runs(list(&scanned[1]["ok"]));
+        assert_same(&rows, &case["rows"], &format!("{name}: rows"));
     }
 }
