@@ -60,8 +60,7 @@ jobs:
         uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release
-          manifest_path: rust/Cargo.toml
-          config: rust/release-plz.toml
+          config: release-plz.toml
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - id: tag
@@ -90,8 +89,7 @@ jobs:
       - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
         with:
           command: release-pr
-          manifest_path: rust/Cargo.toml
-          config: rust/release-plz.toml
+          config: release-plz.toml
         env:
           # A pull request opened with GITHUB_TOKEN does not start CI.
           GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}

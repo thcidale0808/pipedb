@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::process::Command;
 
-const README: &str = include_str!("../../README.md");
+const README: &str = include_str!("../README.md");
 const PROGRAM: &str = include_str!("../examples/library.rs");
 
 /// The content of the first block in `language` after `marker`.

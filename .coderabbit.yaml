@@ -14,14 +14,14 @@ reviews:
     ignore_usernames: ["dependabot[bot]"]
   path_filters:
     - "!**/Cargo.lock"
-    - "!rust/tests/fixtures/**"
-    - "!rust/tests/compat_cases.json"
+    - "!tests/fixtures/**"
+    - "!tests/compat_cases.json"
   path_instructions:
-    - path: "rust/src/**"
+    - path: "src/**"
       instructions: >-
         Data directories and the replies clients get must stay compatible. Check
         durability (fsync order, crash recovery) and locking closely.
-    - path: "rust/tests/**"
+    - path: "tests/**"
       instructions: >-
         Flag tests that can pass without exercising what they name, and changed
         fixtures that no change in behaviour explains.

@@ -1,7 +1,7 @@
 version: 2
 updates:
   - package-ecosystem: cargo
-    directory: /rust
+    directory: /
     schedule:
       interval: weekly
     # Give a bad release time to be noticed and yanked. Security updates do not wait.

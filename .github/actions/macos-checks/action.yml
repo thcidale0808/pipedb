@@ -7,14 +7,12 @@ runs:
     - run: rustup toolchain install stable --profile minimal --target x86_64-apple-darwin,aarch64-apple-darwin && rustup default stable
       shell: bash
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      with:
-        workspaces: rust
     - name: Rust tests
-      run: cargo test --locked --manifest-path rust/Cargo.toml
+      run: cargo test --locked
       shell: bash
     - name: Build for both Apple targets
       run: |
         for target in aarch64-apple-darwin x86_64-apple-darwin; do
-          cargo build --locked --release --manifest-path rust/Cargo.toml --target "$target"
+          cargo build --locked --release --target "$target"
         done
       shell: bash

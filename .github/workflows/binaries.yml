@@ -18,8 +18,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/binaries.yml
-      - rust/Cargo.toml
-      - rust/Cargo.lock
+      - Cargo.toml
+      - Cargo.lock
 
 permissions:
   contents: read
@@ -81,7 +81,6 @@ jobs:
           bin: pipedb
           archive: pipedb-$target
           target: ${{ matrix.target }}
-          manifest-path: rust/Cargo.toml
           locked: true
           checksum: sha256
           dry-run: true

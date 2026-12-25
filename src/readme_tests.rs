@@ -13,7 +13,7 @@ use crate::sql::parser::{
     UNSUPPORTED_STATEMENTS,
 };
 
-const README: &str = include_str!("../../README.md");
+const README: &str = include_str!("../README.md");
 
 /// The text under a heading, up to the next heading of the same or a higher level.
 fn section(title: &str) -> &'static str {

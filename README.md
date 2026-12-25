@@ -11,7 +11,7 @@ published, so install the `pipedb` binary from a clone:
 ```bash
 git clone https://github.com/thcidale0808/pipedb.git
 cd pipedb
-cargo install --locked --path rust
+cargo install --locked --path .
 ```
 
 Cargo puts it in `~/.cargo/bin`, which must be on your `PATH`.
@@ -204,7 +204,7 @@ EXPLAIN ANALYZE SELECT * FROM events WHERE ts >= 5;
 
 DBeaver fills its navigator with joins over the Postgres catalog, and the
 `psql` commands use them too. pipedb cannot run joins, so
-`rust/src/pg/compat.rs` has one rule per query that matters. Any other
+`src/pg/compat.rs` has one rule per query that matters. Any other
 catalog query returns no rows, and the Server logs a
 `No answer for a catalog query` warning with its SQL. To see every query
 a client sends, run `pipedb serve data --log-queries`.
@@ -217,7 +217,7 @@ The crate is also a library, which opens a data directory in your own program.
 Add it to a project from your clone:
 
 ```bash
-cargo add pipedb --path ../pipedb/rust
+cargo add pipedb --path ../pipedb
 ```
 
 It can do one thing the SQL cannot: insert a CSV file, one Part for each Chunk
@@ -541,8 +541,8 @@ removed. Data directories that they wrote open unchanged.
 ## Development
 
 ```bash
-cargo test --locked --manifest-path rust/Cargo.toml
-cargo run --manifest-path rust/Cargo.toml -- demo
+cargo test --locked
+cargo run -- demo
 ```
 
 The demo inserts rows with both insert methods into a temporary Database.
@@ -553,7 +553,7 @@ with `pipedb demo`.
 `cargo test` checks this README's SQL statements, unsupported examples, type
 names, error codes, SQLSTATEs and library program. CI also runs the
 walkthrough's `psql` commands and compares what they print, with
-`rust/tests/walkthrough_check.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
+`tests/walkthrough_check.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
 checks, and [docs/ci.md](docs/ci.md) for what runs on a pull request.
 
 ## Contributing
