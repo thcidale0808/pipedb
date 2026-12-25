@@ -3,13 +3,19 @@
 
 mod common;
 
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use common::*;
 use pipedb::core::database::Database;
 use pipedb::pg::catalog::Session;
 use pipedb::pg::compat;
-use pipedb::pg::server::Log;
+use pipedb::pg::messages::{
+    BackendMessage as B, Bind, FrontendMessage as F, Parse, StartupPhaseMessage,
+};
+use pipedb::pg::server::{Limits, Log, Server};
 use pipedb::sql::engine::QueryResult;
 use pipedb::types::{Row, Value};
 
@@ -88,4 +94,128 @@ fn explain_analyze_takes_parameters_and_reads_only_when_it_runs() {
     };
     assert!(root.contains("(actual rows=1 "), "{root}");
     assert!(!faults.seen("read_column").is_empty());
+}
+
+/// Just enough of a Postgres client to drive the Server.
+struct Client {
+    socket: TcpStream,
+    buffer: Vec<u8>,
+}
+
+impl Client {
+    fn connect(port: u16) -> Self {
+        let socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut client = Self {
+            socket,
+            buffer: Vec::new(),
+        };
+        let startup = StartupPhaseMessage::Startup {
+            parameters: vec![("user".into(), "ada".into())],
+            minor_version: 0,
+        };
+        client.socket.write_all(&startup.encode().unwrap()).unwrap();
+        client.until_ready();
+        client
+    }
+
+    fn send(&mut self, messages: &[F]) {
+        let bytes: Vec<u8> = messages.iter().flat_map(|m| m.encode().unwrap()).collect();
+        self.socket.write_all(&bytes).unwrap();
+    }
+
+    /// The next message, or `None` once the Server closes the connection.
+    fn receive(&mut self) -> Option<B> {
+        loop {
+            if let Some((message, used)) = B::decode(&self.buffer).unwrap() {
+                self.buffer.drain(..used);
+                return Some(message);
+            }
+            let mut chunk = [0; 4096];
+            let size = self.socket.read(&mut chunk).unwrap();
+            if size == 0 {
+                return None;
+            }
+            self.buffer.extend_from_slice(&chunk[..size]);
+        }
+    }
+
+    fn until_ready(&mut self) -> Vec<B> {
+        let mut messages = Vec::new();
+        loop {
+            match self.receive().expect("connection closed") {
+                B::ReadyForQuery(_) => return messages,
+                message => messages.push(message),
+            }
+        }
+    }
+}
+
+fn parse(sql: &str) -> F {
+    F::Parse(Parse {
+        statement: String::new(),
+        query: sql.into(),
+        param_types: Vec::new(),
+    })
+}
+
+fn execute_one_row() -> F {
+    F::Execute {
+        portal: String::new(),
+        max_rows: 1,
+    }
+}
+
+#[test]
+fn closing_the_database_ends_a_connection_with_a_suspended_portal() {
+    let next_steps = [
+        parse("COMMIT"),
+        F::Execute {
+            portal: String::new(),
+            max_rows: 0,
+        },
+    ];
+    for step in next_steps {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(open(dir.path()));
+        create(&db, "t", &[("a", "int")], &["a"]);
+        insert(&db, "t", &["a"], &[vec![int(1)], vec![int(2)]]);
+        let mut server = Server::bind(db.clone(), 0, Limits::default(), log().0).unwrap();
+        let port = server.address().port();
+        let shutdown = server.shutdown_handle();
+        let thread = std::thread::spawn(move || {
+            server.serve_forever();
+            server.close();
+        });
+
+        let mut client = Client::connect(port);
+        client.send(&[F::Query {
+            sql: "BEGIN".into(),
+        }]);
+        client.until_ready();
+        client.send(&[
+            parse("SELECT a FROM t"),
+            F::Bind(Bind::default()),
+            execute_one_row(),
+            F::Sync,
+        ]);
+        let replies = client.until_ready();
+        assert_eq!(replies.last(), Some(&B::PortalSuspended), "{replies:?}");
+
+        db.close();
+        client.send(&[step.clone(), F::Sync]);
+        let Some(B::ErrorResponse(error)) = client.receive() else {
+            panic!("expected an error after {step:?}");
+        };
+        assert_eq!(
+            (error.sqlstate(), error.field('S')),
+            (Some("57P01"), Some("FATAL"))
+        );
+        assert_eq!(client.receive(), None);
+
+        shutdown.shutdown();
+        thread.join().unwrap();
+    }
 }
