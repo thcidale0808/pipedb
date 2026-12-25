@@ -3,8 +3,10 @@
 
 mod fixture;
 
-use fixture::storage::{Area, contents, image};
-use fixture::{assert_same, list, load};
+use std::path::Path;
+
+use fixture::storage::{Area, contents, hex, image, unhex};
+use fixture::{assert_same, list, load, text};
 
 /// Run the recorded commands on a new directory, then compare the replies and the files.
 fn check_commands(name: &str) {
@@ -33,4 +35,31 @@ fn check_commands(name: &str) {
 #[test]
 fn commands_answer_and_write_as_recorded() {
     check_commands("storage_workload");
+}
+
+#[test]
+fn a_column_file_that_is_not_one_whole_stream_is_damaged() {
+    let recorded = load("storage_workload");
+    let (name, entry) = recorded["image"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(name, _)| name.ends_with(".col"))
+        .unwrap();
+    let read = |data: &[u8]| {
+        let image = serde_json::json!({name: {"hex": hex(data)}});
+        contents(Path::new("/tmp/db"), &image)[name].clone()
+    };
+    let clean = unhex(text(&entry["hex"]));
+    assert!(read(&clean).is_array(), "{}", read(&clean));
+    for damaged in [
+        [&clean[..], b"x"].concat(),         // trailing bytes
+        [&clean[..], &clean[14..]].concat(), // a second stream
+        clean[..clean.len() - 1].to_vec(),   // a truncated stream
+    ] {
+        assert_eq!(
+            read(&damaged),
+            serde_json::json!({"damaged": hex(&damaged)})
+        );
+    }
 }

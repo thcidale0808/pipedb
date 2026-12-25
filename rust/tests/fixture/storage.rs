@@ -143,6 +143,14 @@ pub fn unhex(text: &str) -> Vec<u8> {
         .collect()
 }
 
+/// The payload of a `.col` file, if what follows the header is one whole zlib stream.
+fn decompressed(stream: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = flate2::bufread::ZlibDecoder::new(stream);
+    let mut payload = Vec::new();
+    decoder.read_to_end(&mut payload).ok()?;
+    decoder.into_inner().is_empty().then_some(payload)
+}
+
 /// Every file and directory of a data directory, to compare what is in them: `.col` payloads
 /// decompressed and System Tables parsed.
 pub fn contents(data_dir: &Path, image: &Json) -> Json {
@@ -165,10 +173,9 @@ pub fn contents(data_dir: &Path, image: &Json) -> Json {
         } else if name.ends_with(".json") {
             parsed(&data)
         } else if name.ends_with(".col") && data.len() >= 14 {
-            let mut payload = Vec::new();
-            match flate2::read::ZlibDecoder::new(&data[14..]).read_to_end(&mut payload) {
-                Ok(_) => json!([hex(&data[..14]), hex(&payload)]),
-                Err(_) => json!({"damaged": hex(&data)}),
+            match decompressed(&data[14..]) {
+                Some(payload) => json!([hex(&data[..14]), hex(&payload)]),
+                None => json!({"damaged": hex(&data)}),
             }
         } else {
             json!(hex(&data))
