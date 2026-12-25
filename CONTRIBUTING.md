@@ -53,6 +53,9 @@ Run that until no fixture changes, then run the tests without the variable and
 review the diff. A reply added or removed still fails, and has to be edited by
 hand. The tests refuse the variable when `CI` is set.
 
+`rust/tests/python_data/` holds data directories written by the Python version
+of pipedb. pipedb has to keep opening them, so nothing rewrites that file.
+
 ## Pull requests
 
 - Keep one change to a pull request, with tests for what it changes.

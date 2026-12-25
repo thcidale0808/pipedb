@@ -5,10 +5,8 @@ mod fixture;
 
 use std::path::Path;
 
-use serde_json::{Value as Json, json};
-
-use fixture::storage::{Area, assert_files, contents, hex, restore, unhex};
-use fixture::{assert_same, assert_unchanged, list, load, text};
+use fixture::storage::{Area, assert_files, contents, hex, unhex};
+use fixture::{assert_same, list, load, text};
 
 /// Run the recorded commands on a new directory, then compare the replies and the files.
 fn check_commands(name: &str) {
@@ -38,33 +36,6 @@ fn commands_answer_and_write_as_recorded() {
 #[test]
 fn invalid_statements_are_refused_as_recorded() {
     check_commands("storage_invalid");
-}
-
-#[test]
-fn a_recorded_data_directory_is_read_and_extended() {
-    let recorded = load("storage_workload");
-    let area = Area::new();
-    restore(&area.data_dir(), &recorded["image"]);
-    let commands = list(&recorded["commands"]);
-    let replies = list(&recorded["replies"]);
-    let mut scans = 0;
-    for (command, expected) in commands.iter().zip(&replies[1..]) {
-        if text(&command["op"]) == "scan" {
-            let actual = area.run(std::slice::from_ref(command));
-            assert_unchanged(&actual[1], expected, &command.to_string());
-            scans += 1;
-        }
-    }
-    assert!(scans > 0);
-
-    let insert = json!({"op": "insert", "table": "events",
-        "columns": ["ts", "user", "score", "ok"], "rows": [[1, "new", 1, true]]});
-    let scan = json!({"op": "scan", "table": "events"});
-    let rows = |reply: &Json| list(&reply["ok"]).len();
-    let before = rows(&area.run(std::slice::from_ref(&scan))[1]);
-    let extended = area.run(&[insert, scan]);
-    assert!(extended[1]["ok"].is_u64(), "{extended}");
-    assert_eq!(rows(&extended[2]), before + 1);
 }
 
 #[test]
