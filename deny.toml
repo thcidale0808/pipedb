@@ -12,7 +12,7 @@ yanked = "deny"
 
 [licenses]
 # Permissive licences only. Add one when a new dependency needs it.
-allow = ["MIT", "Apache-2.0", "Zlib"]
+allow = ["MIT", "Apache-2.0", "Zlib", "BSD-2-Clause", "BSD-3-Clause"]
 # Do not require a licence of pipedb itself while it has `publish = false` in Cargo.toml.
 private = { ignore = true }
 
