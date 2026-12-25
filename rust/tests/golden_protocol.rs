@@ -1,9 +1,12 @@
-//! Replays the conversations the Python version's Server has with its clients.
+//! Replays the conversations the Python version's Server has with its clients, and its query log.
 
 mod fixture;
 
+use fancy_regex::Regex;
+use serde_json::Value as Json;
+
 use fixture::server::{Server, replay};
-use fixture::{entries, load};
+use fixture::{assert_same, entries, load};
 
 #[test]
 fn conversations_are_answered_as_recorded() {
@@ -12,7 +15,29 @@ fn conversations_are_answered_as_recorded() {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
         let mut server = Server::start(&data_dir, &[]);
-        replay(events, name, &mut server, &data_dir);
+        replay(events, name, &mut server, &data_dir, |_| {});
         server.interrupt();
     }
+}
+
+#[test]
+fn the_query_log_has_every_statement() {
+    let recorded = load("query_log");
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("data");
+    let mut server = Server::start(&data_dir, &["--log-queries"]);
+    let mut log = String::new();
+    let events = &recorded["events"];
+    replay(events, "the query log", &mut server, &data_dir, |server| {
+        log = server.interrupt();
+    });
+    let time = Regex::new(r"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} ").unwrap();
+    let client = Regex::new(r"\('127\.0\.0\.1', \d+\)").unwrap();
+    let log = time.replace_all(&log, "<time> ");
+    let log = client.replace_all(&log, "<client>");
+    assert_same(
+        &log.lines().collect::<Json>(),
+        &recorded["lines"],
+        "serve --log-queries",
+    );
 }

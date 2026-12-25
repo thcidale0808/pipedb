@@ -459,10 +459,13 @@ class Tap:
         return getattr(self.socket, name)
 
 
-def record(data_dir, exchange):
-    """Return everything the clients of ``exchange`` send and receive, in order."""
+def record(data_dir, exchange, *flags, finish=None):
+    """Return everything the clients of ``exchange`` send and receive, in order.
+
+    ``finish`` is called with the Server once the exchange is over.
+    """
     events = []
-    with protocol.ServerProcess("python", data_dir) as server:
+    with protocol.ServerProcess("python", data_dir, *flags) as server:
         with protocol.clients(server.server_address[1]) as connect:
             count = []
 
@@ -479,6 +482,8 @@ def record(data_dir, exchange):
 
             recorded.events = events
             exchange(recorded, data_dir)
+            if finish:
+                finish(server, recorded)
     for event in events:
         if event[0] is None:
             _, frames, frame = event
@@ -529,6 +534,32 @@ def build_protocol(root):
     return {name: record(root / name, exchange) for name, exchange in EXCHANGES.items()}
 
 
+def build_log(root):
+    """What ``--log-queries`` writes, and the exchange that makes it write that."""
+    logged = []
+
+    def exchange(connect, _):
+        client = connect()
+        client.query(protocol.CREATE)
+        client.run("SELECT a FROM t")
+        client.send(Terminate())
+        client.drain()
+        connect().socket.close()
+
+    def finish(server, connect):
+        while "disconnected" not in server.errors():
+            pass
+        connect.events.append(["await", "disconnected"])
+        connect().query("COMMIT")  # still connected when the server stops
+        connect.events.append(["interrupt"])
+        server.interrupt()
+        text = re.sub(r"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} ", "<time> ", server.errors())
+        logged.extend(re.sub(r"\('127\.0\.0\.1', \d+\)", "<client>", text).splitlines())
+
+    events = record(root / "log", exchange, "--log-queries", finish=finish)
+    return {"events": events, "lines": logged}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -542,6 +573,7 @@ BUILDERS = {
     "csv_failures": build_csv_failures,
     "csv_random": build_csv_random,
     "protocol": build_protocol,
+    "query_log": build_log,
 }
 
 
