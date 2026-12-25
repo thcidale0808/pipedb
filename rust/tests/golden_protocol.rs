@@ -55,6 +55,11 @@ fn the_first_catalog_queries_are_answered_as_recorded() {
 }
 
 #[test]
+fn catalog_queries_107_to_124_are_answered_as_recorded() {
+    converse("protocol_catalog_5");
+}
+
+#[test]
 fn more_catalog_queries_are_answered_as_recorded() {
     converse("protocol_catalog_2");
 }
