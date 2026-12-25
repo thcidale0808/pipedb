@@ -80,5 +80,7 @@ for name in python rust; do
     done | sed 's/ is not valid:.*/ is not valid/' >"$work/$name.psql"  # wording may differ
 done
 
+# The recorded output, which the Rust tests keep once the Python version is gone.
 cp "$work/python.psql" "${PSQL_OUTPUT:-/dev/null}"
+diff -u "$root/rust/tests/fixtures/psql.txt" "$work/python.psql"
 diff -u "$work/python.psql" "$work/rust.psql" && echo "psql prints the same from both Servers"
