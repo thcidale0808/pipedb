@@ -708,6 +708,10 @@ def build_protocol_catalog_3(root):
     return {"catalog_queries": record(root, catalog_queries(47, 69))}
 
 
+def build_protocol_catalog_4(root):
+    return {"catalog_queries": record(root, catalog_queries(69, 106))}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -731,6 +735,7 @@ BUILDERS = {
     "protocol_catalog_1": build_protocol_catalog_1,
     "protocol_catalog_2": build_protocol_catalog_2,
     "protocol_catalog_3": build_protocol_catalog_3,
+    "protocol_catalog_4": build_protocol_catalog_4,
 }
 
 
