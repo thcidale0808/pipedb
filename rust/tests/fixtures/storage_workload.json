@@ -1,0 +1,26 @@
+{
+"files":{
+"events.csv":[["score,ts,ok,user\n1.5, 7 ,TRUE,\"mul\nti, \"\"quoted\"\"\"\n-0.0,1_000,false,\u00c3\u00a9\u00f0\u009f\u0099\u0082\r\n1e16,\u00d9\u00a1\u00d9\u00a2,False,bob\n 1_0.5e-7 ,-9223372036854775808,true,bob\n5,9223372036854775807,true, padded \n",1]]
+},
+"commands":[
+{"op":"create_table","name":"events","columns":[["ts","int"],["user","str"],["score","float"],["ok","bool"]],"sort_key":["user","ts"]},
+{"op":"create_table","name":"empty","columns":[["id","int"]],"sort_key":["id"]},
+{"op":"insert","table":"events","columns":["user","ok","score","ts"],"rows":[["zed",true,3,2],["",false,1e-07,2],["zed",false,-0.0,1]]},
+{"op":"insert_csv","table":"events","path":"<TMP>/events.csv","chunk_size":2},
+{"op":"insert","table":"events","columns":["ts","user","score","ok"],"rows":[[-5,"bob",1.7976931348623157e+308,false]]},
+{"op":"scan","table":"events","columns":null},
+{"op":"scan","table":"events","columns":["score","ok"]},
+{"op":"scan","table":"empty","columns":null}
+],
+"replies":[
+{"ok":null},
+{"ok":1},
+{"ok":2},
+{"ok":3},
+{"ok":[4,5,6]},
+{"ok":7},
+{"ok":[[2,"",1e-07,false],[9223372036854775807," padded ",5.0,true],[-9223372036854775808,"bob",1.05e-06,true],[-5,"bob",1.7976931348623157e+308,false],[12,"bob",1e+16,false],[7,"mul\nti, \"quoted\"",1.5,true],[1,"zed",-0.0,false],[2,"zed",3.0,true],[1000,"\u00e9\ud83d\ude42",-0.0,false]]},
+{"ok":[[1e-07,false],[5.0,true],[1.05e-06,true],[1.7976931348623157e+308,false],[1e+16,false],[1.5,true],[-0.0,false],[3.0,true],[-0.0,false]]},
+{"ok":[]}
+]
+}
