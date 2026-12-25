@@ -60,6 +60,11 @@ fn more_catalog_queries_are_answered_as_recorded() {
 }
 
 #[test]
+fn catalog_queries_48_to_69_are_answered_as_recorded() {
+    converse("protocol_catalog_3");
+}
+
+#[test]
 fn the_query_log_has_every_statement() {
     let recorded = load("query_log");
     let dir = tempfile::tempdir().unwrap();
