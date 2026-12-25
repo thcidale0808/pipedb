@@ -664,6 +664,10 @@ def build_protocol_values(root):
     return {"values": record(root, values)}
 
 
+def build_protocol_catalog_values(root):
+    return {"catalog_values": record(root, protocol.catalog_values)}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -683,6 +687,7 @@ BUILDERS = {
     "protocol_plain": build_protocol_plain,
     "protocol_remaining": build_protocol_remaining,
     "protocol_values": build_protocol_values,
+    "protocol_catalog_values": build_protocol_catalog_values,
 }
 
 
