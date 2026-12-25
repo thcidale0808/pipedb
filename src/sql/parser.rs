@@ -11,6 +11,9 @@
 //! explain    := "EXPLAIN" ["ANALYZE"] select        (a select from a table)
 //! create     := "CREATE" "TABLE" table "(" ident type ("," ident type)* ")"
 //!               "ORDER" "BY" "(" ident ("," ident)* ")"    (no schema but public)
+//! stream     := "CREATE" "STREAM" ident "INTO" table "FROM" string "ENGINE" "KAFKA"
+//!               "(" option ("," option)* ")"
+//! option     := ident "=" string
 //! type       := "INT" | "INTEGER" | "BIGINT" | "FLOAT" | "REAL" | "DOUBLE" "PRECISION"
 //!             | "TEXT" | "VARCHAR" ["(" integer ")"] | "BOOLEAN"
 //! insert     := "INSERT" "INTO" table "(" ident ("," ident)* ")" "VALUES" row ("," row)*
@@ -630,8 +633,11 @@ impl Parser {
 
     fn parse_create(&mut self) -> Result<Statement> {
         self.expect_keyword("CREATE")?;
+        if self.at_word(&["stream"]) {
+            return self.parse_create_stream();
+        }
         if !self.at_keyword(&["TABLE"]) {
-            return Err(self.unsupported("only CREATE TABLE is supported"));
+            return Err(self.unsupported("only CREATE TABLE and CREATE STREAM are supported"));
         }
         self.advance();
         if self.at_word(&["if"]) && is_keyword(self.following(), &["NOT"]) {
@@ -667,6 +673,65 @@ impl Parser {
             sort_key,
             schema,
         })
+    }
+
+    fn parse_create_stream(&mut self) -> Result<Statement> {
+        self.expect_word("stream")?;
+        if self.at_word(&["if"]) && is_keyword(self.following(), &["NOT"]) {
+            return Err(self.unsupported("IF NOT EXISTS is not supported"));
+        }
+        let name = self.expect_ident("a stream name")?;
+        self.expect_keyword("INTO")?;
+        let start = self.position();
+        let (schema, table) = self.expect_table()?;
+        if let Some(schema) = schema.as_deref().filter(|schema| *schema != "public") {
+            let schema = pytext::repr_str(schema);
+            let message = format!("CREATE STREAM in schema {schema} is not supported");
+            return Err(unsupported_error(message, start));
+        }
+        self.expect_keyword("FROM")?;
+        let source = self.expect_string("the source, as text in quotes")?;
+        self.expect_word("engine")?;
+        if !self.at_word(&["kafka"]) {
+            if matches!(self.current().kind, TokenKind::Ident { quoted: false, .. }) {
+                let engine = self.upper();
+                return Err(self.unsupported(format!("ENGINE {engine} is not supported")));
+            }
+            return Err(self.error("expected an engine name"));
+        }
+        self.advance();
+        self.expect_op("(")?;
+        let mut options = vec![self.parse_stream_option()?];
+        while self.at_op(",") {
+            self.advance();
+            options.push(self.parse_stream_option()?);
+        }
+        self.expect_op(")")?;
+        Ok(Statement::CreateStream {
+            name,
+            table,
+            source,
+            engine: "kafka".into(),
+            options,
+            schema,
+        })
+    }
+
+    fn parse_stream_option(&mut self) -> Result<(String, String)> {
+        let name = self.expect_ident("an option name")?;
+        self.expect_op("=")?;
+        let value = self.expect_string("the option's value, as text in quotes")?;
+        Ok((name, value))
+    }
+
+    fn expect_string(&mut self, what: &str) -> Result<String> {
+        if !matches!(self.current().kind, TokenKind::Str(_)) {
+            return Err(self.error(&format!("expected {what}")));
+        }
+        match self.take_literal() {
+            Some(Literal::Str(text)) => Ok(text),
+            _ => Err(self.error(&format!("expected {what}"))),
+        }
     }
 
     fn reject_table_option(&self) -> Result<()> {

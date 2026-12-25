@@ -308,6 +308,17 @@ pub(crate) enum Statement {
         sort_key: Vec<String>,
         schema: Option<String>,
     },
+    CreateStream {
+        name: String,
+        table: String,
+        /// What the engine reads from.
+        source: String,
+        /// The lower-case name of a known Stream Engine.
+        engine: String,
+        /// The engine's options, in the order given.
+        options: Vec<(String, String)>,
+        schema: Option<String>,
+    },
     Insert {
         table: String,
         columns: Vec<String>,

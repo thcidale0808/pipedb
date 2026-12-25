@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::core::database::{Catalog, PartEntry, PartStats, TableDef};
 use crate::core::scan::OnRead;
+use crate::core::stream::StreamDef;
 use crate::error::{Code, Error, Result};
 use crate::pg::catalog::Session;
 use crate::sql::engine::{Backend, Engine, QueryResult, Rows};
@@ -201,6 +202,10 @@ impl Backend for MemoryDb {
             .collect();
         let sort_key: Vec<_> = sort_key.iter().map(String::as_str).collect();
         Ok(self.catalog.add_table(name, &columns, &sort_key))
+    }
+
+    fn create_stream(&self, stream: &StreamDef) -> Result<()> {
+        self.catalog.table(&stream.table).map(|_| ())
     }
 
     fn insert(&self, table: &str, columns: &[String], rows: &[Input]) -> Result<u64> {
