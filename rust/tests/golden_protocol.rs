@@ -50,6 +50,11 @@ fn catalog_values_are_answered_as_recorded() {
 }
 
 #[test]
+fn the_first_catalog_queries_are_answered_as_recorded() {
+    converse("protocol_catalog_1");
+}
+
+#[test]
 fn the_query_log_has_every_statement() {
     let recorded = load("query_log");
     let dir = tempfile::tempdir().unwrap();
