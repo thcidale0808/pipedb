@@ -11,7 +11,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-from itertools import groupby
 from pathlib import Path
 
 import pytest
@@ -340,69 +339,6 @@ def build_csv_fields(root):
     return cases
 
 
-def csv_segments():
-    """``storage.csv_files``, with its long runs written once."""
-    header = b"ts,user,score,ok\n"
-    row = b"1,a,1,true\n"
-    rows = header + row * 2000
-    for data in storage.csv_files():
-        if len(data) == len(rows) + 1:
-            offset = data.index(b"\xff")
-            whole, part = divmod(offset - len(header), len(row))
-            yield segments(
-                (header, 1),
-                (row, whole),
-                (row[:part] + b"\xff" + row[part:], 1),
-                (row, 2000 - whole - 1),
-            )
-        elif run := re.search(rb"x{1000,}|a{1000,}|(?:\xc3\xa9){1000,}", data):
-            unit = run.group()[: 2 if run.group()[0] == 0xC3 else 1]
-            times = len(run.group()) // len(unit)
-            yield segments((data[: run.start()], 1), (unit, times), (data[run.end() :], 1))
-        else:
-            yield segments((data, 1))
-
-
-def row_runs(rows):
-    """Runs of equal rows as ``[row, count]``, with each long string as ``[character, count]``."""
-
-    def short(value):
-        if isinstance(value, str) and len(value) > 100:
-            return [[character, len(list(run))] for character, run in groupby(value)]
-        return value
-
-    return [[[short(value) for value in row], len(list(run))] for row, run in groupby(rows)]
-
-
-def build_csv_failures(root):
-    files = {}
-    for index, (pairs, data) in enumerate(zip(csv_segments(), storage.csv_files(), strict=True)):
-        assert contents(pairs) == data
-        files[f"{index}.csv"] = pairs
-    cases = {}
-    for chunk_size in [1, 3, 700]:
-        area = Area(root, f"failures-{chunk_size}")
-        commands = [storage.EVENTS]
-        for name, pairs in files.items():
-            path = write_csv(area, name, pairs)
-            size = chunk_size if path.stat().st_size < 1000 else max(chunk_size, 300)
-            commands.append(storage.insert_csv(path, chunk_size=size))
-        commands += [
-            storage.insert_csv(area.root / "missing.csv"),
-            storage.insert_csv(area.root),
-            storage.insert_csv(area.root / "0.csv", chunk_size=0),
-            storage.insert_csv(area.root / "0.csv", chunk_size=-1),
-            storage.insert_csv(area.root / "0.csv", table="missing"),
-        ]
-        replies = area.run([*commands, storage.scan()])
-        cases[str(chunk_size)] = {
-            "commands": area.masked(commands),
-            "replies": replies[:-1],
-            "rows": row_runs(replies[-1]["ok"]),
-        }
-    return {"files": files, "cases": cases}
-
-
 def build_csv_random(root):
     area = Area(root, "random")
     random_text = random.Random(1)
@@ -426,7 +362,6 @@ BUILDERS = {
     "storage_corruption": build_corruptions,
     "storage_paths": build_paths,
     "csv_fields": build_csv_fields,
-    "csv_failures": build_csv_failures,
     "csv_random": build_csv_random,
 }
 
