@@ -94,6 +94,43 @@ class Area:
     def masked(self, value):
         return json.loads(self.mask(json.dumps(value)))
 
+    def image(self, name="db"):
+        """Every file and directory of a data directory: null, text or hex."""
+        data_dir = self.root / name
+        image = {}
+        for path in sorted(data_dir.rglob("*")):
+            key = path.relative_to(data_dir).as_posix()
+            if path.is_dir():
+                image[key] = None
+                continue
+            data = path.read_bytes()
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                text = None
+            if text is None or path.suffix == ".col":
+                image[key] = {"hex": data.hex()}
+            else:
+                image[key] = self.mask(text)
+        self.mask_offsets(data_dir, image)
+        return image
+
+    def mask_offsets(self, data_dir, image):
+        """Count the Operation Log offsets of ``recovery.json`` in the masked log.
+
+        The log holds the paths of CSV files, so its offsets depend on how long ``<TMP>`` is.
+        """
+        recovery, log = "_system/recovery.json", "_system/log.jsonl"
+        if isinstance(image.get(recovery), str) and (data_dir / log).is_file():
+            data = (data_dir / log).read_bytes()
+            root = str(self.root).encode()
+
+            def masked(match):
+                before = data[: int(match[2])].replace(root, b"<TMP>")
+                return f"{match[1]}{len(before)}"
+
+            image[recovery] = re.sub(r'("log": ?)(\d+)', masked, image[recovery])
+
     def run(self, commands, name="db"):
         """Open the data directory, run the commands and close; return every reply."""
         engine = storage.PythonEngine(self.root / name)
@@ -141,6 +178,7 @@ def workload(area):
         "files": {"events.csv": segments((storage.CSV.encode(), 1))},
         "commands": area.masked(commands),
         "replies": replies,
+        "image": area.image(),
     }
 
 
