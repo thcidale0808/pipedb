@@ -4,6 +4,7 @@ After a change in behaviour, write them again with ``python -m tests.parity.gold
 """
 
 import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -34,7 +35,21 @@ def build_sql(root):
         ]
 
 
-BUILDERS = {"sql": build_sql}
+def build_demo(root):
+    """The lines ``demo`` prints, with the JSON ones parsed and its temporary paths cut."""
+    command = [sys.executable, "-m", "pipedb", "demo"]
+    result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=60)
+    lines = []
+    for line in result.stdout.splitlines():
+        if line.startswith("{"):
+            line = json.loads(line)
+            if "path" in line.get("source", {}):
+                line["source"]["path"] = Path(line["source"]["path"]).name
+        lines.append(line)
+    return lines
+
+
+BUILDERS = {"sql": build_sql, "demo": build_demo}
 
 
 def build(name):
