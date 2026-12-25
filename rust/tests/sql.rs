@@ -3,7 +3,7 @@
 mod common;
 
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use common::*;
 use pipedb::core::database::Database;
@@ -21,18 +21,22 @@ struct Reads(Arc<Mutex<Vec<String>>>);
 
 impl Reads {
     fn hooks(&self) -> Hooks {
-        let reads = self.0.clone();
+        let reads = self.clone();
         Hooks::new(move |step| {
-            if let Step::ReadColumn(path) = step {
-                let part = path.parent().and_then(|part| part.file_name());
-                let part = part.unwrap().to_string_lossy().into_owned();
-                let mut parts = reads.lock().unwrap();
-                if parts.last() != Some(&part) {
-                    parts.push(part);
-                }
-            }
+            reads.record(&step);
             Ok(())
         })
+    }
+
+    fn record(&self, step: &Step<'_>) {
+        if let Step::ReadColumn(path) = step {
+            let part = path.parent().and_then(|part| part.file_name());
+            let part = part.unwrap().to_string_lossy().into_owned();
+            let mut parts = self.0.lock().unwrap();
+            if parts.last() != Some(&part) {
+                parts.push(part);
+            }
+        }
     }
 
     fn parts(&self) -> Vec<String> {
@@ -226,4 +230,49 @@ fn a_damaged_later_part_fails_the_result_for_good() {
     }
     assert_eq!(result.tag(), None);
     insert(&db, "t", &["a"], &[vec![int(30)]]);
+}
+
+/// A Database of five Parts that is closed while its first column is read.
+fn closing_on_read(dir: &std::path::Path, reads: &Reads) -> Arc<Database> {
+    let handle = Arc::new(OnceLock::<Weak<Database>>::new());
+    let (closer, reads) = (handle.clone(), reads.clone());
+    let hooks = Hooks::new(move |step| {
+        if let (Step::ReadColumn(_), Some(db)) = (&step, closer.get().and_then(Weak::upgrade)) {
+            db.close();
+        }
+        reads.record(&step);
+        Ok(())
+    });
+    let db = Arc::new(Database::open_with(dir, hooks).unwrap());
+    run(
+        &db,
+        "CREATE TABLE t (a BIGINT, b TEXT, c DOUBLE PRECISION, d BOOLEAN) ORDER BY (a, b)",
+    )
+    .unwrap();
+    fill(&db, 5);
+    handle.set(Arc::downgrade(&db)).unwrap();
+    db
+}
+
+#[test]
+fn closing_during_a_read_stops_a_sort_or_filter_at_the_first_part() {
+    for rest in ["ORDER BY c DESC", "WHERE c > 100"] {
+        let dir = tempfile::tempdir().unwrap();
+        let reads = Reads::default();
+        let db = closing_on_read(dir.path(), &reads);
+        let mut result = run(&db, &format!("SELECT a FROM t {rest}")).unwrap();
+        let error = result.next().unwrap().unwrap_err();
+        assert_eq!(error.code, Code::Locked, "{rest}");
+        assert_eq!(reads.parts(), ["000000000001"], "{rest}");
+    }
+}
+
+#[test]
+fn closing_during_a_read_stops_analyze_at_the_first_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let reads = Reads::default();
+    let db = closing_on_read(dir.path(), &reads);
+    let error = run(&db, "EXPLAIN ANALYZE SELECT a FROM t ORDER BY c").err();
+    assert_eq!(error.map(|error| error.code), Some(Code::Locked));
+    assert_eq!(reads.parts(), ["000000000001"]);
 }
