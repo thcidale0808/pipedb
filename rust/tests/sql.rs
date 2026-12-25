@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::fs;
 use std::sync::{Arc, Mutex};
 
 use common::*;
@@ -195,4 +196,34 @@ fn a_statement_without_rows_can_be_read_after_the_database_closes() {
         assert!(result.next().is_none());
         assert_eq!(result.tag(), Some(tag));
     }
+}
+
+#[test]
+fn a_damaged_later_part_fails_the_result_for_good() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    create(&db, "t", &[("a", "int")], &["a"]);
+    for start in [0, 10, 20] {
+        let rows: Vec<Row> = (start..start + 10).map(|a| vec![int(a)]).collect();
+        insert(&db, "t", &["a"], &rows);
+    }
+    fs::write(
+        dir.path().join("tables/t/parts/000000000002/a.col"),
+        b"broken",
+    )
+    .unwrap();
+
+    let session = Session::default();
+    let mut result = db
+        .execute("SELECT a FROM t WHERE a >= 0", &[], &session)
+        .unwrap();
+    for a in 0..10 {
+        assert_eq!(result.next().unwrap().unwrap(), [int(a)]);
+    }
+    for _ in 0..2 {
+        let error = result.next().unwrap().unwrap_err();
+        assert_eq!(error.code, Code::DataCorrupt);
+    }
+    assert_eq!(result.tag(), None);
+    insert(&db, "t", &["a"], &[vec![int(30)]]);
 }
