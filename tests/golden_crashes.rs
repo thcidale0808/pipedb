@@ -1,4 +1,4 @@
-//! Replays what the Python version leaves after an Operation is interrupted, and what it recovers.
+//! Replays what is left after an Operation is interrupted, and what is recovered.
 
 mod fixture;
 

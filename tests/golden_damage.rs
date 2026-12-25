@@ -1,4 +1,4 @@
-//! Replays how the Python version reports damaged files and unusable paths.
+//! Replays how damaged files and unusable paths are reported.
 
 mod fixture;
 

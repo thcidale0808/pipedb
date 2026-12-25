@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Each statement with the error that the Python parser gives for it.
+/// Each statement with the error that the parser gives for it.
 const MESSAGES: &[(&str, &str)] = &[
     (
         "SELECT * FROM t LIMIT 1 2",

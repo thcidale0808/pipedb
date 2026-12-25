@@ -1,11 +1,11 @@
-//! Flush files to disk as Python's `os.fsync` does.
+//! Flush files to disk with `fsync(2)`.
 
 use std::fs::File;
 use std::io;
 
 pub(crate) trait Fsync {
     /// `fsync(2)`. [`File::sync_all`] asks more of the drive on macOS, with `F_FULLFSYNC`, which
-    /// makes an insert many times slower than in the Python implementation.
+    /// makes an insert many times slower.
     fn fsync(&self) -> io::Result<()>;
 }
 

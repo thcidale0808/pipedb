@@ -19,7 +19,7 @@ pub type Captures = HashMap<&'static str, String>;
 
 const OWNER_OID: i64 = 10;
 const USER_SCHEMA: &str = "public";
-/// The settings in the order Python's `Settings.VALUES` has them.
+/// The settings, in the order that they are listed to a client.
 const SETTINGS: [&str; 20] = [
     "application_name",
     "client_encoding",

@@ -1,5 +1,4 @@
-//! Replays what the Python version does with a data directory: the reply to each command and the
-//! files it leaves.
+//! Replays what is done with a data directory: the reply to each command and the files it leaves.
 
 mod fixture;
 

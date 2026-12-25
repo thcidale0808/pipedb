@@ -1,5 +1,4 @@
-//! Replays how the Python version reads CSV files: what each field parses to, and which chunk
-//! fails.
+//! Replays how CSV files are read: what each field parses to, and which chunk fails.
 
 mod fixture;
 

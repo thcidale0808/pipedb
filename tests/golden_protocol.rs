@@ -1,4 +1,4 @@
-//! Replays the conversations the Python version's Server has with its clients, and its query log.
+//! Replays the Server's conversations with its clients, and its query log.
 
 mod fixture;
 

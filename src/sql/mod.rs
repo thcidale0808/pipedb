@@ -1,4 +1,4 @@
-//! The SQL engine, ported from `pipedb/sql`. The functions below are for the wire server.
+//! The SQL engine. The functions below are for the wire server.
 
 pub(crate) mod ast;
 mod binding;

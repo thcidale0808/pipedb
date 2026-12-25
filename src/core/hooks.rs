@@ -1,8 +1,7 @@
 //! Points in the storage code where tests can observe, fail or interrupt an operation.
 //!
-//! This stands in for the patching that the Python tests do. A hook that returns an error
-//! behaves like an exception raised there, so the operation cleans up. A hook that panics or
-//! exits the process behaves like a crash.
+//! A hook that returns an error fails the operation there, so that it cleans up. A hook that
+//! panics or exits the process behaves like a crash.
 
 use std::fmt;
 use std::path::Path;

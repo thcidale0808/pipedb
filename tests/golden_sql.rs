@@ -1,5 +1,5 @@
-//! Replays `tests/fixtures/sql.json`, which records what the Python version answers: statements,
-//! each described and then run, against one Database that they fill as they go.
+//! Replays `tests/fixtures/sql.json`, which records the answers to statements, each described
+//! and then run, against one Database that they fill as they go.
 
 mod fixture;
 
