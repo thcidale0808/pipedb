@@ -291,6 +291,11 @@ def parameters(connect, _):
     client.query(CREATE)
     client.query(INSERT)
     bind_each(client, INTEGER_PARAMETERS | OTHER_PARAMETERS)
+    refused_parameters(client)
+
+
+def refused_parameters(client):
+    """Bind what is refused, then insert numbers declared as float8 and numeric."""
     client.batch(Parse("", "SELECT a FROM t WHERE a = $1", (1082,)))
     client.batch(Parse("", "SELECT a FROM t WHERE a = $1"), Bind("", "", (None,)))
     client.batch(Parse("", "SELECT a FROM t"), Bind("", "", (b"1",)))

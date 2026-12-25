@@ -35,6 +35,11 @@ fn float_boolean_and_text_parameters_are_answered_as_recorded() {
 }
 
 #[test]
+fn remaining_and_refused_parameters_are_answered_as_recorded() {
+    converse("protocol_remaining");
+}
+
+#[test]
 fn the_query_log_has_every_statement() {
     let recorded = load("query_log");
     let dir = tempfile::tempdir().unwrap();
