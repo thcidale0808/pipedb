@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 import pipedb
+from pipedb.pg.messages import Flush, Parse, Query, Sync, Terminate
 
 from . import test_server as protocol
 from . import test_sql as sql
@@ -416,6 +417,118 @@ def build_csv_random(root):
     return {"files": files, "commands": area.masked(commands), "replies": area.run(commands)}
 
 
+# --- The wire protocol ------------------------------------------------------
+
+
+def without_regex_reason(frame):
+    """Leave out what the regex library said about a bad ``\\d`` pattern, which is its own."""
+    body = re.sub(rb" is not valid: [^\0]*", b" is not valid", frame[5:])
+    return frame[:1] + (len(body) + 4).to_bytes(4, "big") + body
+
+
+class Frames(list):
+    """The replies of one client, also written to the log of the whole exchange."""
+
+    def __init__(self, events, number):
+        super().__init__()
+        self.events = events
+        self.number = number
+
+    def append(self, frame):
+        super().append(frame)
+        self.events.append(["closed", self.number] if frame == b"closed" else [None, self, frame])
+
+
+class Tap:
+    """A socket that logs what is sent."""
+
+    def __init__(self, socket, events, number):
+        self.socket = socket
+        self.events = events
+        self.number = number
+
+    def sendall(self, data):
+        self.events.append(["send", self.number, latin1(data)])
+        self.socket.sendall(data)
+
+    def close(self):
+        self.events.append(["close", self.number])
+        self.socket.close()
+
+    def __getattr__(self, name):
+        return getattr(self.socket, name)
+
+
+def record(data_dir, exchange):
+    """Return everything the clients of ``exchange`` send and receive, in order."""
+    events = []
+    with protocol.ServerProcess("python", data_dir) as server:
+        with protocol.clients(server.server_address[1]) as connect:
+            count = []
+
+            def recorded(start=True, startup=protocol.STARTUP):
+                number = len(count)
+                count.append(number)
+                events.append(["connect", number])
+                client = connect(start=False)
+                client.socket = Tap(client.socket, events, number)
+                client.frames = Frames(events, number)
+                if start:
+                    client.start(startup)
+                return client
+
+            recorded.events = events
+            exchange(recorded, data_dir)
+    for event in events:
+        if event[0] is None:
+            _, frames, frame = event
+            frame = protocol.masked(frame, data_dir) if len(frame) > 1 else frame
+            if frame[:1] == b"E":
+                frame = without_regex_reason(frame)
+            event[:] = ["receive", frames.number, latin1(frame)]
+    return events
+
+
+def corrupt_data(connect, data_dir):
+    client = connect()
+    client.query(protocol.CREATE)
+    client.query(protocol.INSERT)
+    for path in data_dir.rglob("b.col"):
+        path.write_bytes(b"")
+        connect.events.append(["truncate", path.relative_to(data_dir).as_posix()])
+    client.query("SELECT b FROM t")
+    client.run("SELECT b FROM t")
+    client.query("COMMIT")
+
+
+def beyond_engine(connect, _):
+    client = connect()
+    statement = "SELECT 'a'::regclass FROM pg_catalog.pg_index"
+    client.query(statement)
+    client.run(statement)
+    client.send(Parse("", statement), Flush())
+    client.receive()
+    client.batch()
+    client.send(Query(statement), Sync(), Terminate())
+    client.drain()
+
+
+EXCHANGES = {
+    "startup": protocol.startup,
+    "simple_queries": protocol.simple_queries,
+    "errors": protocol.errors,
+    "extended_protocol": protocol.extended_protocol,
+    "beyond_engine": beyond_engine,
+    "malformed_messages": protocol.malformed_messages,
+    "huge_float_parameters": protocol.huge_float_parameters,
+    "corrupt_data": corrupt_data,
+}
+
+
+def build_protocol(root):
+    return {name: record(root / name, exchange) for name, exchange in EXCHANGES.items()}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -428,6 +541,7 @@ BUILDERS = {
     "csv_fields": build_csv_fields,
     "csv_failures": build_csv_failures,
     "csv_random": build_csv_random,
+    "protocol": build_protocol,
 }
 
 
