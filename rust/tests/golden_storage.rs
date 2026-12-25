@@ -1,11 +1,12 @@
-//! Replays what the Python version replies to each command on a data directory.
+//! Replays what the Python version does with a data directory: the reply to each command and the
+//! files it leaves.
 
 mod fixture;
 
-use fixture::storage::Area;
+use fixture::storage::{Area, contents, image};
 use fixture::{assert_same, list, load};
 
-/// Run the recorded commands on a new directory, then compare the replies.
+/// Run the recorded commands on a new directory, then compare the replies and the files.
 fn check_commands(name: &str) {
     let recorded = load(name);
     let area = Area::new();
@@ -21,9 +22,15 @@ fn check_commands(name: &str) {
         };
         assert_same(actual, expected, &format!("{name}: {command}"));
     }
+    let data_dir = area.data_dir();
+    assert_same(
+        &contents(&data_dir, &image(&data_dir)),
+        &contents(&data_dir, &recorded["image"]),
+        &format!("{name}: the files written"),
+    );
 }
 
 #[test]
-fn commands_reply_as_recorded() {
+fn commands_answer_and_write_as_recorded() {
     check_commands("storage_workload");
 }
