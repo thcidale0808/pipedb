@@ -11,6 +11,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+import pytest
+
 import pipedb
 
 from . import test_server as protocol
@@ -165,11 +167,27 @@ def workload(area):
     }
 
 
+def build_invalid_statements(root):
+    """The commands of ``storage.test_invalid_statements_fail_alike``."""
+    area = Area(root, "invalid")
+    captured = []
+
+    def compare(_start, _tmp_path, commands, setup=(storage.EVENTS,)):
+        captured.extend([*setup, *commands])
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(storage, "compare", compare)
+        storage.test_invalid_statements_fail_alike(None, None)
+    replies = area.run(captured)
+    return {"files": {}, "commands": captured, "replies": replies, "image": area.image()}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
     "serve": build_serve,
     "storage_workload": lambda root: workload(Area(root, "workload")),
+    "storage_invalid": build_invalid_statements,
 }
 
 

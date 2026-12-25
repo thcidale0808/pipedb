@@ -40,6 +40,11 @@ fn commands_answer_and_write_as_recorded() {
 }
 
 #[test]
+fn invalid_statements_are_refused_as_recorded() {
+    check_commands("storage_invalid");
+}
+
+#[test]
 fn a_recorded_data_directory_is_read_and_extended() {
     let recorded = load("storage_workload");
     let area = Area::new();
