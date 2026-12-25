@@ -1,4 +1,4 @@
-//! Checked against what Python pipedb does; see `tests/parity/compat_cases.py`.
+//! Checked against the cases in `tests/compat_cases.json`.
 
 use std::sync::LazyLock;
 
@@ -11,7 +11,7 @@ use crate::pg::compat::rules::RULES;
 use crate::pg::compat::text::blank_literals;
 
 static CASES: LazyLock<Json> = LazyLock::new(|| {
-    let text = include_str!("../../../../tests/parity/compat_cases.json");
+    let text = include_str!("../../../tests/compat_cases.json");
     serde_json::from_str(text).expect("valid JSON")
 });
 

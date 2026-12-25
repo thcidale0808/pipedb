@@ -4,9 +4,6 @@ description: Everything macOS has to prove. The arm64 job and its Intel fallback
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-      with:
-        python-version: "3.14"
     - run: rustup toolchain install stable --profile minimal --target x86_64-apple-darwin,aarch64-apple-darwin && rustup default stable
       shell: bash
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -14,13 +11,6 @@ runs:
         workspaces: rust
     - name: Rust tests
       run: cargo test --locked --manifest-path rust/Cargo.toml
-      shell: bash
-    # The parity tests are skipped without this binary, so the build must come first.
-    - name: Python and parity tests
-      run: |
-        cargo build --locked --manifest-path rust/Cargo.toml
-        pip install -e ".[dev]"
-        pytest -rs
       shell: bash
     - name: Build for both Apple targets
       run: |

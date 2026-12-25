@@ -1,168 +1,39 @@
 # pipedb
 
-A small column-oriented database in Python. Use it from Python, through
-its DB-API driver, or from Postgres clients such as `psql` and DBeaver.
+A small column-oriented database written in Rust. Use it from Postgres
+clients such as `psql` and DBeaver, or as a Rust [library](#library).
 
 ## Setup
 
-pipedb needs Python 3.11 or later and has no other dependencies.
+pipedb runs on Linux and macOS, and needs Rust 1.89 or later. The crate is not
+published, so install the `pipedb` binary from a clone:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+git clone https://github.com/thcidale0808/pipedb.git
+cd pipedb
+cargo install --locked --path rust
 ```
+
+Cargo puts it in `~/.cargo/bin`, which must be on your `PATH`.
 
 ## Walkthrough
 
-These steps use one Table, `events`, from every client. Run them in
-order, in an empty directory with the virtual environment active. They
-create the data directory `data` there; delete it to start again.
-
-Only one process can have a data directory open, so each Python step
-closes the Database before the next one opens it.
-
-### Python
-
-`pipedb.open(path)` creates the data directory if needed and locks it
-until the `with` block ends.
-
-```python
-from pathlib import Path
-
-import pipedb
-
-Path("events.csv").write_text("ts,user,score\n3,cam,1.5\n4,ada,4.5\n5,bob,2.0\n")
-
-with pipedb.open("data") as db:
-    db.create_table(
-        "events",
-        columns=[("ts", "int"), ("user", "str"), ("score", "float")],
-        sort_key=["ts"],
-    )
-    db.insert_from_statement(
-        "events", columns=["ts", "user", "score"], values=[(2, "bob", 3.0), (1, "ada", 2.5)]
-    )
-    print(db.insert_from_file("events", "events.csv", chunk_size=2))
-
-    for row in db.scan("events", columns=["ts", "user"]):
-        print(row)
-```
-
-```text
-[3, 4]
-(1, 'ada')
-(2, 'bob')
-(3, 'cam')
-(4, 'ada')
-(5, 'bob')
-```
-
-Creating a Table and each insert from a statement return one Operation
-ID. A CSV insert returns one per Chunk of `chunk_size` rows, here 3 and 4.
-Each insert and each Chunk writes one Part, so `events` now has three.
-`db.scan` reads the rows in Sort Key order.
-
-`db.execute` runs [SQL](#sql), with `?` or `$1` for parameters. Its result
-yields the rows and has their `columns`:
-
-```python
-import pipedb
-
-with pipedb.open("data") as db:
-    result = db.execute(
-        "SELECT user, score FROM events WHERE score >= ? ORDER BY score DESC", [2.5]
-    )
-    print([name for name, _ in result.columns])
-    print(list(result))
-```
-
-```text
-['user', 'score']
-[('ada', 4.5), ('bob', 3.0), ('ada', 2.5)]
-```
-
-### EXPLAIN ANALYZE
-
-`EXPLAIN` shows a Query Plan without reading any Part. `EXPLAIN ANALYZE`
-also runs the Query and shows what each Operator did:
-
-```python
-import pipedb
-
-with pipedb.open("data") as db:
-    for (line,) in db.execute(
-        "EXPLAIN ANALYZE SELECT user FROM events"
-        " WHERE ts >= 3 AND score >= 2 ORDER BY score DESC LIMIT 1"
-    ):
-        print(line)
-```
-
-```text
-Project (user) (actual rows=1 time=0.146 ms)
-  ->  Limit (1) (actual rows=1 time=0.145 ms)
-        ->  Sort (score DESC) (actual rows=1 time=0.145 ms)
-              ->  Filter (ts >= 3 AND score >= 2) (actual rows=2 time=0.142 ms)
-                    ->  Scan events (parts 2 of 3, 1 pruned) cols=[ts, user, score] (actual rows=3 time=0.139 ms parts_read=2 bytes_read=174)
-Planning Time: 0.038 ms
-Execution Time: 0.160 ms
-```
-
-Read it from the bottom up, because each Operator takes rows from the one
-indented under it:
-
-- `Scan` skipped one of the three Parts: its `ts` values are 1 and 2, so
-  it cannot match `ts >= 3`. It read the other two Parts, three rows and
-  174 bytes. `cols` lists the only columns it read.
-- `Filter` kept two of those rows.
-- `Sort` is there because `score` is not the Sort Key. `ORDER BY ts`
-  would need no `Sort`, because the rows already arrive in that order.
-- `Limit` took one row from `Sort`, and `Project` kept the `user` column.
-
-An Operator's time includes the Operators under it.
-
-### DB-API
-
-`pipedb.connect(path)` opens the same data directory with the standard
-Python database interface ([PEP 249](https://peps.python.org/pep-0249/)).
-Parameters are written `?`.
-
-```python
-import pipedb
-from pipedb import dbapi
-
-with pipedb.connect("data") as connection:
-    cursor = connection.cursor()
-    cursor.executemany(
-        "INSERT INTO events (ts, user, score) VALUES (?, ?, ?)",
-        [(6, "cam", 3.5), (7, "ada", 1.0)],
-    )
-    print(cursor.rowcount)
-
-    cursor.execute("SELECT ts, score FROM events WHERE user = ?", ("ada",))
-    print(cursor.fetchall())
-
-    try:
-        cursor.execute("SELECT * FROM missing")
-    except dbapi.ProgrammingError as error:
-        print(error.code, "-", error)
-```
-
-```text
-2
-[(1, 2.5), (4, 4.5), (7, 1.0)]
-TABLE_NOT_FOUND - [TABLE_NOT_FOUND] Table 'missing' does not exist
-```
-
-`executemany` writes all its rows as one Part. Every `INSERT` commits at
-once, so `commit()` does nothing and there is no `rollback()`.
+These steps use one Table, `events`. Run them in order, in an empty directory.
+They create the data directory `data` there; delete it to start again. The
+`psql` commands need the Postgres client; any Postgres client or driver can
+connect in its place.
 
 ### psql
 
-Start the Server in one terminal:
+Start the [Server](#server) in one terminal. It creates the data directory if
+needed, and locks it, so no other process can open it:
 
 ```bash
-python -m pipedb serve data
+pipedb serve data
+```
+
+```text
+Serving data on 127.0.0.1:5432 (Ctrl-C stops)
 ```
 
 Then connect from another. Any Postgres client works the same way:
@@ -175,11 +46,96 @@ Then connect from another. Any Postgres client works the same way:
 | Password | any, or none |
 | SSL mode | `prefer` or `disable`; the Server has no TLS |
 
+Create the Table and insert three batches of rows:
+
 ```bash
+psql -h 127.0.0.1 -c 'CREATE TABLE events (ts BIGINT, user TEXT, score DOUBLE PRECISION) ORDER BY (ts)'
+psql -h 127.0.0.1 -c "INSERT INTO events (ts, user, score) VALUES (2, 'bob', 3.0), (1, 'ada', 2.5)"
+psql -h 127.0.0.1 -c "INSERT INTO events (ts, user, score) VALUES (3, 'cam', 1.5), (4, 'ada', 4.5)"
+psql -h 127.0.0.1 -c "INSERT INTO events (ts, user, score) VALUES (5, 'bob', 2.0)"
+```
+
+Each `INSERT` writes one Part, so `events` now has three. Rows come back in
+Sort Key order:
+
+```bash
+psql -h 127.0.0.1 -c "SELECT ts, user FROM events"
+```
+
+```text
+ ts | user
+----+------
+  1 | ada
+  2 | bob
+  3 | cam
+  4 | ada
+  5 | bob
+(5 rows)
+```
+
+### EXPLAIN ANALYZE
+
+`EXPLAIN` shows a Query Plan without reading any Part. `EXPLAIN ANALYZE`
+also runs the Query and shows what each Operator did:
+
+```bash
+psql -h 127.0.0.1 -c "EXPLAIN ANALYZE SELECT user FROM events WHERE ts >= 3 AND score >= 2 ORDER BY score DESC LIMIT 1"
+```
+
+```text
+                                                                  QUERY PLAN
+-----------------------------------------------------------------------------------------------------------------------------------------------
+ Project (user) (actual rows=1 time=0.272 ms)
+   ->  Limit (1) (actual rows=1 time=0.272 ms)
+         ->  Sort (score DESC) (actual rows=1 time=0.271 ms)
+               ->  Filter (ts >= 3 AND score >= 2) (actual rows=2 time=0.268 ms)
+                     ->  Scan events (parts 2 of 3, 1 pruned) cols=[ts, user, score] (actual rows=3 time=0.267 ms parts_read=2 bytes_read=176)
+ Planning Time: 0.028 ms
+ Execution Time: 0.282 ms
+(7 rows)
+```
+
+Read it from the bottom up, because each Operator takes rows from the one
+indented under it:
+
+- `Scan` skipped one of the three Parts: its `ts` values are 1 and 2, so
+  it cannot match `ts >= 3`. It read the other two Parts, three rows and
+  176 bytes. `cols` lists the only columns it read.
+- `Filter` kept two of those rows.
+- `Sort` is there because `score` is not the Sort Key. `ORDER BY ts`
+  would need no `Sort`, because the rows already arrive in that order.
+- `Limit` took one row from `Sort`, and `Project` kept the `user` column.
+
+An Operator's time includes the Operators under it.
+
+### Parameters and changes
+
+Parameters are written `$1`, `$2` and so on. Postgres drivers send them for
+you; `psql` 16 or later can too, with `\bind`:
+
+```bash
+psql -h 127.0.0.1 <<'SQL'
+SELECT ts, score FROM events WHERE user = $1 \bind ada \g
+SQL
+```
+
+```text
+ ts | score
+----+-------
+  1 |   2.5
+  4 |   4.5
+(2 rows)
+```
+
+Insert two more rows, then select the newest:
+
+```bash
+psql -h 127.0.0.1 -c "INSERT INTO events (ts, user, score) VALUES (6, 'cam', 3.5), (7, 'ada', 1.0)"
 psql -h 127.0.0.1 -c "SELECT * FROM events WHERE ts >= 5"
 ```
 
 ```text
+INSERT 0 2
  ts | user | score
 ----+------+-------
   5 | bob  |     2
@@ -187,6 +143,8 @@ psql -h 127.0.0.1 -c "SELECT * FROM events WHERE ts >= 5"
   7 | ada  |     1
 (3 rows)
 ```
+
+Every `INSERT` commits at once:
 
 ```bash
 psql -h 127.0.0.1 -c "INSERT INTO events (ts, user, score) VALUES (8, 'dan', 5.0)"
@@ -246,17 +204,96 @@ EXPLAIN ANALYZE SELECT * FROM events WHERE ts >= 5;
 
 DBeaver fills its navigator with joins over the Postgres catalog, and the
 `psql` commands use them too. pipedb cannot run joins, so
-`src/pipedb/pg/compat.py` has one rule per query that matters. Any other
+`rust/src/pg/compat.rs` has one rule per query that matters. Any other
 catalog query returns no rows, and the Server logs a
 `No answer for a catalog query` warning with its SQL. To see every query
-a client sends, run `python -m pipedb serve data --log-queries`.
+a client sends, run `pipedb serve data --log-queries`.
 
-Stop the Server with Ctrl-C in its terminal before opening `data` from
-Python again.
+Stop the Server with Ctrl-C in its terminal when you are done.
+
+## Library
+
+The crate is also a library, which opens a data directory in your own program.
+Add it to a project from your clone:
+
+```bash
+cargo add pipedb --path ../pipedb/rust
+```
+
+It can do one thing the SQL cannot: insert a CSV file, one Part for each Chunk
+of `chunk_size` rows. This `src/main.rs` creates its own data directory,
+`library-data`, so run it once, or delete that directory first:
+
+```rust
+use std::path::Path;
+
+use pipedb::core::database::Database;
+use pipedb::error::Result;
+use pipedb::pg::catalog::Session;
+use pipedb::types::Value;
+
+fn main() -> Result<()> {
+    std::fs::write("events.csv", "ts,user,score\n3,cam,1.5\n4,ada,4.5\n5,bob,2.0\n")?;
+
+    // Creates the data directory if needed, and locks it.
+    let db = Database::open(Path::new("library-data"))?;
+    let columns = ["ts", "user", "score"].map(String::from);
+    db.create_table(
+        "events",
+        &[("ts", "int"), ("user", "str"), ("score", "float")]
+            .map(|(name, kind)| (name.to_string(), kind.to_string())),
+        &["ts".to_string()],
+    )?;
+    db.insert_from_statement(
+        "events",
+        &columns,
+        &[
+            vec![Value::Int(2), Value::Str("bob".into()), Value::Float(3.0)],
+            vec![Value::Int(1), Value::Str("ada".into()), Value::Float(2.5)],
+        ],
+    )?;
+    println!("{:?}", db.insert_from_file("events", Path::new("events.csv"), 2)?);
+
+    for row in db.scan("events", Some(&columns[..2]))? {
+        println!("{:?}", row?);
+    }
+
+    let result = db.execute(
+        "SELECT user, score FROM events WHERE score >= $1 ORDER BY score DESC",
+        &[Value::Float(2.5)],
+        &Session::default(),
+    )?;
+    for row in result {
+        println!("{:?}", row?);
+    }
+
+    db.close();
+    Ok(())
+}
+```
+
+`cargo run` prints:
+
+```text
+[3, 4]
+[Int(1), Str("ada")]
+[Int(2), Str("bob")]
+[Int(3), Str("cam")]
+[Int(4), Str("ada")]
+[Int(5), Str("bob")]
+[Str("ada"), Float(4.5)]
+[Str("bob"), Float(3.0)]
+[Str("ada"), Float(2.5)]
+```
+
+Creating a Table and each insert from values return one Operation ID. A CSV
+insert returns one per Chunk, here 3 and 4. `scan` reads the rows in Sort Key
+order, and `execute` runs one statement of [SQL](#sql), with `$1` or `?` for
+parameters.
 
 ## SQL
 
-`db.execute` and the DB-API take one statement at a time, with an optional
+The library's `execute` takes one statement at a time, with an optional
 `;` at the end. A client of the [Server](#server) can send several at once:
 
 ```sql
@@ -282,19 +319,19 @@ DEALLOCATE ALL;
 - `BEGIN`, `COMMIT`, `ROLLBACK` and `SET` are accepted but do nothing:
   `ROLLBACK` cannot undo an `INSERT`.
 
-| Type | Also written | Python |
+| Type | Also written | In the library |
 | --- | --- | --- |
-| `BIGINT` | `INT`, `INTEGER` | `int`, 64 bits |
-| `DOUBLE PRECISION` | `FLOAT`, `REAL` | `float`, finite |
-| `TEXT` | `VARCHAR`, `VARCHAR(n)`; `n` is ignored | `str` |
-| `BOOLEAN` | | `bool` |
+| `BIGINT` | `INT`, `INTEGER` | `int`, `Value::Int`, 64 bits |
+| `DOUBLE PRECISION` | `FLOAT`, `REAL` | `float`, `Value::Float`, finite |
+| `TEXT` | `VARCHAR`, `VARCHAR(n)`; `n` is ignored | `str`, `Value::Str` |
+| `BOOLEAN` | | `bool`, `Value::Bool` |
 
 No column can hold `NULL`.
 
 ### Unsupported SQL
 
-pipedb recognises the SQL below but does not run it, and raises
-`SQL_UNSUPPORTED`. Other text that is not in the grammar raises
+pipedb recognises the SQL below but does not run it, and fails with
+`SQL_UNSUPPORTED`. Other text that is not in the grammar fails with
 `SQL_SYNTAX`.
 
 Statements that start with `ABORT`, `ALTER`, `ANALYZE`, `CALL`,
@@ -420,24 +457,23 @@ data grid works.
 
 ## Errors
 
-Exceptions derived from `pipedb.errors.PipeDBError` expose `code` and
-`message`, and display as `[CODE] message`. The DB-API driver raises the
-matching PEP 249 exception from `pipedb.dbapi`, with the same `code`.
-Postgres clients receive the SQLSTATE; `\errverbose` shows it in `psql`.
+The library returns `pipedb::error::Error`, which has a `code` and a
+`message`, and displays as `[CODE] message`. Postgres clients receive the
+message and the SQLSTATE; `\errverbose` shows the SQLSTATE in `psql`.
 
-| Code | SQLSTATE | DB-API exception | Meaning |
-| --- | --- | --- | --- |
-| `PIPEDB_ERROR` | `XX000` | `DatabaseError` | Base error |
-| `LOCKED` | `57P01` | `OperationalError` | The data directory is locked or the Database is closed |
-| `TABLE_EXISTS` | `42P07` | `ProgrammingError` | A Table with that name already exists |
-| `TABLE_NOT_FOUND` | `42P01` | `ProgrammingError` | The requested Table does not exist |
-| `SCHEMA_INVALID` | `42000` | `ProgrammingError` | Invalid Table definition or mismatched columns, including a CSV header |
-| `VALUE_INVALID` | `22000` | `DataError` | Invalid value, including a bad CSV record |
-| `DATA_CORRUPT` | `XX001` | `InternalError` | Stored data is corrupt |
-| `PART_WRITE_FAILED` | `58030` | `OperationalError` | A CSV Chunk could not be read or committed |
-| `PARAM_COUNT` | `42P02` | `ProgrammingError` | More or fewer values than the statement has parameters |
-| `SQL_SYNTAX` | `42601` | `ProgrammingError` | The SQL is not valid |
-| `SQL_UNSUPPORTED` | `0A000` | `NotSupportedError` | The SQL uses a feature in [Unsupported SQL](#unsupported-sql) |
+| Code | SQLSTATE | Meaning |
+| --- | --- | --- |
+| `PIPEDB_ERROR` | `XX000` | Base error |
+| `LOCKED` | `57P01` | The data directory is locked or the Database is closed |
+| `TABLE_EXISTS` | `42P07` | A Table with that name already exists |
+| `TABLE_NOT_FOUND` | `42P01` | The requested Table does not exist |
+| `SCHEMA_INVALID` | `42000` | Invalid Table definition or mismatched columns, including a CSV header |
+| `VALUE_INVALID` | `22000` | Invalid value, including a bad CSV record |
+| `DATA_CORRUPT` | `XX001` | Stored data is corrupt |
+| `PART_WRITE_FAILED` | `58030` | A CSV Chunk could not be read or committed |
+| `PARAM_COUNT` | `42P02` | More or fewer values than the statement has parameters |
+| `SQL_SYNTAX` | `42601` | The SQL is not valid |
+| `SQL_UNSUPPORTED` | `0A000` | The SQL uses a feature in [Unsupported SQL](#unsupported-sql) |
 
 The Server has more SQLSTATEs for problems with a connection or its
 parameters:
@@ -455,12 +491,15 @@ parameters:
 | `XX000` | Internal error; the Server's log has the details |
 
 If a CSV Chunk fails, earlier Chunks stay committed and processing stops.
-`pipedb.errors.CsvInsertError` reports the number of committed Chunks
-(`committed_chunks`), their `op_ids`, the failed zero-based `chunk`, and
-the one-based data-record `row` when a specific row failed. The CSV
-header is excluded from row numbering.
+The error's `csv` field then has the `op_ids` of the committed Chunks, the
+failed zero-based `chunk`, and the one-based data-record `row` when a specific
+row failed. The CSV header is excluded from row numbering.
 
 ## Server
+
+`pipedb serve [--port PORT] [--log-queries] DATA_DIR` runs the Server. The
+port is 5432 by default, and 0 picks a free one. `--log-queries` logs the SQL
+that clients send to stderr.
 
 The Server holds the data directory lock until Ctrl-C stops it, after
 statements in progress finish (for up to 10 seconds). It has no
@@ -483,69 +522,27 @@ text or the binary format, except that `numeric` parameters must be text.
 `BEGIN`, `COMMIT` and `ROLLBACK` undo nothing, because every `INSERT`
 commits at once; a result read in batches stays open between them.
 
-## Rust version
+## Data directories
 
-`rust/` holds a port of pipedb to Rust: the database and the Server,
-without the Python API or the DB-API driver. It reads and writes the same
-data directory, and answers clients as the Python version does. Timings
-and compressed bytes differ, and so does the wording of the error for an
-invalid `psql` `\d` pattern. It needs Rust 1.89 or later.
-
-Build it from the repository root:
-
-```bash
-cargo build --release --manifest-path rust/Cargo.toml
-```
-
-Then start the Server, and connect to it with [psql](#psql) or
-[DBeaver](#dbeaver) as above. It creates `data` if needed, and takes
-`--port` and `--log-queries` like the Python one:
-
-```bash
-rust/target/release/pipedb serve data
-```
-
-Stop it with Ctrl-C. Only one Server, of either version, can have a data
-directory open. The demo is there too:
-
-```bash
-rust/target/release/pipedb demo
-```
-
-To test it, run its own tests, and then the ones that compare it with the
-Python version. Those use the debug build, or the binary that
-`PIPEDB_RUST_BINARY` names, and are skipped if there is none:
-
-```bash
-cargo test --manifest-path rust/Cargo.toml
-cargo build --manifest-path rust/Cargo.toml
-pytest tests/parity
-```
-
-With Docker, `tests/parity/psql_check.sh` also runs psql 18 against both
-Servers and compares what it prints.
-
-The Python version is the reference, so a change to what it does needs the
-same change in Rust.
+Data directories written by the earlier Python version of pipedb open
+unchanged.
 
 ## Development
 
-GitHub Actions runs these checks, and the Rust and parity tests on Linux and
-macOS, on every pull request. See [docs/ci.md](docs/ci.md).
-
 ```bash
-pytest           # run tests
-ruff check .     # lint
-ruff format .    # format
-python -m pipedb demo # run the demo
+cargo test --locked --manifest-path rust/Cargo.toml
+cargo run --manifest-path rust/Cargo.toml -- demo
 ```
 
 The demo inserts rows with both insert methods into a temporary Database.
 It prints the Operation IDs, the raw records from the Catalog, Operation
-Log and Part Registry, and the recovery marker.
+Log and Part Registry, and the recovery marker. An installed binary runs it
+with `pipedb demo`.
 
-`tests/test_readme.py` runs this README's Python, SQL and `psql` snippets
-and checks the output shown.
+`cargo test` checks this README: its SQL statements, unsupported examples,
+type names, error codes and SQLSTATEs, and the replies to the walkthrough's
+later `psql` commands. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
+checks, and [docs/ci.md](docs/ci.md) for what runs on a pull request.
 
 ## Contributing
 

@@ -80,64 +80,20 @@ jobs:
           workspaces: rust
       - run: cargo check --locked --all-targets
 
-  python-lint:
-    name: Python format and lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
-      - run: pip install -e ".[dev]"
-      - run: ruff check .
-      - run: ruff format --check .
-
-  python-test:
-    name: Python and parity tests (${{ matrix.os }}, ${{ matrix.python }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest]
-        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: ${{ matrix.python }}
-      - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
-      # The parity tests are skipped without this binary, so the build must come first.
-      - run: cargo build --locked --manifest-path rust/Cargo.toml
-      - run: pip install -e ".[dev]"
-      - run: pytest -rs
-
   psql:
-    name: psql 18 against both servers
+    name: psql 18 against the server
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.14"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: rust
       - run: cargo build --locked --release --manifest-path rust/Cargo.toml
-      - run: pip install -e .
-      - run: tests/parity/psql_check.sh
+      - run: rust/tests/psql_check.sh
 
   dependencies:
     name: Dependency advisories, licences and sources
@@ -177,8 +133,6 @@ jobs:
       - rust-lint
       - rust-test
       - rust-msrv
-      - python-lint
-      - python-test
       - psql
       - dependencies
       - workflows

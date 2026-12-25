@@ -1,5 +1,7 @@
 # pipedb v2 uses a SQL plan tree and the Postgres wire protocol
 
+> **Later note:** pipedb is now written only in Rust. The Python package and its in-process DB-API driver, `pipedb.connect`, described below were removed. The Python types named below are the column types `int`, `float`, `str` and `bool`.
+
 pipedb v2 supports `SELECT` with `WHERE`, `ORDER BY` and `LIMIT`, along with `CREATE TABLE` and `INSERT ... VALUES`. These statements map to the v1 `Database` methods. `BEGIN`, `COMMIT`, `ROLLBACK` and `SET` are accepted but change no data.
 
 The planner turns a parsed query into a tree of Operators (`Scan`, `Filter`, `Sort`, `Limit` and `Project`). It decides which Parts and columns to read and whether a sort is needed. It prunes Parts using Part Stats, the minimum and maximum Sort Key tuples stored in each Part's Part Registry entry. The planner adds a `Sort` only when the query specifies an `ORDER BY` that is not a prefix of the Sort Key.

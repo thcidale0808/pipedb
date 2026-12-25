@@ -16,5 +16,14 @@ The first public version.
 - SQL: `CREATE TABLE`, `INSERT`, `SELECT` with `WHERE`, `ORDER BY` and `LIMIT`,
   `EXPLAIN` and `EXPLAIN ANALYZE`.
 - A Server for Postgres clients, tested with `psql` 18 and DBeaver.
-- A Rust version of the database and the Server.
+- The `pipedb` binary (`serve` and `demo`) and a Rust library.
 - MIT and Apache-2.0 licenses.
+
+### Removed
+
+- **Breaking:** the Python package, the Python API and the DB-API driver
+  `pipedb.connect`. Run `pipedb serve DATA_DIR` and connect with any Postgres
+  driver, or use the Rust library. Data directories written by the Python
+  version open unchanged.
+- **Breaking:** the `file_type` argument of file inserts and the
+  `pipedb.errors` classes. Error codes remain.
