@@ -358,6 +358,8 @@ mod tests {
             ("-1.25e2", ColumnType::Float, Value::Float(-125.0)),
             (" café ", ColumnType::Str, Value::Str(" café ".into())),
             ("TrUe", ColumnType::Bool, Value::Bool(true)),
+            ("FALSE", ColumnType::Bool, Value::Bool(false)),
+            ("9223372036854775807", ColumnType::Int, Value::Int(i64::MAX)),
         ] {
             assert_eq!(CsvField(text).parse(column_type).unwrap(), expected);
         }
@@ -376,6 +378,24 @@ mod tests {
                 ColumnType::Bool,
                 "Expected true or false in a CSV field",
             ),
+            (
+                "1",
+                ColumnType::Bool,
+                "Expected true or false in a CSV field",
+            ),
+            (
+                "0",
+                ColumnType::Bool,
+                "Expected true or false in a CSV field",
+            ),
+            (
+                "yes",
+                ColumnType::Bool,
+                "Expected true or false in a CSV field",
+            ),
+            ("bad", ColumnType::Float, "Invalid float CSV field"),
+            ("inf", ColumnType::Float, "Float must be finite"),
+            ("-inf", ColumnType::Float, "Float must be finite"),
         ] {
             let error = CsvField(text).parse(column_type).unwrap_err();
             assert_eq!(error.message, message);

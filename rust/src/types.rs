@@ -250,6 +250,33 @@ mod tests {
             ColumnType::Float.validate(&Input::Int(42)).unwrap(),
             Value::Float(42.0)
         );
+        for (value, column_type, expected) in [
+            (Input::Int(i64::MIN), ColumnType::Int, Value::Int(i64::MIN)),
+            (Input::Int(i64::MAX), ColumnType::Int, Value::Int(i64::MAX)),
+            (Input::Float(1.25), ColumnType::Float, Value::Float(1.25)),
+            (
+                Input::Str(String::new()),
+                ColumnType::Str,
+                Value::Str(String::new()),
+            ),
+            (
+                Input::Str("café 🐍".into()),
+                ColumnType::Str,
+                Value::Str("café 🐍".into()),
+            ),
+            (Input::Bool(true), ColumnType::Bool, Value::Bool(true)),
+            (Input::Bool(false), ColumnType::Bool, Value::Bool(false)),
+        ] {
+            assert_eq!(column_type.validate(&value).unwrap(), expected);
+        }
+        for column_type in [
+            ColumnType::Int,
+            ColumnType::Float,
+            ColumnType::Str,
+            ColumnType::Bool,
+        ] {
+            column_type.validate(&Input::None).unwrap_err();
+        }
         for (value, column_type, message) in [
             (Input::Bool(true), ColumnType::Int, "Expected int, got bool"),
             (Input::None, ColumnType::Str, "Expected str, got NoneType"),
@@ -267,6 +294,48 @@ mod tests {
                 Input::Float(f64::INFINITY),
                 ColumnType::Float,
                 "Float must be finite",
+            ),
+            (
+                Input::Float(f64::NEG_INFINITY),
+                ColumnType::Float,
+                "Float must be finite",
+            ),
+            (
+                Input::Float(f64::NAN),
+                ColumnType::Float,
+                "Float must be finite",
+            ),
+            (
+                Input::integer("-9223372036854775809".into()),
+                ColumnType::Int,
+                "Integer is outside the int64 range",
+            ),
+            (
+                Input::Float(1.0),
+                ColumnType::Int,
+                "Expected int, got float",
+            ),
+            (
+                Input::Str("1".into()),
+                ColumnType::Int,
+                "Expected int, got str",
+            ),
+            (
+                Input::Bool(true),
+                ColumnType::Float,
+                "Expected float, got bool",
+            ),
+            (
+                Input::Str("1.0".into()),
+                ColumnType::Float,
+                "Expected float, got str",
+            ),
+            (Input::Int(1), ColumnType::Bool, "Expected bool, got int"),
+            (Input::Int(0), ColumnType::Bool, "Expected bool, got int"),
+            (
+                Input::Str("true".into()),
+                ColumnType::Bool,
+                "Expected bool, got str",
             ),
         ] {
             assert_eq!(column_type.validate(&value).unwrap_err().message, message);
@@ -296,7 +365,17 @@ mod tests {
         for name in ["a", "_", "Event_42"] {
             Identifier(name).validate().unwrap();
         }
-        for name in ["", "42event", "a-b", "a b", "café", "../events", "name\n"] {
+        for name in [
+            "",
+            "42event",
+            "a-b",
+            "a b",
+            "café",
+            "../events",
+            "a/b",
+            "a\\b",
+            "name\n",
+        ] {
             Identifier(name).validate().unwrap_err();
         }
     }
