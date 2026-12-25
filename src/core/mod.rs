@@ -12,4 +12,5 @@ pub mod lock;
 pub mod part;
 pub mod python;
 pub mod scan;
+pub mod stream;
 pub mod system;

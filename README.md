@@ -424,6 +424,9 @@ CREATE TABLE t (a INT, PRIMARY KEY (a)) ORDER BY (a);
 CREATE TABLE t (a INT NOT NULL) ORDER BY (a);
 CREATE TABLE t (a INT[]) ORDER BY (a);
 CREATE TABLE t (a INT) PARTITION BY (a) ORDER BY (a);
+CREATE STREAM IF NOT EXISTS s INTO events FROM 'events' ENGINE KAFKA (brokers = '127.0.0.1:9092');
+CREATE STREAM s INTO other.events FROM 'events' ENGINE KAFKA (brokers = '127.0.0.1:9092');
+CREATE STREAM s INTO events FROM 'events' ENGINE RABBITMQ (brokers = '127.0.0.1:9092');
 
 -- INSERT
 INSERT INTO events VALUES (1, 'ada', 2.5);
@@ -455,6 +458,7 @@ ROLLBACK TO SAVEPOINT s;
 SHOW work_mem;
 INSERT INTO pg_type (oid) VALUES (1);
 CREATE TABLE pg_type (a INT) ORDER BY (a);
+CREATE STREAM s INTO pg_type FROM 'events' ENGINE KAFKA (brokers = '127.0.0.1:9092');
 ```
 
 The Server also rejects `SET client_encoding` to anything but UTF8. It

@@ -12,9 +12,10 @@ use crate::core::insert::Insertion;
 use crate::core::lock::DirLock;
 use crate::core::python::PyPath;
 use crate::core::scan::SnapshotScan;
+use crate::core::stream::{StreamDef, StreamStore};
 use crate::core::system::SystemTables;
 use crate::error::{Code, Error, Result};
-use crate::types::{ColumnType, Input, Row, Value};
+use crate::types::{ColumnType, Identifier, Input, Row, Value};
 
 #[derive(Debug, Clone)]
 pub struct TableDef {
@@ -163,6 +164,15 @@ impl Database {
             hooks: &self.hooks,
         }
         .create(name, columns, sort_key)
+    }
+
+    /// Save a Stream.
+    pub fn create_stream(&self, stream: &StreamDef) -> Result<()> {
+        Identifier(&stream.name).validate()?;
+        stream.validate()?;
+        let mut state = self.open_state()?;
+        TableDef::find(&mut state.system, &stream.table)?;
+        StreamStore(&self.data_dir).add(stream)
     }
 
     /// Insert rows as one Part and return the Operation ID.
