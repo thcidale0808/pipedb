@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ from pathlib import Path
 import pytest
 
 import pipedb
-from pipedb.pg.messages import Flush, Parse, Query, Sync, Terminate
+from pipedb.pg.messages import Bind, Execute, Flush, Parse, Query, Sync, Terminate
 
 from .. import test_readme as readme
 from ..psql_queries import COMMANDS
@@ -593,6 +594,27 @@ def build_protocol_integers(root):
     return {"integer parameters": record(root, integer_parameters)}
 
 
+# float8, float4, bool, text and name.
+PLAIN_PARAMETERS = (701, 700, 16, 25, 19)
+
+
+def plain_parameters(connect, _):
+    client = connect()
+    client.query(protocol.CREATE)
+    client.query(protocol.INSERT)
+    columns = {oid: protocol.OTHER_PARAMETERS[oid] for oid in PLAIN_PARAMETERS}
+    protocol.bind_each(client, columns)
+    # Binary values that match a row, which a wrong byte order or width would miss.
+    matching = [(701, "c", struct.pack("!d", 0.5)), (700, "c", struct.pack("!f", 0.5))]
+    for oid, column, data in [*matching, (16, "d", b"\1")]:
+        sql = f"SELECT a FROM t WHERE {column} = $1"
+        client.batch(Parse("", sql, (oid,)), Bind("", "", (data,), (1,)), Execute())
+
+
+def build_protocol_plain(root):
+    return {"float, boolean and text parameters": record(root, plain_parameters)}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -609,6 +631,7 @@ BUILDERS = {
     "query_log": build_log,
     "walkthrough": build_walkthrough,
     "protocol_integers": build_protocol_integers,
+    "protocol_plain": build_protocol_plain,
 }
 
 
