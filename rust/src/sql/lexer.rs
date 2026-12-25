@@ -28,7 +28,7 @@ const OPERATORS: &[&str] = &[
 ];
 
 /// Postgres operators that pipedb recognises but has no token for.
-const UNSUPPORTED_OPERATORS: &[&str] = &[
+pub(crate) const UNSUPPORTED_OPERATORS: &[&str] = &[
     "::", "||", "/", "%", "[", "]", "~", "^", "&", "|", "#", "!~", "@>", "<@", "->", "->>",
 ];
 

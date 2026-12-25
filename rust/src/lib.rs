@@ -5,3 +5,6 @@ pub mod error;
 pub mod pg;
 pub mod sql;
 pub mod types;
+
+#[cfg(test)]
+mod readme_tests;
