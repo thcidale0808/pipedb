@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
+use fancy_regex::Regex;
 use pipedb::core::database::Database;
 use pipedb::error::{Code, Error, Result};
 use pipedb::types::{Input, Value};
@@ -215,7 +217,33 @@ pub fn image(data_dir: &Path) -> Json {
     }
     let mut image = BTreeMap::new();
     walk(data_dir, data_dir, &mut image);
+    let tmp = tmp_of(data_dir);
+    shift_log_offsets(data_dir, &mut image, |log, offset| {
+        let before = String::from_utf8_lossy(&log[..offset.min(log.len())]);
+        before.replace(&tmp, "<TMP>").len()
+    });
     image.into_iter().collect()
+}
+
+/// The offsets in `recovery.json` point into the Operation Log, which holds the paths of CSV
+/// files, so an image counts them in the masked log, where they do not depend on `<TMP>`.
+fn shift_log_offsets(
+    data_dir: &Path,
+    image: &mut BTreeMap<String, Json>,
+    shift: impl Fn(&[u8], usize) -> usize,
+) {
+    static OFFSET: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"("log": ?)(\d+)"#).unwrap());
+    let Ok(log) = fs::read(data_dir.join("_system/log.jsonl")) else {
+        return;
+    };
+    if let Some(Json::String(recovery)) = image.get_mut("_system/recovery.json") {
+        *recovery = OFFSET
+            .replace_all(recovery, |found: &fancy_regex::Captures<'_>| {
+                let offset = found[2].parse().expect("an offset");
+                format!("{}{}", &found[1], shift(&log, offset))
+            })
+            .into_owned();
+    }
 }
 
 /// Write the files of an image, or of the changes to one, where `false` removes a path.
@@ -257,5 +285,20 @@ pub fn restore(data_dir: &Path, image: &Json) {
                 fs::write(&path, data).expect("written");
             }
         }
+    }
+    if let Some(Json::String(recovery)) = image.get("_system/recovery.json") {
+        let tmp = tmp_of(data_dir);
+        let mut written = BTreeMap::from([(
+            "_system/recovery.json".to_string(),
+            Json::from(recovery.replace("<TMP>", &tmp)),
+        )]);
+        shift_log_offsets(data_dir, &mut written, |log, offset| {
+            // The offset in the file that has as many bytes before it once masked.
+            let masked = String::from_utf8_lossy(log).replace(&tmp, "<TMP>");
+            let before = &masked.as_bytes()[..offset.min(masked.len())];
+            String::from_utf8_lossy(before).replace("<TMP>", &tmp).len()
+        });
+        let recovery = text(&written["_system/recovery.json"]);
+        fs::write(data_dir.join("_system/recovery.json"), recovery).expect("written");
     }
 }

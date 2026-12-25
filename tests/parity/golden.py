@@ -114,7 +114,24 @@ class Area:
                 image[key] = {"hex": data.hex()}
             else:
                 image[key] = self.mask(text)
+        self.mask_offsets(data_dir, image)
         return image
+
+    def mask_offsets(self, data_dir, image):
+        """Count the Operation Log offsets of ``recovery.json`` in the masked log.
+
+        The log holds the paths of CSV files, so its offsets depend on how long ``<TMP>`` is.
+        """
+        recovery, log = "_system/recovery.json", "_system/log.jsonl"
+        if isinstance(image.get(recovery), str) and (data_dir / log).is_file():
+            data = (data_dir / log).read_bytes()
+            root = str(self.root).encode()
+
+            def masked(match):
+                before = data[: int(match[2])].replace(root, b"<TMP>")
+                return f"{match[1]}{len(before)}"
+
+            image[recovery] = re.sub(r'("log": ?)(\d+)', masked, image[recovery])
 
     def run(self, commands, name="db"):
         """Open the data directory, run the commands and close; return every reply."""
@@ -182,12 +199,60 @@ def build_invalid_statements(root):
     return {"files": {}, "commands": captured, "replies": replies, "image": area.image()}
 
 
+# --- Crashes ----------------------------------------------------------------
+
+
+def build_crashes(root):
+    cases = []
+    header = b"ts,user,score,ok\n1,a,1,true\n2,b,2,false\n3,c,3,true\n"
+    columns = storage.COLUMNS
+    for operation, step, nth in storage.CRASHES:
+        area = Area(root, f"crash-{operation}-{step}")
+        csv = write_csv(area, "events.csv", segments((header, 1)))
+        row = [[4, "d", 4, True]]
+        insert = storage.insert("events", columns, row)
+        setup = [] if operation == "create" else [storage.EVENTS, insert]
+        command = {
+            "create": storage.EVENTS,
+            "insert": insert,
+            "csv": storage.insert_csv(csv, chunk_size=1),
+        }[operation]
+        retry = [command if operation == "create" else insert, storage.scan()]
+
+        engine = storage.PythonEngine(area.root / "db")
+        for step_command in setup:
+            assert "ok" in engine.run(step_command)
+        with pytest.MonkeyPatch.context() as patch:
+            engine.crash(command, step, nth, patch)
+        crashed = area.image()
+        area.run([])
+        recovered = area.image()
+        replies = area.run(retry)
+        cases.append(
+            {
+                "name": f"{operation} at {step} {nth}",
+                "files": {"events.csv": segments((header, 1))},
+                "setup": area.masked(setup),
+                "command": area.masked(command),
+                "step": step,
+                "nth": nth,
+                "crashed": crashed,
+                "recovered": recovered,
+                "retry": area.masked(retry),
+                "replies": replies,
+                "after": area.image(),
+            }
+        )
+    return cases
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
     "serve": build_serve,
     "storage_workload": lambda root: workload(Area(root, "workload")),
     "storage_invalid": build_invalid_statements,
+    "storage_crashes": build_crashes,
 }
 
 
