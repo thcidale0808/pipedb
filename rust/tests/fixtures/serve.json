@@ -1,0 +1,5 @@
+[
+{"case":"banner","stdout":"Serving <data> on 127.0.0.1:<port> (Ctrl-C stops)\n"},
+{"case":"port in use","status":1,"stderr":"Cannot serve <data> on port <port>: [Errno <n>] Address already in use\n"},
+{"case":"locked directory","status":1,"stderr":"Cannot serve <data> on port <port>: [LOCKED] Data directory is already locked: <data>\n"}
+]
