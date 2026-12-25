@@ -4,6 +4,7 @@ After a change in behaviour, write them again with ``python -m tests.parity.gold
 """
 
 import json
+import random
 import re
 import shutil
 import socket
@@ -316,6 +317,41 @@ def build_corruptions(root):
     }
 
 
+# --- CSV --------------------------------------------------------------------
+
+
+def build_csv_fields(root):
+    cases = {}
+    for column_type in ["int", "float", "str", "bool"]:
+        area = Area(root, f"fields-{column_type}")
+        files, commands = {}, [storage.create("t", [["v", column_type], ["k", "int"]], ["k"])]
+        for index, field in enumerate(storage.FIELDS):
+            quoted = field.replace('"', '""')
+            files[f"{index}.csv"] = segments((f'v,k\n"{quoted}",1\n'.encode(), 1))
+            path = write_csv(area, f"{index}.csv", files[f"{index}.csv"])
+            commands.append(storage.insert_csv(path, table="t"))
+        commands.append(storage.scan("t"))
+        cases[column_type] = {
+            "files": files,
+            "commands": area.masked(commands),
+            "replies": area.run(commands),
+        }
+    return cases
+
+
+def build_csv_random(root):
+    area = Area(root, "random")
+    random_text = random.Random(1)
+    files, commands = {}, [storage.create("t", [["v", "str"], ["w", "str"]], ["v", "w"])]
+    for index in range(300):
+        body = "".join(random_text.choices('a1,"\r\n ', k=random_text.randrange(1, 25)))
+        files[f"{index}.csv"] = segments((f"v,w\n{body}".encode(), 1))
+        path = write_csv(area, f"{index}.csv", files[f"{index}.csv"])
+        commands.append(storage.insert_csv(path, chunk_size=2, table="t"))
+    commands.append(storage.scan("t"))
+    return {"files": files, "commands": area.masked(commands), "replies": area.run(commands)}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -325,6 +361,8 @@ BUILDERS = {
     "storage_crashes": build_crashes,
     "storage_corruption": build_corruptions,
     "storage_paths": build_paths,
+    "csv_fields": build_csv_fields,
+    "csv_random": build_csv_random,
 }
 
 
