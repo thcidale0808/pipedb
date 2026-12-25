@@ -1,5 +1,7 @@
 //! Loading the fixtures of what the Python version does, and comparing with them.
 
+#![allow(dead_code)] // Each test binary uses its own part of this.
+
 use std::fs;
 use std::path::Path;
 
