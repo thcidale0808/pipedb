@@ -579,6 +579,20 @@ def build_walkthrough(root):
     return {"image": image, "events": record(area.root / "data", exchange)}
 
 
+# --- Parameters -------------------------------------------------------------
+
+
+def integer_parameters(connect, _):
+    client = connect()
+    client.query(protocol.CREATE)
+    client.query(protocol.INSERT)
+    protocol.bind_each(client, protocol.INTEGER_PARAMETERS)
+
+
+def build_protocol_integers(root):
+    return {"integer parameters": record(root, integer_parameters)}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -594,6 +608,7 @@ BUILDERS = {
     "protocol": build_protocol,
     "query_log": build_log,
     "walkthrough": build_walkthrough,
+    "protocol_integers": build_protocol_integers,
 }
 
 

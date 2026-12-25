@@ -266,24 +266,31 @@ def extended_protocol(connect, _):
     client.drain()
 
 
-def parameters(connect, _):
-    client = connect()
-    client.query(CREATE)
-    client.query(INSERT)
+def bind_each(client, columns):
+    """Bind each of many texts and binary values to a parameter of each type in ``columns``."""
     texts = (
         *(b"", b" 2 ", b"+002", b"-7", b"1_0", b"2.0", b"1e3", b".5", b"nan", b"-Infinity"),
         *(b"1e400", b"9223372036854775808", b"9007199254740993", b"5.00", b"sNaN", b"x"),
         *(b"t", b" YES ", b"of", b"o", "é".encode(), "\u0661".encode(), b"a\0b", b"\xff"),
         *(b"\xe2\x82", b"\x1c1", b"4294967295", b"32768"),
     )
-    columns = {20: "a", 21: "a", 23: "a", 26: "a", 1700: "a", 701: "c", 700: "c"}
-    columns |= {16: "d", 25: "b", 19: "b", 1043: "b", 0: "a", 705: "c"}
     for oid, column in columns.items():
         sql = f"SELECT a FROM t WHERE {column} = $1"
         for data in texts:
             client.batch(Parse("", sql, (oid,)), Bind("", "", (data,)), Execute())
         for data in (bytes(1), bytes(2), bytes(4), bytes(8), b"\x3f\x80\0\0", "é".encode()):
             client.batch(Parse("", sql, (oid,)), Bind("", "", (data,), (1,)), Execute())
+
+
+INTEGER_PARAMETERS = {20: "a", 21: "a", 23: "a", 26: "a", 1700: "a"}
+OTHER_PARAMETERS = {701: "c", 700: "c", 16: "d", 25: "b", 19: "b", 1043: "b", 0: "a", 705: "c"}
+
+
+def parameters(connect, _):
+    client = connect()
+    client.query(CREATE)
+    client.query(INSERT)
+    bind_each(client, INTEGER_PARAMETERS | OTHER_PARAMETERS)
     client.batch(Parse("", "SELECT a FROM t WHERE a = $1", (1082,)))
     client.batch(Parse("", "SELECT a FROM t WHERE a = $1"), Bind("", "", (None,)))
     client.batch(Parse("", "SELECT a FROM t"), Bind("", "", (b"1",)))

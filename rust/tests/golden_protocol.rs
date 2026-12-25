@@ -8,16 +8,25 @@ use serde_json::Value as Json;
 use fixture::server::{Server, replay};
 use fixture::{assert_same, entries, load};
 
-#[test]
-fn conversations_are_answered_as_recorded() {
-    let recorded = load("protocol");
-    for (name, events) in entries(&recorded) {
+/// Replay each conversation of a fixture against a new Server.
+fn converse(fixture: &str) {
+    for (name, events) in entries(&load(fixture)) {
         let dir = tempfile::tempdir().unwrap();
         let data_dir = dir.path().join("data");
         let mut server = Server::start(&data_dir, &[]);
         replay(events, name, &mut server, &data_dir, |_| {});
         server.interrupt();
     }
+}
+
+#[test]
+fn conversations_are_answered_as_recorded() {
+    converse("protocol");
+}
+
+#[test]
+fn integer_parameters_are_answered_as_recorded() {
+    converse("protocol_integers");
 }
 
 #[test]
