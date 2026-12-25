@@ -1,4 +1,4 @@
-//! The cases of `tests/test_pg_messages.py`, with the same bytes.
+//! Encoding and decoding the wire protocol's messages, byte for byte.
 
 use std::collections::HashSet;
 

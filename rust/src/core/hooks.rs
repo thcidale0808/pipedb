@@ -37,7 +37,7 @@ pub enum Step<'a> {
 }
 
 impl Step<'_> {
-    /// The name the parity tests give a point to crash at.
+    /// The name the crash tests give a point to crash at.
     pub fn name(&self) -> &'static str {
         match self {
             Self::ReadRecords(_) => "jsonl.read",

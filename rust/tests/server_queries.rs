@@ -1,5 +1,5 @@
-//! What the Server asks of a real Database, for cases of `tests/test_pg_server.py` that
-//! `pg_server.rs` cannot show with its scripted engine.
+//! What the Server asks of a real Database, for cases that `pg_server.rs` cannot show with its
+//! scripted engine.
 
 mod common;
 

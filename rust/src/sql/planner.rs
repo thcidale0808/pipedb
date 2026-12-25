@@ -1,5 +1,4 @@
-//! Turn a parsed Query into a Query Plan without reading any Part. Mirrors
-//! `pipedb/sql/planner.py`.
+//! Turn a parsed Query into a Query Plan without reading any Part.
 
 use std::cmp::Ordering;
 use std::collections::HashSet;

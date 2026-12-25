@@ -1,4 +1,4 @@
-//! Mirrors `tests/test_insert.py`.
+//! Inserting rows, from statements and CSV files.
 
 mod common;
 

@@ -1,4 +1,4 @@
-//! Mirrors `tests/test_system.py`.
+//! The system tables.
 
 mod common;
 

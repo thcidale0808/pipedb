@@ -1,4 +1,4 @@
-//! Mirrors `pipedb/errors.py`.
+//! The errors pipedb reports: a code, a message and, for a failed CSV insert, what it committed.
 //!
 //! Where Python lets a built-in exception through, such as `OSError`, `ValueError` or
 //! `KeyError`, the error has [`Code::Internal`] and the exception's `str()` as its message.

@@ -1,4 +1,4 @@
-//! Ports `test_sql_executor.py`, `test_sql_explain.py` and `test_pg_catalog.py`.
+//! The executor, `EXPLAIN` and the virtual tables.
 
 use super::*;
 use crate::sql::testing::{MemoryDb, compare_rows};

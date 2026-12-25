@@ -1,4 +1,4 @@
-//! The parts of `tests/test_sql_executor.py` about reading Parts, snapshots and closing.
+//! Reading Parts through SQL: snapshots and closing.
 
 mod common;
 

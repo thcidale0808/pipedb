@@ -1,4 +1,5 @@
-//! `serve` and `demo`. Mirrors `pipedb/__main__.py`, including what `argparse` prints.
+//! `serve` and `demo`, and their command lines. Help and usage errors are worded as Python's
+//! `argparse` words them.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;

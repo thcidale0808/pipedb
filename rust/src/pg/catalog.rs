@@ -1,5 +1,5 @@
-//! Virtual tables, functions and settings that stand in for the Postgres system catalog,
-//! mirroring `pipedb/pg/catalog.py`. The wire server also uses `Session` and `Settings`.
+//! Virtual tables, functions and settings that stand in for the Postgres system catalog. The
+//! wire server also uses `Session` and `Settings`.
 
 use crate::core::database::TableDef;
 use crate::error::{Code, Error, Result};

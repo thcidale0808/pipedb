@@ -1,5 +1,4 @@
-//! Describe a Query Plan as text for EXPLAIN and EXPLAIN ANALYZE. Mirrors
-//! `pipedb/sql/explain.py`.
+//! Describe a Query Plan as text for EXPLAIN and EXPLAIN ANALYZE.
 
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};

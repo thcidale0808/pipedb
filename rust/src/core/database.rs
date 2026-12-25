@@ -1,4 +1,5 @@
-//! Mirrors the storage half of `pipedb/core/database.py`.
+//! The Database: a data directory opened under its lock, where Tables are created, rows are
+//! inserted and scans start.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

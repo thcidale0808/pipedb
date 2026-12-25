@@ -1,5 +1,5 @@
-//! The wire protocol over real sockets, with a scripted engine in place of the Database. The
-//! cases follow `tests/test_pg_server.py`; those that need the engine run there.
+//! The wire protocol over real sockets, with a scripted engine in place of the Database. Cases
+//! that need the engine are in `server_queries.rs`.
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};

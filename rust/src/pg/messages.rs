@@ -1,4 +1,4 @@
-//! Postgres protocol v3 messages, with no sockets. Mirrors `pipedb/pg/messages.py`.
+//! Postgres protocol v3 messages, with no sockets.
 //!
 //! Every message has an `encode` method that returns its bytes on the wire. The `decode` methods
 //! read one message from the front of a buffer and return it with the bytes consumed, or `None`

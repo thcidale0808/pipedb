@@ -1,4 +1,4 @@
-//! Mirrors `tests/test_recovery.py`.
+//! Recovery of interrupted Operations when the Database opens.
 
 mod common;
 

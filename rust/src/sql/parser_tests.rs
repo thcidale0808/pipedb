@@ -1,4 +1,4 @@
-//! Ports `test_sql_statement_parser.py` and `test_sql_expression_parser.py`.
+//! The statement and expression parsers.
 
 use super::*;
 

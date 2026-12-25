@@ -1,4 +1,4 @@
-//! SQL tokenizer, mirroring `pipedb/sql/lexer.py`. All positions count characters.
+//! SQL tokenizer. All positions count characters.
 
 use crate::error::{Code, Error, Result};
 use crate::sql::ast::Literal;
