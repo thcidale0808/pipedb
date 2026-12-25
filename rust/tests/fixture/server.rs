@@ -186,15 +186,34 @@ fn read(socket: &mut TcpStream, count: usize) -> Vec<u8> {
 }
 
 /// Play the recorded events against the server, checking every reply.
-pub fn replay(events: &Json, name: &str, server: &mut Server, data_dir: &Path) {
+pub fn replay(
+    events: &Json,
+    name: &str,
+    server: &mut Server,
+    data_dir: &Path,
+    finish: impl FnOnce(&mut Server),
+) {
     let events = list(events);
     assert!(!events.is_empty(), "{name}");
     let masks = Masks::new(data_dir);
     let mut clients = Vec::new();
+    let mut finish = Some(finish);
     for (index, event) in events.iter().enumerate() {
         let kind = text(&event[0]);
         if kind == "truncate" {
             std::fs::write(data_dir.join(text(&event[1])), b"").unwrap();
+            continue;
+        }
+        if kind == "interrupt" {
+            finish.take().expect("one interrupt")(server);
+            continue;
+        }
+        if kind == "await" {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !server.errors().contains(text(&event[1])) {
+                assert!(Instant::now() < deadline, "no {} in the log", event[1]);
+                std::thread::sleep(Duration::from_millis(10));
+            }
             continue;
         }
         let number = usize::try_from(event[1].as_u64().unwrap()).unwrap();
