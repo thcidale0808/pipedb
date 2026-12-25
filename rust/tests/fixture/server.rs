@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use fancy_regex::Regex;
 use serde_json::Value as Json;
 
-use super::{list, text};
+use super::{assert_same, list, text};
 
 /// Replace the parts of a message that differ from run to run.
 fn mask_measurements(text: &str) -> String {
@@ -243,11 +243,8 @@ pub fn replay(
                     frame.extend(read(socket, usize::try_from(length).unwrap() - 4));
                     masks.frame(&frame)
                 };
-                assert_eq!(
-                    latin1(&actual),
-                    latin1(&expected),
-                    "event {index} of {name}"
-                );
+                let context = format!("event {index} of {name}");
+                assert_same(&Json::from(latin1(&actual)), &event[2], &context);
             }
             "closed" => {
                 let mut rest = Vec::new();

@@ -3,15 +3,13 @@
 mod fixture;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pipedb::core::database::Database;
 use pipedb::core::hooks::Hooks;
-use serde_json::Value as Json;
 
-use fixture::storage::{Area, contents, image, restore, run};
+use fixture::storage::{Area, assert_files, restore, run};
 use fixture::{assert_same, list, load, text};
 
 /// Once `armed`, crash the `nth` time an Operation reaches `step`.
@@ -26,14 +24,6 @@ fn crash_at(step: String, nth: u64, armed: Arc<AtomicBool>) -> Hooks {
         }
         Ok(())
     })
-}
-
-fn assert_files(data_dir: &Path, expected: &Json, context: &str) {
-    assert_same(
-        &contents(data_dir, &image(data_dir)),
-        &contents(data_dir, expected),
-        context,
-    );
 }
 
 #[test]
