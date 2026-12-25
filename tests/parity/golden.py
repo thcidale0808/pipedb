@@ -15,6 +15,7 @@ import pipedb
 
 from . import test_server as protocol
 from . import test_sql as sql
+from . import test_storage as storage
 
 FIXTURES = Path(__file__).parents[2] / "rust" / "tests" / "fixtures"
 
@@ -72,14 +73,109 @@ def build_serve(root):
     return [{"case": "banner", "stdout": banner}, in_use, locked]
 
 
-BUILDERS = {"sql": build_sql, "demo": build_demo, "serve": build_serve}
+# --- Storage ----------------------------------------------------------------
+
+
+def latin1(data):
+    """Bytes as a string with one character for each, which JSON can hold and a diff can show."""
+    return data.decode("latin-1")
+
+
+class Area:
+    """A directory for one storage case. Its path is written as ``<TMP>``."""
+
+    def __init__(self, root, name):
+        self.root = root / name
+        self.root.mkdir(parents=True)
+
+    def mask(self, text):
+        return text.replace(str(self.root), "<TMP>")
+
+    def masked(self, value):
+        return json.loads(self.mask(json.dumps(value)))
+
+    def run(self, commands, name="db"):
+        """Open the data directory, run the commands and close; return every reply."""
+        engine = storage.PythonEngine(self.root / name)
+        replies = [engine.opened]
+        if "ok" in engine.opened:
+            replies += [engine.run(command) for command in commands]
+        engine.close()
+        return self.masked(replies)
+
+
+def segments(*parts):
+    """A file as ``[text, repeats]`` pairs, one character of text for each byte."""
+    return [[latin1(data), times] for data, times in parts]
+
+
+def contents(pairs):
+    return b"".join(text.encode("latin-1") * times for text, times in pairs)
+
+
+def write_csv(area, name, pairs):
+    path = area.root / name
+    path.write_bytes(contents(pairs))
+    return path
+
+
+def workload(area):
+    csv = write_csv(area, "events.csv", segments((storage.CSV.encode(), 1)))
+    columns = ["ts", "user", "score", "ok"]
+    commands = [
+        storage.EVENTS,
+        storage.create("empty", [["id", "int"]], ["id"]),
+        storage.insert(
+            "events",
+            ["user", "ok", "score", "ts"],
+            [["zed", True, 3, 2], ["", False, 1e-7, 2], ["zed", False, -0.0, 1]],
+        ),
+        storage.insert_csv(csv, chunk_size=2),
+        storage.insert("events", columns, [[-5, "bob", 1.7976931348623157e308, False]]),
+        storage.scan(),
+        storage.scan(columns=["score", "ok"]),
+        storage.scan("empty"),
+    ]
+    replies = area.run(commands)
+    return {
+        "files": {"events.csv": segments((storage.CSV.encode(), 1))},
+        "commands": area.masked(commands),
+        "replies": replies,
+    }
+
+
+BUILDERS = {
+    "sql": build_sql,
+    "demo": build_demo,
+    "serve": build_serve,
+    "storage_workload": lambda root: workload(Area(root, "workload")),
+}
+
+
+def compact(value):
+    return json.dumps(value, separators=(",", ":"))
+
+
+def dump(value, depth=0):
+    """JSON with one line for each entry of the outer two levels, so that a diff stays small."""
+    if depth < 2 and isinstance(value, (dict, list)) and value:
+        if isinstance(value, dict):
+            items = [f"{compact(k)}:{dump(v, depth + 1)}" for k, v in value.items()]
+            start, end = "{", "}"
+        else:
+            items = [dump(v, depth + 1) for v in value]
+            start, end = "[", "]"
+        return f"{start}\n" + ",\n".join(items) + f"\n{end}"
+    return compact(value)
 
 
 def build(name):
-    """A JSON list with one entry on each line, so that a diff stays small."""
+    """The fixture as text, with one entry on each line, so that a diff stays small."""
     with tempfile.TemporaryDirectory() as directory:
-        entries = BUILDERS[name](Path(directory).resolve())
-    return "[\n" + ",\n".join(json.dumps(e, separators=(",", ":")) for e in entries) + "\n]\n"
+        value = BUILDERS[name](Path(directory).resolve())
+    if isinstance(value, list):
+        return "[\n" + ",\n".join(map(compact, value)) + "\n]\n"
+    return dump(value) + "\n"
 
 
 if __name__ == "__main__":
