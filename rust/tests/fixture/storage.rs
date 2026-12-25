@@ -217,3 +217,45 @@ pub fn image(data_dir: &Path) -> Json {
     walk(data_dir, data_dir, &mut image);
     image.into_iter().collect()
 }
+
+/// Write the files of an image, or of the changes to one, where `false` removes a path.
+pub fn restore(data_dir: &Path, image: &Json) {
+    let remove = |path: &Path| {
+        if path.is_dir() {
+            fs::remove_dir_all(path).expect("removed");
+        } else if path.exists() {
+            fs::remove_file(path).expect("removed");
+        }
+    };
+    fs::create_dir_all(data_dir).expect("created");
+    for (name, entry) in entries(image) {
+        let path = data_dir.join(name);
+        // Below a path that the changes made a file, there is nothing left to remove.
+        if *entry == Json::Bool(false) {
+            remove(&path);
+        }
+    }
+    for (name, entry) in entries(image) {
+        let path = data_dir.join(name);
+        match entry {
+            Json::Bool(false) => {}
+            Json::Null => {
+                if !path.is_dir() {
+                    remove(&path);
+                }
+                fs::create_dir_all(&path).expect("created");
+            }
+            entry => {
+                if path.is_dir() {
+                    remove(&path);
+                }
+                fs::create_dir_all(path.parent().expect("a parent")).expect("created");
+                let data = match entry {
+                    Json::String(text) => text.replace("<TMP>", &tmp_of(data_dir)).into_bytes(),
+                    _ => unhex(text(&entry["hex"])),
+                };
+                fs::write(&path, data).expect("written");
+            }
+        }
+    }
+}
