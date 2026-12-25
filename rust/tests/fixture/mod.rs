@@ -106,7 +106,7 @@ pub fn load_file(path: PathBuf) -> Fixture {
     Fixture { path, value }
 }
 
-/// A fixture's text, laid out as `tests/parity/golden.py` writes it: one line for each entry of
+/// A fixture's text, laid out with one line for each entry of
 /// the outer two levels of an object, or of a list.
 pub fn written(value: &Json) -> String {
     let text = match value {

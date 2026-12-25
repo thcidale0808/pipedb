@@ -1,4 +1,4 @@
-//! Rust port of pipedb. The Python package in `src/pipedb` is the reference.
+//! A small column-oriented database that speaks the Postgres protocol.
 
 pub mod core;
 pub mod error;

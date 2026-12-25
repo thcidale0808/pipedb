@@ -1,4 +1,4 @@
-//! How Python spells text, so that messages and EXPLAIN output match the reference. The rules
+//! How Python spells text, so that messages and EXPLAIN output keep their form. The rules
 //! live in `core::python`; these are the shapes the SQL engine calls.
 
 use crate::core::python::{PyFloat, PyRepr};

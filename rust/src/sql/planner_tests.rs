@@ -1,4 +1,4 @@
-//! Ports `test_sql_planner.py`.
+//! The planner.
 
 use super::*;
 use crate::sql::ast::Statement;

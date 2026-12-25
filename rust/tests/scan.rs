@@ -1,4 +1,4 @@
-//! The parts of `tests/test_scan.py` about merging, laziness and closing.
+//! Scans: merging Parts, laziness and closing.
 
 mod common;
 

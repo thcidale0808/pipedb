@@ -1,4 +1,4 @@
-//! Mirrors `tests/test_create.py`.
+//! Creating Tables.
 
 mod common;
 
