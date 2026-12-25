@@ -593,6 +593,22 @@ def build_protocol_integers(root):
     return {"integer parameters": record(root, integer_parameters)}
 
 
+# float8, float4, bool, text and name.
+PLAIN_PARAMETERS = (701, 700, 16, 25, 19)
+
+
+def plain_parameters(connect, _):
+    client = connect()
+    client.query(protocol.CREATE)
+    client.query(protocol.INSERT)
+    columns = {oid: protocol.OTHER_PARAMETERS[oid] for oid in PLAIN_PARAMETERS}
+    protocol.bind_each(client, columns)
+
+
+def build_protocol_plain(root):
+    return {"float, boolean and text parameters": record(root, plain_parameters)}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -609,6 +625,7 @@ BUILDERS = {
     "query_log": build_log,
     "walkthrough": build_walkthrough,
     "protocol_integers": build_protocol_integers,
+    "protocol_plain": build_protocol_plain,
 }
 
 
