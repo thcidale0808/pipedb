@@ -190,3 +190,48 @@ fn analyze_reports_a_column_file_that_is_gone() {
 
     assert_eq!(error.code, Code::DataCorrupt, "{error}");
 }
+
+#[test]
+fn parts_without_stats_merge_in_sort_key_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    create(&db, "t", &[("a", "int"), ("b", "str")], &["a"]);
+    // Parts whose Sort Key ranges overlap. The smallest key is in the last one.
+    let row = |a: i64, b: &str| vec![Value::Int(a), Value::Str(b.into())];
+    for (part, keys) in [("p1", [1, 3, 5]), ("p2", [2, 3, 4]), ("p3", [0, 3, 9])] {
+        insert(&db, "t", &["a", "b"], &keys.map(|a| row(a, part)));
+    }
+    drop(db);
+    // As written before Parts had stats: the second and third have none.
+    let registry = dir.path().join("_system/parts.jsonl");
+    let text = fs::read_to_string(&registry).unwrap();
+    let mut stripped = std::collections::BTreeSet::new();
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            let id = record["part_id"].as_str().unwrap().to_owned();
+            if id != "000000000001" && record.as_object_mut().unwrap().remove("stats").is_some() {
+                stripped.insert(id);
+            }
+            format!("{record}\n")
+        })
+        .collect();
+    assert_eq!(stripped.len(), 2);
+    fs::write(&registry, lines.concat()).unwrap();
+
+    let db = open(dir.path());
+    // Equal keys come in Part order.
+    let expected = [
+        (0, "p3"),
+        (1, "p1"),
+        (2, "p2"),
+        (3, "p1"),
+        (3, "p2"),
+        (3, "p3"),
+        (4, "p2"),
+        (5, "p1"),
+        (9, "p3"),
+    ];
+    assert_eq!(rows(&db, "t"), expected.map(|(a, b)| row(a, b)));
+}
