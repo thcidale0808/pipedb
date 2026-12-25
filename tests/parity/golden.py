@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ from pathlib import Path
 import pytest
 
 import pipedb
-from pipedb.pg.messages import Flush, Parse, Query, Sync, Terminate
+from pipedb.pg.messages import Bind, Execute, Flush, Parse, Query, Sync, Terminate
 
 from .. import test_readme as readme
 from ..psql_queries import COMMANDS
@@ -603,6 +604,11 @@ def plain_parameters(connect, _):
     client.query(protocol.INSERT)
     columns = {oid: protocol.OTHER_PARAMETERS[oid] for oid in PLAIN_PARAMETERS}
     protocol.bind_each(client, columns)
+    # Binary values that match a row, which a wrong byte order or width would miss.
+    matching = [(701, "c", struct.pack("!d", 0.5)), (700, "c", struct.pack("!f", 0.5))]
+    for oid, column, data in [*matching, (16, "d", b"\1")]:
+        sql = f"SELECT a FROM t WHERE {column} = $1"
+        client.batch(Parse("", sql, (oid,)), Bind("", "", (data,), (1,)), Execute())
 
 
 def build_protocol_plain(root):
