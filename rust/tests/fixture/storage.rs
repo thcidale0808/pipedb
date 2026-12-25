@@ -1,6 +1,8 @@
 //! A data directory as the fixtures hold one, and the commands run against it.
 
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use pipedb::core::database::Database;
@@ -130,7 +132,88 @@ pub fn run(db: &Database, command: &Json) -> Result<Json> {
     }
 }
 
+pub fn hex(data: &[u8]) -> String {
+    data.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+pub fn unhex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|at| u8::from_str_radix(&text[at..at + 2], 16).expect("hex"))
+        .collect()
+}
+
+/// The payload of a `.col` file, if what follows the header is one whole zlib stream.
+fn decompressed(stream: &[u8]) -> Option<Vec<u8>> {
+    let mut decoder = flate2::bufread::ZlibDecoder::new(stream);
+    let mut payload = Vec::new();
+    decoder.read_to_end(&mut payload).ok()?;
+    decoder.into_inner().is_empty().then_some(payload)
+}
+
+/// Every file and directory of a data directory, to compare what is in them: `.col` payloads
+/// decompressed and System Tables parsed.
+pub fn contents(data_dir: &Path, image: &Json) -> Json {
+    let mut contents = BTreeMap::new();
+    for (name, entry) in entries(image) {
+        let data = match entry {
+            Json::Null => {
+                contents.insert(name.clone(), Json::Null);
+                continue;
+            }
+            Json::String(text) => text.replace("<TMP>", &tmp_of(data_dir)).into_bytes(),
+            _ => unhex(text(&entry["hex"])),
+        };
+        let parsed = |line: &[u8]| {
+            let text = String::from_utf8_lossy(line).replace(&tmp_of(data_dir), "<TMP>");
+            serde_json::from_str::<Json>(&text).unwrap_or(Json::from(text))
+        };
+        let value = if name.ends_with(".jsonl") {
+            data.split(|&byte| byte == b'\n').map(parsed).collect()
+        } else if name.ends_with(".json") {
+            parsed(&data)
+        } else if name.ends_with(".col") && data.len() >= 14 {
+            match decompressed(&data[14..]) {
+                Some(payload) => json!([hex(&data[..14]), hex(&payload)]),
+                None => json!({"damaged": hex(&data)}),
+            }
+        } else {
+            json!(hex(&data))
+        };
+        contents.insert(name.clone(), value);
+    }
+    contents.into_iter().collect()
+}
+
 /// The directory that holds `data_dir`, which the fixtures write as `<TMP>`.
 pub fn tmp_of(data_dir: &Path) -> String {
     data_dir.parent().expect("a parent").display().to_string()
+}
+
+/// The data directory as the fixtures hold one.
+pub fn image(data_dir: &Path) -> Json {
+    fn walk(root: &Path, dir: &Path, image: &mut BTreeMap<String, Json>) {
+        for entry in fs::read_dir(dir).expect("a directory") {
+            let path = entry.expect("an entry").path();
+            let name = path.strip_prefix(root).expect("below the root");
+            let name = name.to_string_lossy().into_owned();
+            if path.is_dir() {
+                image.insert(name, Json::Null);
+                walk(root, &path, image);
+                continue;
+            }
+            let data = fs::read(&path).expect("a file");
+            let value = match String::from_utf8(data) {
+                Ok(text) if !name.ends_with(".col") => {
+                    Json::from(text.replace(&tmp_of(root), "<TMP>"))
+                }
+                Ok(text) => json!({"hex": hex(text.as_bytes())}),
+                Err(error) => json!({"hex": hex(error.as_bytes())}),
+            };
+            image.insert(name, value);
+        }
+    }
+    let mut image = BTreeMap::new();
+    walk(data_dir, data_dir, &mut image);
+    image.into_iter().collect()
 }
