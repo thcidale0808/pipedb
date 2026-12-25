@@ -615,6 +615,27 @@ def build_protocol_plain(root):
     return {"float, boolean and text parameters": record(root, plain_parameters)}
 
 
+# varchar, and a type left to the server, for text and float columns.
+REMAINING_PARAMETERS = (1043, 0, 705)
+
+
+def remaining_parameters(connect, _):
+    client = connect()
+    client.query(protocol.CREATE)
+    client.query(protocol.INSERT)
+    columns = {oid: protocol.OTHER_PARAMETERS[oid] for oid in REMAINING_PARAMETERS}
+    protocol.bind_each(client, columns)
+    # Binary values of an untyped parameter that match a row, read as the column's type.
+    for oid, column, data in [(0, "a", struct.pack("!q", 1)), (705, "c", struct.pack("!d", 0.5))]:
+        sql = f"SELECT a FROM t WHERE {column} = $1"
+        client.batch(Parse("", sql, (oid,)), Bind("", "", (data,), (1,)), Execute())
+    protocol.refused_parameters(client)
+
+
+def build_protocol_remaining(root):
+    return {"remaining and refused parameters": record(root, remaining_parameters)}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -632,6 +653,7 @@ BUILDERS = {
     "walkthrough": build_walkthrough,
     "protocol_integers": build_protocol_integers,
     "protocol_plain": build_protocol_plain,
+    "protocol_remaining": build_protocol_remaining,
 }
 
 
