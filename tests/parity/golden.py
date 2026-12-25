@@ -26,16 +26,10 @@ from . import test_storage as storage
 FIXTURES = Path(__file__).parents[2] / "rust" / "tests" / "fixtures"
 
 
-# The corpus starts with the setup, two statements for each WHERE clause and ORDER BY list, then
-# the catalog and the other statements.
-_CLAUSES = len(sql._SETUP) + 2 * len(sql._WHERE) + 2 * len(sql._ORDER_BY)
-_RECORDED = _CLAUSES + len(sql._VIRTUAL) + len(sql._OTHER)
-
-
 def build_sql(root):
     requests = [
         {"sql": statement, "params": params, "describe": describe}
-        for statement, params in [*sql.corpus()[:_RECORDED], *sql._PARAMETERS]
+        for statement, params in sql.corpus()
         for describe in (True, False)
     ]
     with pipedb.open(root / "db") as db:
