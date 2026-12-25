@@ -6,6 +6,7 @@ After a change in behaviour, write them again with ``python -m tests.parity.gold
 import json
 import random
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -19,6 +20,8 @@ import pytest
 import pipedb
 from pipedb.pg.messages import Flush, Parse, Query, Sync, Terminate
 
+from .. import test_readme as readme
+from ..psql_queries import COMMANDS
 from . import test_server as protocol
 from . import test_sql as sql
 from . import test_storage as storage
@@ -554,6 +557,28 @@ def build_log(root):
     return {"events": events, "lines": logged}
 
 
+def build_walkthrough(root):
+    """The Database the README's walkthrough leaves, and what its ``psql`` commands then get."""
+    area = Area(root, "walkthrough")
+    blocks = readme.blocks(readme.section("Walkthrough"))
+    for language, code in blocks:
+        if language == "python":
+            command = [sys.executable, "-c", code]
+            subprocess.run(command, cwd=area.root, capture_output=True, check=True, timeout=60)
+    image = area.image("data")
+    commands = [shlex.split(code)[-1] for _, code in blocks if code.startswith("psql ")]
+    assert len(commands) == 4
+
+    def exchange(connect, _):
+        client = connect()
+        for command in commands:
+            client.query(COMMANDS.get(command, command))
+        client.send(Terminate())
+        client.drain()
+
+    return {"image": image, "events": record(area.root / "data", exchange)}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -568,6 +593,7 @@ BUILDERS = {
     "csv_random": build_csv_random,
     "protocol": build_protocol,
     "query_log": build_log,
+    "walkthrough": build_walkthrough,
 }
 
 
