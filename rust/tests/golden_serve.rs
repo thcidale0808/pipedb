@@ -23,7 +23,10 @@ fn refused(case: &str, data: &str, port: &str) -> (Json, String) {
     let output = serve(data, port).output().expect("pipedb runs");
     let message = String::from_utf8(output.stderr).unwrap();
     let message = message.replace(data, "<data>");
-    (json!({"case": case, "status": output.status.code()}), message)
+    (
+        json!({"case": case, "status": output.status.code()}),
+        message,
+    )
 }
 
 /// A running Server, killed when dropped.
