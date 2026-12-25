@@ -13,6 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use pipedb::core::database::Database;
 use pipedb::core::hooks::Hooks;
+use pipedb::error::Error;
 use pipedb::pg::catalog::Session;
 use pipedb::pg::server::Log;
 use pipedb::stream::runner::StreamRunner;
@@ -371,7 +372,11 @@ fn crash_at(step: &str, data: &Path) -> BTreeMap<i64, usize> {
         .status()
         .unwrap();
     assert_eq!(status.signal(), Some(libc::SIGABRT), "{status}");
-    let db = Database::open(data).unwrap();
+    table_ids(&Database::open(data).unwrap())
+}
+
+/// How many times each ID is in `events`.
+fn table_ids(db: &Database) -> BTreeMap<i64, usize> {
     let mut ids = BTreeMap::new();
     for row in db.scan("events", None).unwrap() {
         let row = row.unwrap();
@@ -441,6 +446,67 @@ fn a_crash_after_the_offset_commit_repeats_nothing() {
     produce(&topic, 300..400, None);
     client.wait_for("events", 0..400);
     assert_eq!(client.ids("events"), each_once(0..400));
+}
+
+#[test]
+#[ignore = "needs a Kafka broker: tests/kafka_check.sh"]
+fn a_failed_insert_is_tried_again_before_its_offsets_are_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let topic = unique("retry");
+    saved_stream(&data, &topic);
+    produce(&topic, 0..200, None);
+
+    // The steps of each insert and offset commit, in order. The first insert fails.
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let seen = steps.clone();
+    let hooks = Hooks::new(move |step| {
+        let name = step.name();
+        if !["log.commit", "stream.commit", "stream.committed"].contains(&name) {
+            return Ok(());
+        }
+        let mut seen = seen.lock().unwrap();
+        if seen.is_empty() {
+            seen.push("failed insert");
+            return Err(Error::internal("the disk is full"));
+        }
+        seen.push(name);
+        Ok(())
+    });
+    let db = Arc::new(Database::open_with(&data, hooks).unwrap());
+    let streams = StreamRunner::start(db.clone(), Log::stderr(false)).unwrap();
+    until("the rows and their offsets", || {
+        let count = |name| steps.lock().unwrap().iter().filter(|s| **s == name).count();
+        let committed = count("stream.committed");
+        (table_ids(&db).len() == 200 && committed > 0 && committed == count("log.commit"))
+            .then_some(())
+    });
+    assert_eq!(table_ids(&db), each_once(0..200));
+    // No offsets were committed until the insert had worked.
+    assert_eq!(
+        steps.lock().unwrap()[..4],
+        [
+            "failed insert",
+            "log.commit",
+            "stream.commit",
+            "stream.committed"
+        ]
+    );
+    streams.shutdown();
+    db.close();
+
+    let db = Arc::new(Database::open(&data).unwrap());
+    let _streams = StreamRunner::start(db.clone(), Log::stderr(false)).unwrap();
+    produce(&topic, 200..300, None);
+    // A record read twice would be in the Table by the time a later one is.
+    until("the new rows", || {
+        (table_ids(&db).len() == 300).then_some(())
+    });
+    produce(&topic, 300..400, None);
+    until("the last rows", || {
+        (table_ids(&db).len() == 400).then_some(())
+    });
+    assert_eq!(table_ids(&db), each_once(0..400));
 }
 
 #[test]
