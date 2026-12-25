@@ -1,0 +1,96 @@
+== \l
+                                            List of databases
+  Name  | Owner  | Encoding | Locale Provider | Collate | Ctype | Locale | ICU Rules | Access privileges 
+--------+--------+----------+-----------------+---------+-------+--------+-----------+-------------------
+ pipedb | pipedb | UTF8     | libc            | C       | C     |        |           | 
+(1 row)
+
+== \dn
+ List of schemas
+  Name  | Owner  
+--------+--------
+ public | pipedb
+(1 row)
+
+== \dt
+          List of tables
+ Schema |  Name  | Type  | Owner  
+--------+--------+-------+--------
+ public | events | table | pipedb
+(1 row)
+
+== \d
+        List of relations
+ Schema |  Name  | Type  | Owner  
+--------+--------+-------+--------
+ public | events | table | pipedb
+(1 row)
+
+== \d events
+                   Table "public.events"
+ Column |       Type       | Collation | Nullable | Default 
+--------+------------------+-----------+----------+---------
+ ts     | bigint           |           | not null | 
+ user   | text             |           | not null | 
+ score  | double precision |           | not null | 
+
+== \d ev*
+                   Table "public.events"
+ Column |       Type       | Collation | Nullable | Default 
+--------+------------------+-----------+----------+---------
+ ts     | bigint           |           | not null | 
+ user   | text             |           | not null | 
+ score  | double precision |           | not null | 
+
+== \d+ events
+                                              Table "public.events"
+ Column |       Type       | Collation | Nullable | Default | Storage  | Compression | Stats target | Description 
+--------+------------------+-----------+----------+---------+----------+-------------+--------------+-------------
+ ts     | bigint           |           | not null |         | plain    |             |              | 
+ user   | text             |           | not null |         | extended |             |              | 
+ score  | double precision |           | not null |         | plain    |             |              | 
+
+== \dt public.*
+          List of tables
+ Schema |  Name  | Type  | Owner  
+--------+--------+-------+--------
+ public | events | table | pipedb
+(1 row)
+
+== \du
+                       List of roles
+ Role name |                  Attributes                   
+-----------+-----------------------------------------------
+ pipedb    | Superuser, Create role, Create DB, Bypass RLS
+
+== \dT
+List of data types
+ ?column? 
+----------
+(0 rows)
+
+== \df
+List of functions
+ ?column? 
+----------
+(0 rows)
+
+== SELECT * FROM events
+ ts | user | score 
+----+------+-------
+  1 | ada  |   1.5
+  2 | bob  |     2
+(2 rows)
+
+== SELECT count(*) FROM events
+ERROR:  functions are not supported
+LINE 1: SELECT count(*) FROM events
+                    ^
+== SELECT version()
+         version          
+--------------------------
+ PostgreSQL 16.0 (pipedb)
+(1 row)
+
+== \d [bad
+ERROR:  Pattern '[bad' is not valid
