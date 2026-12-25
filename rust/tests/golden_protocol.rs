@@ -40,6 +40,11 @@ fn remaining_and_refused_parameters_are_answered_as_recorded() {
 }
 
 #[test]
+fn values_are_encoded_as_recorded() {
+    converse("protocol_values");
+}
+
+#[test]
 fn the_query_log_has_every_statement() {
     let recorded = load("query_log");
     let dir = tempfile::tempdir().unwrap();

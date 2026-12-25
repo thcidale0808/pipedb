@@ -19,7 +19,7 @@ from pathlib import Path
 import pytest
 
 import pipedb
-from pipedb.pg.messages import Bind, Execute, Flush, Parse, Query, Sync, Terminate
+from pipedb.pg.messages import Bind, Describe, Execute, Flush, Parse, Query, Sync, Terminate
 
 from .. import test_readme as readme
 from ..psql_queries import COMMANDS
@@ -636,6 +636,34 @@ def build_protocol_remaining(root):
     return {"remaining and refused parameters": record(root, remaining_parameters)}
 
 
+# --- Many values ------------------------------------------------------------
+
+
+def values(connect, _):
+    """``protocol.values`` with fewer random floats."""
+    client = connect()
+    client.query(protocol.CREATE)
+    generator = random.Random(0)
+    floats = [struct.unpack("!d", generator.randbytes(8))[0] for _ in range(150)]
+    floats += [0.0, -0.0, 1e15, 1e16, 1e-4, 1e-5, 2.0**-25, 5e-324, 1000000000000000.25]
+    floats = [value for value in floats if value == value and abs(value) != float("inf")]
+    params, rows = [], []
+    for number, value in enumerate(floats):
+        rows.append(f"(${4 * number + 1}, ${4 * number + 2}, ${4 * number + 3}, ${4 * number + 4})")
+        params += [struct.pack("!q", number), "é\t'\\".encode(), struct.pack("!d", value), b"\1"]
+    insert = f"INSERT INTO t (a, b, c, d) VALUES {', '.join(rows)}"
+    client.batch(Parse("", insert), Bind("", "", tuple(params), (1,)), Execute())
+    client.query(protocol.TABLE)
+    bind = Bind("", "", result_formats=(1,))
+    client.batch(Parse("", protocol.TABLE), bind, Describe("P"), Execute())
+    bind = Bind("", "", result_formats=(1, 0, 1, 0))
+    client.batch(Parse("", protocol.TABLE), bind, Describe("P"), Execute("", 3))
+
+
+def build_protocol_values(root):
+    return {"values": record(root, values)}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -654,6 +682,7 @@ BUILDERS = {
     "protocol_integers": build_protocol_integers,
     "protocol_plain": build_protocol_plain,
     "protocol_remaining": build_protocol_remaining,
+    "protocol_values": build_protocol_values,
 }
 
 
