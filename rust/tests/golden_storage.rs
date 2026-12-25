@@ -7,8 +7,8 @@ use std::path::Path;
 
 use serde_json::{Value as Json, json};
 
-use fixture::storage::{Area, contents, hex, image, restore, unhex};
-use fixture::{assert_same, list, load, text};
+use fixture::storage::{Area, assert_files, contents, hex, restore, unhex};
+use fixture::{assert_same, assert_unchanged, list, load, text};
 
 /// Run the recorded commands on a new directory, then compare the replies and the files.
 fn check_commands(name: &str) {
@@ -26,12 +26,8 @@ fn check_commands(name: &str) {
         };
         assert_same(actual, expected, &format!("{name}: {command}"));
     }
-    let data_dir = area.data_dir();
-    assert_same(
-        &contents(&data_dir, &image(&data_dir)),
-        &contents(&data_dir, &recorded["image"]),
-        &format!("{name}: the files written"),
-    );
+    let written = format!("{name}: the files written");
+    assert_files(&area.data_dir(), &recorded["image"], &written);
 }
 
 #[test]
@@ -55,7 +51,7 @@ fn a_recorded_data_directory_is_read_and_extended() {
     for (command, expected) in commands.iter().zip(&replies[1..]) {
         if text(&command["op"]) == "scan" {
             let actual = area.run(std::slice::from_ref(command));
-            assert_same(&actual[1], expected, &command.to_string());
+            assert_unchanged(&actual[1], expected, &command.to_string());
             scans += 1;
         }
     }

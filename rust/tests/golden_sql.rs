@@ -1,8 +1,7 @@
 //! Replays `tests/fixtures/sql.json`, which records what the Python version answers: statements,
 //! each described and then run, against one Database that they fill as they go.
 
-use std::fs;
-use std::path::Path;
+mod fixture;
 
 use fancy_regex::Regex;
 use pipedb::core::database::Database;
@@ -10,6 +9,8 @@ use pipedb::error::{Error, Result};
 use pipedb::pg::catalog::Session;
 use pipedb::types::{ColumnType, Row, Value};
 use serde_json::{Value as Json, json};
+
+use fixture::{assert_same, list, load};
 
 fn params(request: &Json) -> Vec<Value> {
     let value = |value: &Json| match value {
@@ -68,40 +69,19 @@ fn masked(answer: Json) -> Json {
     serde_json::from_str(&bytes.replace_all(&text, "bytes_read=_")).unwrap()
 }
 
-/// Floats by value, as Python and Rust spell some differently, such as `1e+16`. An integer still
-/// differs from a float, and `-0.0` from `0.0`.
-fn normalized(value: &Json) -> Json {
-    match value {
-        Json::Number(number) if number.is_f64() => {
-            json!({"float": format!("{:?}", number.as_f64().unwrap())})
-        }
-        Json::Array(list) => list.iter().map(normalized).collect(),
-        Json::Object(map) => map
-            .iter()
-            .map(|(key, item)| (key.clone(), normalized(item)))
-            .collect(),
-        _ => value.clone(),
-    }
-}
-
 #[test]
 fn statements_answer_as_python_recorded() {
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sql.json");
-    let fixture = fs::read_to_string(fixture).expect("the fixture");
-    let entries: Vec<Json> = serde_json::from_str(&fixture).expect("a JSON list");
-    assert!(!entries.is_empty());
+    let recorded = load("sql");
+    assert!(!list(&recorded).is_empty());
 
     let dir = tempfile::tempdir().unwrap();
     let db = Database::open(dir.path()).unwrap();
-    for entry in &entries {
+    for entry in list(&recorded) {
         let actual = masked(answer(&db, entry).unwrap_or_else(error));
-        assert_eq!(
-            normalized(&actual),
-            normalized(&entry["answer"]),
-            "{} {} describe={}\nactual: {actual}",
-            entry["sql"],
-            entry["params"],
-            entry["describe"],
+        let context = format!(
+            "{} {} describe={}",
+            entry["sql"], entry["params"], entry["describe"]
         );
+        assert_same(&actual, &entry["answer"], &context);
     }
 }

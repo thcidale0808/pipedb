@@ -12,7 +12,7 @@ use pipedb::error::{Code, Error, Result};
 use pipedb::types::{Input, Value};
 use serde_json::{Value as Json, json};
 
-use super::{entries, list, text};
+use super::{assert_unchanged, entries, list, record, rewriting, same, text};
 
 /// A temporary directory that the fixtures call `<TMP>`, with a data directory in it.
 pub struct Area(pub tempfile::TempDir);
@@ -185,6 +185,18 @@ pub fn contents(data_dir: &Path, image: &Json) -> Json {
         contents.insert(name.clone(), value);
     }
     contents.into_iter().collect()
+}
+
+/// Assert that the data directory holds what the recorded image does.
+pub fn assert_files(data_dir: &Path, recorded: &Json, context: &str) {
+    let image = image(data_dir);
+    let actual = contents(data_dir, &image);
+    let expected = contents(data_dir, recorded);
+    if !same(&actual, &expected) && rewriting() {
+        record(recorded, image);
+    } else {
+        assert_unchanged(&actual, &expected, context);
+    }
 }
 
 /// The directory that holds `data_dir`, which the fixtures write as `<TMP>`.
