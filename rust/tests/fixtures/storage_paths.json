@@ -1,0 +1,5 @@
+[
+{"path":"file","replies":[{"error":{"code":null,"message":"[Errno 17] File exists: '<TMP>/file'","csv":null}}]},
+{"path":"file/below","replies":[{"error":{"code":null,"message":"[Errno 20] Not a directory: '<TMP>/file/below'","csv":null}}]},
+{"path":"blocked","replies":[{"error":{"code":null,"message":"[Errno 20] Not a directory: '<TMP>/blocked/_system/catalog.jsonl'","csv":null}}]}
+]
