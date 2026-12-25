@@ -4,6 +4,8 @@ After a change in behaviour, write them again with ``python -m tests.parity.gold
 """
 
 import json
+import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,7 @@ from pathlib import Path
 
 import pipedb
 
+from . import test_server as protocol
 from . import test_sql as sql
 
 FIXTURES = Path(__file__).parents[2] / "rust" / "tests" / "fixtures"
@@ -49,7 +52,27 @@ def build_demo(root):
     return lines
 
 
-BUILDERS = {"sql": build_sql, "demo": build_demo}
+def build_serve(root):
+    """Why ``serve`` cannot start, and what it prints when it does."""
+    data_dir = root / "data"
+
+    def refused(case, port):
+        command = [sys.executable, "-m", "pipedb", "serve", str(data_dir), "--port", str(port)]
+        result = subprocess.run(command, capture_output=True, text=True, check=False, timeout=60)
+        message = result.stderr.replace(str(data_dir), "<data>").replace(str(port), "<port>")
+        message = re.sub(r"Errno \d+", "Errno <n>", message)
+        return {"case": case, "status": result.returncode, "stderr": message}
+
+    with socket.create_server(("127.0.0.1", 0)) as taken:
+        in_use = refused("port in use", taken.getsockname()[1])
+    with protocol.ServerProcess("python", data_dir) as server:
+        banner = server.banner.replace(str(data_dir), "<data>")
+        banner = re.sub(r":\d+ ", ":<port> ", banner)
+        locked = refused("locked directory", 0)
+    return [{"case": "banner", "stdout": banner}, in_use, locked]
+
+
+BUILDERS = {"sql": build_sql, "demo": build_demo, "serve": build_serve}
 
 
 def build(name):
