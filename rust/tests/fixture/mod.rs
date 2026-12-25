@@ -25,9 +25,14 @@ thread_local! {
 
 /// Whether to rewrite the fixtures, which CI must never do.
 pub fn rewriting() -> bool {
-    let rewrite = env::var_os("PIPEDB_REWRITE_FIXTURES").is_some();
+    let set = |name| env::var_os(name).is_some();
+    rewrite_mode(set("PIPEDB_REWRITE_FIXTURES"), set("CI"))
+}
+
+/// [`rewriting`], given which of its variables are set.
+pub fn rewrite_mode(rewrite: bool, ci: bool) -> bool {
     assert!(
-        !rewrite || env::var_os("CI").is_none(),
+        !(rewrite && ci),
         "PIPEDB_REWRITE_FIXTURES must not be set in CI"
     );
     rewrite
@@ -86,9 +91,16 @@ pub fn record(recorded: &Json, new: Json) {
 
 /// The fixture `tests/fixtures/<name>.json`.
 pub fn load(name: &str) -> Fixture {
+    // Refuses the variable in CI even when nothing differs.
+    rewriting();
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures")
         .join(format!("{name}.json"));
+    load_file(path)
+}
+
+/// The fixture in any file.
+pub fn load_file(path: PathBuf) -> Fixture {
     let text = fs::read_to_string(&path).expect("a fixture");
     let value = Box::new(serde_json::from_str(&text).expect("valid JSON"));
     Fixture { path, value }
