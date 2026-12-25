@@ -256,11 +256,13 @@ impl Parser {
         self.error_at(message, self.current())
     }
 
+    #[cfg_attr(test, track_caller)]
     fn unsupported(&self, message: impl std::fmt::Display) -> Error {
         unsupported_error(message, self.position())
     }
 
     /// The error for an unsupported keyword or word at the current token.
+    #[cfg_attr(test, track_caller)]
     fn not_supported(&self) -> Error {
         self.unsupported(format!("{} is not supported", self.upper()))
     }
