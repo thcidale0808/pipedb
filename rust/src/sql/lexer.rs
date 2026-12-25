@@ -32,11 +32,25 @@ pub(crate) const UNSUPPORTED_OPERATORS: &[&str] = &[
     "::", "||", "/", "%", "[", "]", "~", "^", "&", "|", "#", "!~", "@>", "<@", "->", "->>",
 ];
 
+#[cfg(test)]
+thread_local! {
+    /// The file and line of each call of `unsupported_error` on this thread.
+    pub(crate) static REFUSED_AT: std::cell::RefCell<std::collections::BTreeSet<(&'static str, u32)>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
 pub(crate) fn syntax_error(message: impl std::fmt::Display, position: usize) -> Error {
     positioned(Code::SqlSyntax, message, position)
 }
 
+#[cfg_attr(test, track_caller)]
 pub(crate) fn unsupported_error(message: impl std::fmt::Display, position: usize) -> Error {
+    #[cfg(test)]
+    {
+        // Read here: inside a closure it would be the closure's own line.
+        let site = std::panic::Location::caller();
+        REFUSED_AT.with_borrow_mut(|sites| sites.insert((site.file(), site.line())));
+    }
     positioned(Code::SqlUnsupported, message, position)
 }
 

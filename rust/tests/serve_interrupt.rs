@@ -1,83 +1,149 @@
-//! Ctrl-C on `pipedb serve`: it disconnects its clients and exits successfully.
+//! Ctrl-C on `pipedb serve`: it disconnects its clients and exits successfully. A second one
+//! does not wait for them.
+
+mod common;
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use common::*;
+
 /// A running Server, killed when dropped.
-struct Serving(Child);
+struct Serving {
+    child: Child,
+    address: String,
+    // Kept open until the Server has exited.
+    _stdout: BufReader<ChildStdout>,
+}
+
+impl Serving {
+    /// `pipedb serve` on the Database in `dir`/data.
+    fn start(dir: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pipedb"))
+            .args(["serve", "data", "--port", "0"])
+            .current_dir(dir)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut banner = String::new();
+        stdout.read_line(&mut banner).unwrap();
+        let address = banner
+            .strip_prefix("Serving data on ")
+            .and_then(|rest| rest.strip_suffix(" (Ctrl-C stops)\n"))
+            .unwrap_or_else(|| panic!("{banner:?}"))
+            .to_string();
+        Self {
+            child,
+            address,
+            _stdout: stdout,
+        }
+    }
+
+    /// A client that has started up and is idle.
+    fn client(&self) -> TcpStream {
+        let mut client = TcpStream::connect(&self.address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let parameters = b"user\0pipedb\0\0";
+        let mut startup = (8 + parameters.len() as u32).to_be_bytes().to_vec();
+        startup.extend(196_608_u32.to_be_bytes());
+        startup.extend(parameters);
+        client.write_all(&startup).unwrap();
+        let mut reply = Vec::new();
+        while !reply.ends_with(b"Z\0\0\0\x05I") {
+            let mut chunk = [0; 1024];
+            let read = client.read(&mut chunk).unwrap();
+            assert!(read > 0, "closed during startup: {reply:?}");
+            reply.extend(&chunk[..read]);
+        }
+        client
+    }
+
+    fn interrupt(&self) {
+        // The shell's own `kill`, as minimal Linux images have no such program.
+        let interrupt = Command::new("sh")
+            .args(["-c", &format!("kill -INT {}", self.child.id())])
+            .status()
+            .unwrap();
+        assert!(interrupt.success());
+    }
+
+    /// The exit status and what was written to stderr, once it exits within `limit`.
+    fn exit(&mut self, limit: Duration) -> (ExitStatus, String) {
+        let deadline = Instant::now() + limit;
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the Server did not exit");
+            thread::sleep(Duration::from_millis(10));
+        };
+        let mut errors = String::new();
+        let stderr = self.child.stderr.as_mut().unwrap();
+        stderr.read_to_string(&mut errors).unwrap();
+        (status, errors)
+    }
+}
 
 impl Drop for Serving {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
 #[test]
 fn ctrl_c_disconnects_the_clients_and_exits_successfully() {
     let dir = tempfile::tempdir().unwrap();
-    let mut server = Serving(
-        Command::new(env!("CARGO_BIN_EXE_pipedb"))
-            .args(["serve", "data", "--port", "0"])
-            .current_dir(dir.path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    // Kept open until the Server has exited.
-    let mut stdout = BufReader::new(server.0.stdout.take().unwrap());
-    let mut banner = String::new();
-    stdout.read_line(&mut banner).unwrap();
-    let address = banner
-        .strip_prefix("Serving data on ")
-        .and_then(|rest| rest.strip_suffix(" (Ctrl-C stops)\n"))
-        .unwrap_or_else(|| panic!("{banner:?}"));
+    let mut server = Serving::start(dir.path());
+    let mut client = server.client();
 
-    let mut client = TcpStream::connect(address).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    let parameters = b"user\0pipedb\0\0";
-    let mut startup = (8 + parameters.len() as u32).to_be_bytes().to_vec();
-    startup.extend(196_608_u32.to_be_bytes());
-    startup.extend(parameters);
-    client.write_all(&startup).unwrap();
-    let mut reply = Vec::new();
-    while !reply.ends_with(b"Z\0\0\0\x05I") {
-        let mut chunk = [0; 1024];
-        let read = client.read(&mut chunk).unwrap();
-        assert!(read > 0, "closed during startup: {reply:?}");
-        reply.extend(&chunk[..read]);
-    }
-
-    // The shell's own `kill`, as minimal Linux images have no such program.
-    let interrupt = Command::new("sh")
-        .args(["-c", &format!("kill -INT {}", server.0.id())])
-        .status()
-        .unwrap();
-    assert!(interrupt.success());
+    server.interrupt();
 
     client.read_to_end(&mut Vec::new()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let status = loop {
-        if let Some(status) = server.0.try_wait().unwrap() {
-            break status;
-        }
-        assert!(Instant::now() < deadline, "the Server did not exit");
-        thread::sleep(Duration::from_millis(10));
-    };
+    let (status, errors) = server.exit(Duration::from_secs(10));
     assert!(status.success(), "{status}");
-    let mut errors = String::new();
-    server
-        .0
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut errors)
-        .unwrap();
+    assert_eq!(errors, "");
+}
+
+#[test]
+fn a_second_ctrl_c_does_not_wait_for_the_close() {
+    let dir = tempfile::tempdir().unwrap();
+    // A result far larger than the socket buffers, so that sending it blocks.
+    let db = open(&dir.path().join("data"));
+    create(&db, "t", &[("a", "int"), ("b", "str")], &["a"]);
+    let long = "x".repeat(1000);
+    let rows: Vec<_> = (0..40_000).map(|a| vec![int(a), text(&long)]).collect();
+    insert(&db, "t", &["a", "b"], &rows);
+    drop(db);
+    let mut server = Serving::start(dir.path());
+
+    let mut reader = server.client();
+    let query = b"SELECT * FROM t\0";
+    let mut message = vec![b'Q'];
+    message.extend((4 + query.len() as u32).to_be_bytes());
+    message.extend(query);
+    reader.write_all(&message).unwrap();
+    // The reply has started. No more of it is read.
+    reader.read_exact(&mut [0]).unwrap();
+    let mut idle = server.client();
+
+    server.interrupt();
+    let mut goodbye = Vec::new();
+    idle.read_to_end(&mut goodbye).unwrap();
+    assert!(goodbye.windows(5).any(|bytes| bytes == b"57P01"));
+    assert!(server.child.try_wait().unwrap().is_none(), "did not wait");
+
+    server.interrupt();
+    // Well under the 10 seconds the close would wait for the reader.
+    let (status, errors) = server.exit(Duration::from_secs(5));
+    assert!(status.success(), "{status}");
     assert_eq!(errors, "");
 }

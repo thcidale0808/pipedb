@@ -6,7 +6,7 @@ use crate::core::database::Database;
 use crate::error::{Code, Result};
 use crate::pg::catalog::Session;
 use crate::pg::server::sqlstate;
-use crate::sql::lexer::UNSUPPORTED_OPERATORS;
+use crate::sql::lexer::{REFUSED_AT, UNSUPPORTED_OPERATORS};
 use crate::sql::parser::{
     COLUMN_CONSTRAINT_WORDS, PREDICATE_WORDS, TABLE_CONSTRAINT_WORDS, TABLE_OPTION_WORDS,
     UNSUPPORTED_CLAUSE_WORDS, UNSUPPORTED_CLAUSES, UNSUPPORTED_STATEMENT_WORDS,
@@ -104,6 +104,41 @@ fn the_unsupported_examples_are_refused() {
 }
 
 #[test]
+fn every_refusal_of_the_parser_has_an_example() {
+    let (_dir, db) = database();
+    REFUSED_AT.with_borrow_mut(BTreeSet::clear);
+    // One word is enough for the refusals that take any of a list of words.
+    let examples = statements(section("Unsupported SQL"));
+    for sql in examples.into_iter().chain(["DROP TABLE t"]) {
+        assert!(run(&db, sql).is_err(), "{sql}");
+    }
+    let raised: BTreeSet<u32> = REFUSED_AT.with_borrow(|sites| {
+        let parser = sites.iter().filter(|site| site.0.ends_with("parser.rs"));
+        parser.map(|site| site.1).collect()
+    });
+    let refusals: Vec<(u32, &str)> = (1..)
+        .zip(include_str!("sql/parser.rs").lines().map(str::trim))
+        .filter(|(_, line)| {
+            ["unsupported(", "not_supported(", "unsupported_error("]
+                .iter()
+                .any(|call| line.contains(call))
+        })
+        // The definitions, and the calls by which one of them passes to the next.
+        .filter(|(_, line)| {
+            !line.starts_with("fn ")
+                && !line.starts_with("unsupported_error(message, self.")
+                && !line.starts_with("self.unsupported(format!(\"{} is not")
+        })
+        .collect();
+    assert!(refusals.len() > 40, "{}", refusals.len());
+    let missing: Vec<_> = refusals
+        .iter()
+        .filter(|(number, _)| !raised.contains(number))
+        .collect();
+    assert_eq!(missing, Vec::<&(u32, &str)>::new());
+}
+
+#[test]
 fn the_unsupported_words_match_the_parser() {
     let cases: [(&str, &[&[&str]]); 6] = [
         (
@@ -192,6 +227,16 @@ fn the_error_codes_match_their_sqlstates() {
         SqlSyntax,
         SqlUnsupported,
     ];
+    // Every variant of `Code` is listed above.
+    let source = include_str!("error.rs");
+    let body = &source[source.find("pub enum Code {").unwrap()..];
+    let variants: Vec<_> = body[..body.find("\n}").unwrap()]
+        .lines()
+        .skip(1)
+        .map(|line| line.trim().trim_end_matches(','))
+        .filter(|line| !line.starts_with("//"))
+        .collect();
+    assert_eq!(codes.map(|code| format!("{code:?}")).to_vec(), variants);
     let expected: Vec<_> = codes.map(|code| (code.as_str(), sqlstate(code))).to_vec();
     let documented: Vec<_> = table(section("Errors"), "Code")
         .iter()

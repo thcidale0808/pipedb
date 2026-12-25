@@ -235,3 +235,26 @@ fn parts_without_stats_merge_in_sort_key_order() {
     ];
     assert_eq!(rows(&db, "t"), expected.map(|(a, b)| row(a, b)));
 }
+
+#[test]
+fn table_oids_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    create(&db, "b", &[("a", "int")], &["a"]);
+    insert(&db, "b", &["a"], &[vec![int(1)]]);
+    create(&db, "a", &[("a", "int")], &["a"]);
+    let oids = |db: &Database| -> Vec<Row> {
+        db.execute(
+            "SELECT relname, oid FROM pg_class",
+            &[],
+            &Session::default(),
+        )
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    };
+    let before = oids(&db);
+    assert_eq!(before.len(), 2);
+    drop(db);
+    assert_eq!(oids(&open(dir.path())), before);
+}
