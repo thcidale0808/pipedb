@@ -1,4 +1,5 @@
-//! Loading the fixtures of what the Python version does, and comparing with them.
+//! Loading the fixtures of how pipedb behaves, and comparing with them. They were first recorded
+//! from the Python version of pipedb.
 //!
 //! After an intended change of behaviour, `PIPEDB_REWRITE_FIXTURES=1 cargo test` writes what
 //! differs into the fixtures. Run it until no fixture changes, run the tests without it, and

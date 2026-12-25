@@ -134,7 +134,7 @@ impl Backend for Database {
     }
 }
 
-/// Runs SQL statements against a Database, as `Database.execute` and `describe` in Python.
+/// Runs and describes SQL statements against a Database.
 pub(crate) struct Engine<'a, B: Backend>(pub &'a B);
 
 impl<B: Backend> Engine<'_, B> {

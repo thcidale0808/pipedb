@@ -55,7 +55,9 @@ wrong commit, so it stops unless `main` is still at the tag.
    publishing for a crate that already exists:
 
    1. Write its changelog, and commit `CHANGELOG.md` to `main` with the
-      changes from step 2:
+      changes from step 2. release-plz puts the new version's section directly
+      under `## [Unreleased]`, so the lines written by hand end up inside it:
+      merge them into its lists first.
 
       ```bash
       release-plz update --config release-plz.toml

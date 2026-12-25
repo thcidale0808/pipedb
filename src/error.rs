@@ -1,7 +1,8 @@
 //! The errors pipedb reports: a code, a message and, for a failed CSV insert, what it committed.
 //!
-//! Where Python lets a built-in exception through, such as `OSError`, `ValueError` or
-//! `KeyError`, the error has [`Code::Internal`] and the exception's `str()` as its message.
+//! A failure with no code of its own, such as an operating system error, has [`Code::Internal`].
+//! Its message is worded as Python words the matching exception, `OSError`, `ValueError` or
+//! `KeyError`, because clients see it.
 
 use std::io;
 use std::path::Path;
@@ -95,12 +96,12 @@ impl Error {
         Self::new(Code::DataCorrupt, message)
     }
 
-    /// An exception that is not a `PipeDBError` in Python.
+    /// A failure with no code of its own.
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(Code::Internal, message)
     }
 
-    /// Python's `KeyError`, whose text is the `repr` of the missing key.
+    /// A missing key, worded as Python's `KeyError`: the `repr` of the key.
     pub fn key(key: &str) -> Self {
         Self::internal(PyRepr(key).to_string())
     }

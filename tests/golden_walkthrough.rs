@@ -1,5 +1,4 @@
-//! Replays what the README's `psql` commands get from the Database its walkthrough builds, as
-//! recorded from the Python version.
+//! Replays what the README's `psql` commands get from the Database its walkthrough builds.
 
 mod fixture;
 
