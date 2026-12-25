@@ -19,10 +19,16 @@ fancy-regex = "0.16"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 indexmap = "2"
 libc = "0.2"
+rdkafka = { version = "0.40", default-features = false, features = ["libz", "zstd"] }
 rustix = { version = "1", features = ["fs"] }
 # arbitrary_precision keeps a number's text, so that 1, 1.0 and huge ints keep the form they were written in.
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 unicode-general-category = "1"
+
+# librdkafka's `configure` builds for the host, so it cannot cross-compile between the two Apple
+# targets, as CI does. CMake can.
+[target.'cfg(target_os = "macos")'.dependencies]
+rdkafka = { version = "0.40", default-features = false, features = ["cmake-build"] }
 
 [dev-dependencies]
 tempfile = "3"

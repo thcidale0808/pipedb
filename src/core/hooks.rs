@@ -33,6 +33,10 @@ pub enum Step<'a> {
     Committing(u64),
     /// About to drop an Operation's recovery entry.
     ClearingRecovery(u64),
+    /// A Stream's rows are durable, and it is about to commit their offsets.
+    CommittingOffsets(&'a str),
+    /// A Stream has asked for its offsets to be committed, and the broker has answered.
+    OffsetsCommitted(&'a str),
 }
 
 impl Step<'_> {
@@ -56,6 +60,8 @@ impl Step<'_> {
             Self::PartActivated(_, false) => "parts.set_inactive",
             Self::Committing(_) => "log.commit",
             Self::ClearingRecovery(_) => "recovery.clear",
+            Self::CommittingOffsets(_) => "stream.commit",
+            Self::OffsetsCommitted(_) => "stream.committed",
         }
     }
 }

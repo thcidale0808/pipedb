@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::core::database::{Catalog, Database};
+use crate::core::stream::StreamDef;
 use crate::error::{Code, Error, Result};
 use crate::pg::catalog::{Session, Settings, VirtualTable};
 use crate::sql::ast::{Expr, Literal, Select, Statement};
@@ -100,6 +101,7 @@ pub(crate) trait Backend {
         columns: &[(String, String)],
         sort_key: &[String],
     ) -> Result<u64>;
+    fn create_stream(&self, stream: &StreamDef) -> Result<()>;
     /// Insert rows, each an `Input::List`, as one Part.
     fn insert(&self, table: &str, columns: &[String], rows: &[Input]) -> Result<u64>;
 }
@@ -127,6 +129,10 @@ impl Backend for Database {
         sort_key: &[String],
     ) -> Result<u64> {
         Database::create_table(self, name, columns, sort_key)
+    }
+
+    fn create_stream(&self, stream: &StreamDef) -> Result<()> {
+        Database::create_stream(self, stream)
     }
 
     fn insert(&self, table: &str, columns: &[String], rows: &[Input]) -> Result<u64> {
@@ -206,6 +212,19 @@ impl<B: Backend> Engine<'_, B> {
                 self.0.create_table(&table, &columns, &sort_key)?;
                 Ok(done("CREATE TABLE"))
             }
+            Statement::CreateStream {
+                name,
+                table,
+                source,
+                engine,
+                options,
+                schema,
+            } => {
+                VirtualTable::reject_write("CREATE STREAM", schema.as_deref(), &table, start)?;
+                let stream = StreamDef::from_statement(&name, &table, &source, &engine, &options)?;
+                self.0.create_stream(&stream)?;
+                Ok(done("CREATE STREAM"))
+            }
             Statement::Insert {
                 table,
                 columns,
@@ -273,6 +292,10 @@ impl<B: Backend> Engine<'_, B> {
             }
             Statement::CreateTable { table, schema, .. } => {
                 VirtualTable::reject_write("CREATE TABLE", schema.as_deref(), table, start)?;
+                Ok(Description::default())
+            }
+            Statement::CreateStream { table, schema, .. } => {
+                VirtualTable::reject_write("CREATE STREAM", schema.as_deref(), table, start)?;
                 Ok(Description::default())
             }
             // These take no parameters, read no Part and change nothing, so just run them.

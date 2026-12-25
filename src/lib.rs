@@ -4,6 +4,7 @@ pub mod core;
 pub mod error;
 pub mod pg;
 pub mod sql;
+pub mod stream;
 pub mod types;
 
 #[cfg(test)]

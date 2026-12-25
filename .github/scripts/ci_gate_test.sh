@@ -9,7 +9,8 @@ broken=0
 
 # A run in which everything succeeded and the fallback was not needed.
 for name in "Rust format, lint and docs" "Rust tests (ubuntu-latest)" "Rust minimum version" \
-  "psql 18 against the server" "Dependency advisories, licences and sources" \
+  "psql 18 against the server" "Streams against a Kafka broker" \
+  "Dependency advisories, licences and sources" \
   "Workflow lint" "Linux passed" "macOS (arm64)"; do
   printf 'success\t%s\n' "$name"
 done > "$work/green"

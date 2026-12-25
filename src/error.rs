@@ -17,6 +17,7 @@ pub enum Code {
     Locked,
     TableExists,
     TableNotFound,
+    StreamExists,
     SchemaInvalid,
     ValueInvalid,
     DataCorrupt,
@@ -33,6 +34,7 @@ impl Code {
             Code::Locked => "LOCKED",
             Code::TableExists => "TABLE_EXISTS",
             Code::TableNotFound => "TABLE_NOT_FOUND",
+            Code::StreamExists => "STREAM_EXISTS",
             Code::SchemaInvalid => "SCHEMA_INVALID",
             Code::ValueInvalid => "VALUE_INVALID",
             Code::DataCorrupt => "DATA_CORRUPT",
@@ -82,6 +84,10 @@ impl Error {
 
     pub fn table_not_found(message: impl Into<String>) -> Self {
         Self::new(Code::TableNotFound, message)
+    }
+
+    pub fn stream_exists(message: impl Into<String>) -> Self {
+        Self::new(Code::StreamExists, message)
     }
 
     pub fn schema(message: impl Into<String>) -> Self {

@@ -286,7 +286,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ),
     (
         "CREATE INDEX i ON t (a)",
-        "[SQL_UNSUPPORTED] only CREATE TABLE is supported at position 7",
+        "[SQL_UNSUPPORTED] only CREATE TABLE and CREATE STREAM are supported at position 7",
     ),
     (
         "INSERT INTO t (a) SELECT a FROM u",
@@ -674,7 +674,7 @@ const MESSAGES: &[(&str, &str)] = &[
     ),
     (
         "CREATE VIEW v",
-        "[SQL_UNSUPPORTED] only CREATE TABLE is supported at position 7",
+        "[SQL_UNSUPPORTED] only CREATE TABLE and CREATE STREAM are supported at position 7",
     ),
     (
         "INSERT INTO t (a) VALUES ((1))",

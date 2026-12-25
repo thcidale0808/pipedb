@@ -94,6 +94,14 @@ fn the_supported_statements_run() {
 }
 
 #[test]
+fn the_stream_statements_run() {
+    let (_dir, db) = database();
+    for sql in statements(section("Streams")) {
+        run(&db, sql).unwrap_or_else(|error| panic!("{sql}: {}", error.message));
+    }
+}
+
+#[test]
 fn the_unsupported_examples_are_refused() {
     let (_dir, db) = database();
     let examples = statements(section("Unsupported SQL"));
@@ -219,6 +227,7 @@ fn the_error_codes_match_their_sqlstates() {
         Locked,
         TableExists,
         TableNotFound,
+        StreamExists,
         SchemaInvalid,
         ValueInvalid,
         DataCorrupt,
