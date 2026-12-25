@@ -477,7 +477,8 @@ message and the SQLSTATE; `\errverbose` shows the SQLSTATE in `psql`.
 | `LOCKED` | `57P01` | The data directory is locked or the Database is closed |
 | `TABLE_EXISTS` | `42P07` | A Table with that name already exists |
 | `TABLE_NOT_FOUND` | `42P01` | The requested Table does not exist |
-| `SCHEMA_INVALID` | `42000` | Invalid Table definition or mismatched columns, including a CSV header |
+| `STREAM_EXISTS` | `42710` | A Stream with that name already exists |
+| `SCHEMA_INVALID` | `42000` | Invalid Table or Stream definition, or mismatched columns, including a CSV header |
 | `VALUE_INVALID` | `22000` | Invalid value, including a bad CSV record |
 | `DATA_CORRUPT` | `XX001` | Stored data is corrupt |
 | `PART_WRITE_FAILED` | `58030` | A CSV Chunk could not be read or committed |

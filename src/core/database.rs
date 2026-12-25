@@ -10,9 +10,9 @@ use crate::core::create::TableCreation;
 use crate::core::hooks::Hooks;
 use crate::core::insert::Insertion;
 use crate::core::lock::DirLock;
-use crate::core::python::PyPath;
+use crate::core::python::{PyPath, PyRepr};
 use crate::core::scan::SnapshotScan;
-use crate::core::stream::{StreamDef, StreamStore};
+use crate::core::stream::{StreamDef, StreamEngine, StreamStore};
 use crate::core::system::SystemTables;
 use crate::error::{Code, Error, Result};
 use crate::types::{ColumnType, Identifier, Input, Row, Value};
@@ -67,11 +67,14 @@ impl OpenGuard {
     }
 }
 
+/// What is told of each Stream.
+type StreamListener = Box<dyn Fn(StreamDef) + Send>;
+
 /// What an Operation needs exclusive access to.
-#[derive(Debug)]
 struct State {
     system: SystemTables,
     lock: DirLock,
+    stream_listener: Option<StreamListener>,
 }
 
 /// The [`Catalog`] over the System Tables of a Database whose operation lock is held.
@@ -128,7 +131,11 @@ impl Database {
         Ok(Self {
             data_dir,
             closed: Arc::default(),
-            state: Mutex::new(State { system, lock }),
+            state: Mutex::new(State {
+                system,
+                lock,
+                stream_listener: None,
+            }),
             hooks,
         })
     }
@@ -172,7 +179,44 @@ impl Database {
         stream.validate()?;
         let mut state = self.open_state()?;
         TableDef::find(&mut state.system, &stream.table)?;
-        StreamStore(&self.data_dir).add(stream)
+        let store = StreamStore(&self.data_dir);
+        let StreamEngine::Kafka(kafka) = &stream.engine;
+        for existing in store.list()? {
+            if existing.name == stream.name {
+                let name = PyRepr(&stream.name);
+                return Err(Error::stream_exists(format!(
+                    "Stream {name} already exists"
+                )));
+            }
+            let StreamEngine::Kafka(other) = &existing.engine;
+            if other.group_id == kafka.group_id {
+                let (group, name) = (PyRepr(&kafka.group_id), PyRepr(&existing.name));
+                let message = format!("Consumer group {group} is already used by Stream {name}");
+                return Err(Error::schema(message));
+            }
+        }
+        store.add(stream)?;
+        if let Some(listener) = &state.stream_listener {
+            listener(stream.clone());
+        }
+        Ok(())
+    }
+
+    /// The saved Streams, in the order they were created.
+    pub fn streams(&self) -> Result<Vec<StreamDef>> {
+        let _state = self.open_state()?;
+        StreamStore(&self.data_dir).list()
+    }
+
+    /// Tell `listener` of every saved Stream now, and of each one created later, so that it hears
+    /// of each exactly once. It runs under the operation lock, so it must not use this Database.
+    pub fn watch_streams(&self, listener: impl Fn(StreamDef) + Send + 'static) -> Result<()> {
+        let mut state = self.open_state()?;
+        for stream in StreamStore(&self.data_dir).list()? {
+            listener(stream);
+        }
+        state.stream_listener = Some(Box::new(listener));
+        Ok(())
     }
 
     /// Insert rows as one Part and return the Operation ID.
@@ -255,6 +299,7 @@ impl Database {
     /// Release the data directory lock.
     pub fn close(&self) {
         let mut state = self.lock_state();
+        state.stream_listener = None;
         state.lock.release();
         self.closed.store(true, Ordering::SeqCst);
     }
