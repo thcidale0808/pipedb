@@ -173,7 +173,8 @@ impl Database {
         .create(name, columns, sort_key)
     }
 
-    /// Save a Stream.
+    /// Save a Stream. Only a [`StreamRunner`](crate::stream::runner::StreamRunner), which
+    /// `pipedb serve` starts, reads from it.
     pub fn create_stream(&self, stream: &StreamDef) -> Result<()> {
         Identifier(&stream.name).validate()?;
         stream.validate()?;

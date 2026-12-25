@@ -12,6 +12,7 @@ use pipedb::core::database::Database;
 use pipedb::core::python::PyRepr;
 use pipedb::error::{Code, Error, Result};
 use pipedb::pg::server::{DEFAULT_PORT, Limits, Log, Server, ShutdownHandle, os_error_message};
+use pipedb::stream::runner::StreamRunner;
 use pipedb::types::Value;
 
 const USAGE: &str = "usage: pipedb [-h] {serve,demo} ...";
@@ -363,6 +364,10 @@ fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
         Ok(server) => server,
         Err(error) => fail(os_error_message(&error)),
     };
+    let streams = match StreamRunner::start(db.clone(), Log::stderr(log_queries)) {
+        Ok(streams) => streams,
+        Err(error) => fail(error.to_string()),
+    };
     interrupt.stops(server.shutdown_handle());
     let mut stdout = std::io::stdout();
     let announced = writeln!(
@@ -377,6 +382,7 @@ fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
     }
     server.serve_forever();
     server.close();
+    streams.shutdown();
     db.close();
     Ok(())
 }
