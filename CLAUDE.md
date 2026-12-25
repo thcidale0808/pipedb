@@ -13,7 +13,7 @@ cargo fmt --manifest-path rust/Cargo.toml      # add --check to only check
 
 Run `cargo test --locked` and `cargo clippy` before saying a change is done.
 
-`cargo test` also checks `README.md` (`rust/src/readme_tests.rs`, `rust/tests/golden_walkthrough.rs`).
+`cargo test` also checks `README.md`'s SQL, reference lists and library program (`rust/src/readme_tests.rs`, `rust/tests/readme_library.rs`, with the program in `rust/examples/library.rs`). With Docker, `rust/tests/walkthrough_check.sh` runs the walkthrough's `psql` commands and compares their output; it needs a release build.
 
 With Docker, `rust/tests/psql_check.sh` compares what `psql` 18 prints with `rust/tests/fixtures/psql.txt`; it needs `cargo build --release --manifest-path rust/Cargo.toml`.
 

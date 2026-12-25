@@ -94,6 +94,7 @@ jobs:
           workspaces: rust
       - run: cargo build --locked --release --manifest-path rust/Cargo.toml
       - run: rust/tests/psql_check.sh
+      - run: rust/tests/walkthrough_check.sh
 
   dependencies:
     name: Dependency advisories, licences and sources

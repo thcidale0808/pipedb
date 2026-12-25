@@ -233,7 +233,10 @@ use pipedb::pg::catalog::Session;
 use pipedb::types::Value;
 
 fn main() -> Result<()> {
-    std::fs::write("events.csv", "ts,user,score\n3,cam,1.5\n4,ada,4.5\n5,bob,2.0\n")?;
+    std::fs::write(
+        "events.csv",
+        "ts,user,score\n3,cam,1.5\n4,ada,4.5\n5,bob,2.0\n",
+    )?;
 
     // Creates the data directory if needed, and locks it.
     let db = Database::open(Path::new("library-data"))?;
@@ -252,7 +255,10 @@ fn main() -> Result<()> {
             vec![Value::Int(1), Value::Str("ada".into()), Value::Float(2.5)],
         ],
     )?;
-    println!("{:?}", db.insert_from_file("events", Path::new("events.csv"), 2)?);
+    println!(
+        "{:?}",
+        db.insert_from_file("events", Path::new("events.csv"), 2)?
+    );
 
     for row in db.scan("events", Some(&columns[..2]))? {
         println!("{:?}", row?);
@@ -539,9 +545,10 @@ It prints the Operation IDs, the raw records from the Catalog, Operation
 Log and Part Registry, and the recovery marker. An installed binary runs it
 with `pipedb demo`.
 
-`cargo test` checks this README: its SQL statements, unsupported examples,
-type names, error codes and SQLSTATEs, and the replies to the walkthrough's
-later `psql` commands. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
+`cargo test` checks this README's SQL statements, unsupported examples, type
+names, error codes, SQLSTATEs and library program. CI also runs the
+walkthrough's `psql` commands and compares what they print, with
+`rust/tests/walkthrough_check.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
 checks, and [docs/ci.md](docs/ci.md) for what runs on a pull request.
 
 ## Contributing

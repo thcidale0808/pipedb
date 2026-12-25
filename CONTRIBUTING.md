@@ -34,6 +34,7 @@ With Docker, you can also check what `psql` 18 prints against
 ```bash
 cargo build --release --manifest-path rust/Cargo.toml
 rust/tests/psql_check.sh
+rust/tests/walkthrough_check.sh  # the README's walkthrough
 ```
 
 After an intended change to that output, save the new one with
