@@ -528,10 +528,15 @@ text or the binary format, except that `numeric` parameters must be text.
 `BEGIN`, `COMMIT` and `ROLLBACK` undo nothing, because every `INSERT`
 commits at once; a result read in batches stays open between them.
 
-## Data directories
+## Moving from the Python version
 
-Data directories written by the earlier Python version of pipedb open
-unchanged.
+The Python package, its API and its DB-API driver `pipedb.connect` are
+removed. Data directories that they wrote open unchanged.
+
+- From Python, run `pipedb serve DATA_DIR` and connect with a Postgres
+  driver.
+- From Rust, use the [library](#library).
+- The `pipedb` binary replaces `python -m pipedb`.
 
 ## Development
 
