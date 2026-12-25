@@ -85,6 +85,8 @@ pub fn sqlstate(code: Code) -> &'static str {
         Code::Locked => ADMIN_SHUTDOWN,
         Code::TableExists => "42P07",
         Code::TableNotFound => "42P01",
+        // duplicate_object
+        Code::StreamExists => "42710",
         Code::SchemaInvalid => "42000",
         Code::ValueInvalid => "22000",
         Code::DataCorrupt => "XX001",

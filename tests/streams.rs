@@ -1,9 +1,12 @@
-//! `CREATE STREAM`, without a Kafka broker.
+//! `CREATE STREAM` and the saved definitions, without a Kafka broker.
 
 mod common;
 
+use std::sync::{Arc, Mutex};
+
 use common::*;
 use pipedb::core::database::Database;
+use pipedb::core::stream::{KafkaOptions, StreamDef, StreamEngine};
 use pipedb::error::{Code, Result};
 use pipedb::pg::catalog::Session;
 
@@ -23,25 +26,78 @@ fn events(dir: &std::path::Path) -> Database {
     db
 }
 
-fn saved(dir: &std::path::Path) -> bool {
-    dir.join("_system/streams.jsonl").exists()
+fn incoming() -> StreamDef {
+    StreamDef {
+        name: "incoming".into(),
+        table: "events".into(),
+        source: "clicks.v1".into(),
+        engine: StreamEngine::Kafka(KafkaOptions {
+            brokers: "127.0.0.1:9092".into(),
+            group_id: "g1".into(),
+        }),
+    }
 }
 
 #[test]
-fn create_stream_names_a_table_a_source_and_an_engine() {
+fn a_stream_is_saved_and_restored_once() {
     let dir = tempfile::tempdir().unwrap();
     let db = events(dir.path());
+    assert!(db.streams().unwrap().is_empty());
     let sql = format!("create stream Incoming into public.events from 'clicks.v1' {OPTIONS};");
     assert_eq!(run(&db, &sql).unwrap(), "CREATE STREAM");
-    assert!(saved(dir.path()));
+    assert_eq!(db.streams().unwrap(), [incoming()]);
+    drop(db);
+    for _ in 0..2 {
+        assert_eq!(open(dir.path()).streams().unwrap(), [incoming()]);
+    }
+}
+
+#[test]
+fn a_watcher_hears_of_each_stream_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = events(dir.path());
+    let create = |name: &str, group: &str| {
+        let options = OPTIONS.replace("g1", group);
+        run(
+            &db,
+            &format!("CREATE STREAM {name} INTO events FROM 't' {options}"),
+        )
+        .unwrap();
+    };
+    create("before", "g1");
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let names = heard.clone();
+    db.watch_streams(move |stream| names.lock().unwrap().push(stream.name))
+        .unwrap();
+    create("after", "g2");
+    assert_eq!(*heard.lock().unwrap(), ["before", "after"]);
+}
+
+#[test]
+fn a_database_without_streams_opens_without_their_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = events(dir.path());
+    drop(db);
+    let db = open(dir.path());
+    assert!(db.streams().unwrap().is_empty());
+    assert!(!dir.path().join("_system/streams.jsonl").exists());
 }
 
 #[test]
 fn refused_streams_are_not_saved() {
     let dir = tempfile::tempdir().unwrap();
     let db = events(dir.path());
+    run(
+        &db,
+        &format!("CREATE STREAM incoming INTO events FROM 'clicks.v1' {OPTIONS}"),
+    )
+    .unwrap();
     let brokers = "ENGINE KAFKA (brokers = 'x:1')";
     for (sql, code) in [
+        (
+            format!("CREATE STREAM incoming INTO events FROM 't' {brokers}"),
+            Code::StreamExists,
+        ),
         (
             format!("CREATE STREAM s INTO missing FROM 't' {brokers}"),
             Code::TableNotFound,
@@ -60,6 +116,11 @@ fn refused_streams_are_not_saved() {
         ),
         (
             format!("CREATE STREAM \"s s\" INTO events FROM 't' {brokers}"),
+            Code::SchemaInvalid,
+        ),
+        // The group of another Stream.
+        (
+            format!("CREATE STREAM s INTO events FROM 't' {OPTIONS}"),
             Code::SchemaInvalid,
         ),
         (
@@ -97,7 +158,22 @@ fn refused_streams_are_not_saved() {
     ] {
         assert_eq!(run(&db, &sql).unwrap_err().code, code, "{sql}");
     }
-    assert!(!saved(dir.path()));
+    assert_eq!(db.streams().unwrap(), [incoming()]);
+}
+
+#[test]
+fn a_definition_made_in_code_is_checked_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = events(dir.path());
+    let pattern = StreamDef {
+        source: "^clicks".into(),
+        ..incoming()
+    };
+    assert_eq!(
+        db.create_stream(&pattern).unwrap_err().code,
+        Code::SchemaInvalid
+    );
+    assert!(db.streams().unwrap().is_empty());
 }
 
 /// A client's driver describes a statement before it runs it.
@@ -108,5 +184,5 @@ fn describing_create_stream_saves_nothing() {
     let sql = format!("CREATE STREAM incoming INTO events FROM 't' {OPTIONS}");
     let described = db.describe(&sql).unwrap();
     assert!(described.columns.is_empty() && described.param_types.is_empty());
-    assert!(!saved(dir.path()));
+    assert!(db.streams().unwrap().is_empty());
 }

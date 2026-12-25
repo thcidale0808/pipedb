@@ -4,7 +4,7 @@
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::json;
+use serde_json::{Value as Json, json};
 
 use crate::core::jsonl::{JsonlFile, Record};
 use crate::core::python::PyRepr;
@@ -149,6 +149,24 @@ impl StreamDef {
             ("options".to_owned(), options),
         ])
     }
+
+    fn from_record(record: &Record) -> Option<Self> {
+        let text = |value: Option<&Json>| value.and_then(Json::as_str).map(str::to_owned);
+        let options = record.get("options")?;
+        let engine = match record.get("engine")?.as_str()? {
+            "kafka" => StreamEngine::Kafka(KafkaOptions {
+                brokers: text(options.get("brokers"))?,
+                group_id: text(options.get("group_id"))?,
+            }),
+            _ => return None,
+        };
+        Some(Self {
+            name: text(record.get("stream"))?,
+            table: text(record.get("table"))?,
+            source: text(record.get("source"))?,
+            engine,
+        })
+    }
 }
 
 /// The saved definitions of a data directory whose lock is held. A directory without any has no
@@ -158,6 +176,19 @@ pub(crate) struct StreamStore<'a>(pub &'a Path);
 impl StreamStore<'_> {
     fn file(&self) -> JsonlFile {
         JsonlFile::new(self.0.join("_system").join(STREAMS_FILENAME))
+    }
+
+    /// The Streams in the order they were created.
+    pub fn list(&self) -> Result<Vec<StreamDef>> {
+        let file = self.file();
+        file.records()?
+            .map(|record| {
+                StreamDef::from_record(&record?).ok_or_else(|| {
+                    let path = file.path().display();
+                    Error::corruption(format!("{path}: invalid Stream definition"))
+                })
+            })
+            .collect()
     }
 
     /// Save a definition durably.
@@ -181,6 +212,22 @@ mod tests {
 
     fn define(source: &str, pairs: &[(&str, &str)]) -> Result<StreamDef> {
         StreamDef::from_statement("s", "t", source, "kafka", &options(pairs))
+    }
+
+    #[test]
+    fn a_definition_is_read_back_as_it_was_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("_system")).unwrap();
+        let store = StreamStore(dir.path());
+        assert!(store.list().unwrap().is_empty());
+        let first = define("a.b-c_1", &[("brokers", "x:1,y:2"), ("group_id", "g")]).unwrap();
+        let second = StreamDef {
+            name: "other".into(),
+            ..define("events", &[("brokers", "x:1")]).unwrap()
+        };
+        store.add(&first).unwrap();
+        store.add(&second).unwrap();
+        assert_eq!(store.list().unwrap(), [first, second]);
     }
 
     #[test]
@@ -216,5 +263,23 @@ mod tests {
         }
         define(&"a".repeat(249), &[brokers]).unwrap();
         define(&"a".repeat(250), &[brokers]).unwrap_err();
+    }
+
+    #[test]
+    fn a_damaged_definition_is_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("_system")).unwrap();
+        for line in [
+            r#"{"stream":"s"}"#,
+            r#"{"stream":"s","table":"t","source":"a","engine":"x","options":{}}"#,
+        ] {
+            std::fs::write(
+                dir.path().join("_system/streams.jsonl"),
+                format!("{line}\n"),
+            )
+            .unwrap();
+            let error = StreamStore(dir.path()).list().unwrap_err();
+            assert_eq!(error.code, crate::error::Code::DataCorrupt);
+        }
     }
 }

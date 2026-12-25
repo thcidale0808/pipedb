@@ -219,6 +219,7 @@ fn the_error_codes_match_their_sqlstates() {
         Locked,
         TableExists,
         TableNotFound,
+        StreamExists,
         SchemaInvalid,
         ValueInvalid,
         DataCorrupt,
