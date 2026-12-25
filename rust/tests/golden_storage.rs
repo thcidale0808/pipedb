@@ -5,7 +5,7 @@ mod fixture;
 use fixture::storage::Area;
 use fixture::{assert_same, list, load};
 
-/// Run the recorded commands on a new directory, then compare the replies and the files.
+/// Run the recorded commands on a new directory, then compare the replies.
 fn check_commands(name: &str) {
     let recorded = load(name);
     let area = Area::new();
@@ -24,6 +24,6 @@ fn check_commands(name: &str) {
 }
 
 #[test]
-fn commands_answer_and_write_as_recorded() {
+fn commands_reply_as_recorded() {
     check_commands("storage_workload");
 }
