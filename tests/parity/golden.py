@@ -23,6 +23,7 @@ from pipedb.pg.messages import Bind, Describe, Execute, Flush, Parse, Query, Syn
 
 from .. import test_readme as readme
 from ..psql_queries import COMMANDS
+from . import test_compat as compat
 from . import test_server as protocol
 from . import test_sql as sql
 from . import test_storage as storage
@@ -668,6 +669,37 @@ def build_protocol_catalog_values(root):
     return {"catalog_values": record(root, protocol.catalog_values)}
 
 
+# --- Catalog queries --------------------------------------------------------
+
+
+COMPAT_SETUP = [
+    "CREATE TABLE events (ts BIGINT, score DOUBLE PRECISION) ORDER BY (ts)",
+    "CREATE TABLE users (email TEXT) ORDER BY (email)",
+    'CREATE TABLE "Events" (ts BIGINT) ORDER BY (ts)',
+    "INSERT INTO events (ts, score) VALUES (0, 0.0), (1, 0.5), (2, 1.0), (3, 1.5), (4, 2.0)",
+    "INSERT INTO users (email) VALUES ('u.x'), ('  x')",
+]
+
+
+def catalog_queries(first, end):
+    """The exchange of some of the queries that psql and DBeaver send."""
+
+    def exchange(connect, _):
+        client = connect(startup=compat.STARTUP)
+        for statement in COMPAT_SETUP:
+            client.query(statement)
+        for query, params in list(compat.compat_cases.queries())[first:end]:
+            for request in compat.requests(query, params):
+                client.send(*request)
+                client.until_ready()
+
+    return exchange
+
+
+def build_protocol_catalog_1(root):
+    return {"catalog_queries": record(root, catalog_queries(0, 22))}
+
+
 BUILDERS = {
     "sql": build_sql,
     "demo": build_demo,
@@ -688,6 +720,7 @@ BUILDERS = {
     "protocol_remaining": build_protocol_remaining,
     "protocol_values": build_protocol_values,
     "protocol_catalog_values": build_protocol_catalog_values,
+    "protocol_catalog_1": build_protocol_catalog_1,
 }
 
 
