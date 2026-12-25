@@ -23,7 +23,7 @@ impl Reads {
     fn hooks(&self) -> Hooks {
         let reads = self.clone();
         Hooks::new(move |step| {
-            reads.record(&step);
+            reads.record(step);
             Ok(())
         })
     }
@@ -240,7 +240,7 @@ fn closing_on_read(dir: &std::path::Path, reads: &Reads) -> Arc<Database> {
         if let (Step::ReadColumn(_), Some(db)) = (&step, closer.get().and_then(Weak::upgrade)) {
             db.close();
         }
-        reads.record(&step);
+        reads.record(step);
         Ok(())
     });
     let db = Arc::new(Database::open_with(dir, hooks).unwrap());
