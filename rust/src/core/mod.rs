@@ -1,4 +1,4 @@
-//! The storage core, mirroring `pipedb.core`.
+//! The storage core: Tables, Parts, the system logs and the lock on a data directory.
 
 pub mod create;
 mod csv;

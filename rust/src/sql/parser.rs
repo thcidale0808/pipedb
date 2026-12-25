@@ -1,6 +1,54 @@
-//! Recursive-descent SQL parser, mirroring `pipedb/sql/parser.py`, which has the grammar.
+//! Recursive-descent SQL parser.
 //!
-//! Common SQL outside the grammar is `SQL_UNSUPPORTED`; the rest is a syntax error.
+//! Statement grammar (one statement, optionally followed by `;`):
+//!
+//! ```text
+//! select     := "SELECT" ("*" | ident ("," ident)*) "FROM" table
+//!               ["WHERE" expr] ["ORDER" "BY" order ("," order)*]
+//!               ["LIMIT" (integer | param)]
+//!             | "SELECT" function ("," function)*
+//! order      := ident ["ASC" | "DESC"]
+//! explain    := "EXPLAIN" ["ANALYZE"] select        (a select from a table)
+//! create     := "CREATE" "TABLE" table "(" ident type ("," ident type)* ")"
+//!               "ORDER" "BY" "(" ident ("," ident)* ")"    (no schema but public)
+//! type       := "INT" | "INTEGER" | "BIGINT" | "FLOAT" | "REAL" | "DOUBLE" "PRECISION"
+//!             | "TEXT" | "VARCHAR" ["(" integer ")"] | "BOOLEAN"
+//! insert     := "INSERT" "INTO" table "(" ident ("," ident)* ")" "VALUES" row ("," row)*
+//! row        := "(" value ("," value)* ")"
+//! value      := literal | param | ("-" | "+") number
+//! table      := [ident "."] ident
+//! set        := "SET" ["SESSION" | "LOCAL"] name ("=" | "TO") setting ("," setting)*
+//!             | "SET" ["SESSION" | "LOCAL"] "TIME" "ZONE" setting
+//!             | "SET" ["SESSION" | "LOCAL"] "TRANSACTION" modes
+//!             | "SET" "SESSION" "CHARACTERISTICS" "AS" "TRANSACTION" modes
+//! setting    := ident | keyword | literal | ("-" | "+") number
+//! literal    := number | string | "TRUE" | "FALSE"
+//! name       := ident ("." ident)*
+//! show       := "SHOW" (name | "ALL" | "TRANSACTION" "ISOLATION" "LEVEL" | "TIME" "ZONE")
+//! begin      := "BEGIN" ["TRANSACTION" | "WORK"] [modes]
+//! end        := ("COMMIT" | "ROLLBACK") ["TRANSACTION" | "WORK"]
+//! deallocate := "DEALLOCATE" ["PREPARE"] (ident | "ALL")
+//! modes      := mode ([","] mode)*
+//! mode       := "ISOLATION" "LEVEL" level | "READ" ("ONLY" | "WRITE") | ["NOT"] "DEFERRABLE"
+//! level      := "SERIALIZABLE" | "REPEATABLE" "READ" | "READ" ("COMMITTED" | "UNCOMMITTED")
+//! ```
+//!
+//! Common SQL outside this grammar is `SQL_UNSUPPORTED`; the rest is a syntax error.
+//!
+//! Expression grammar, lowest precedence first:
+//!
+//! ```text
+//! expr       := and_expr ("OR" and_expr)*
+//! and_expr   := not_expr ("AND" not_expr)*
+//! not_expr   := "NOT" not_expr | comparison
+//! comparison := operand [("=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") operand]
+//! operand    := literal | column | function | param | ("-" | "+") number | "(" expr ")"
+//! function   := ["pg_catalog" "."] ("version" | "current_schema" | "current_database") "(" ")"
+//!             | "current_user" | "session_user" | "current_schema" | "current_catalog"
+//! ```
+//!
+//! Parameters are `?` or `$n`, not both in one statement. Parentheses and `NOT` nest at most
+//! [`MAX_DEPTH`] deep.
 
 use crate::error::{Code, Error, Result};
 use crate::sql::ast::{

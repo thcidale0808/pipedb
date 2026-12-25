@@ -1,4 +1,4 @@
-//! Serve a Database to Postgres clients over TCP. Mirrors `pipedb/pg/server.py`.
+//! Serve a Database to Postgres clients over TCP.
 //!
 //! Each connection runs in its own thread, and all of them share one Database, whose operation
 //! lock serialises writes. There are two query protocols:

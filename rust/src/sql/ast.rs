@@ -1,4 +1,4 @@
-//! AST nodes produced by the SQL parser, mirroring `pipedb/sql/ast.py`.
+//! AST nodes produced by the SQL parser.
 
 use std::cmp::Ordering;
 

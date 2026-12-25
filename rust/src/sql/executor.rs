@@ -1,5 +1,4 @@
-//! Run a Query Plan with the Volcano model: each Operator pulls rows from its child. Mirrors
-//! `pipedb/sql/executor.py`.
+//! Run a Query Plan with the Volcano model: each Operator pulls rows from its child.
 
 use std::cmp::Ordering;
 use std::path::PathBuf;

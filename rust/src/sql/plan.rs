@@ -1,5 +1,4 @@
-//! Query Plan nodes: the tree of Operators the planner builds and the executor runs. Mirrors
-//! `pipedb/sql/plan.py`.
+//! Query Plan nodes: the tree of Operators the planner builds and the executor runs.
 
 use crate::core::database::{PartEntry, TableDef};
 use crate::sql::ast::{BARE_FUNCTIONS, Expr, Literal, OrderItem};

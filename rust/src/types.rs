@@ -1,4 +1,4 @@
-//! Column types and validation. Mirrors `pipedb/core/types.py`.
+//! Column types and validation.
 
 use std::cmp::Ordering;
 use std::fmt;

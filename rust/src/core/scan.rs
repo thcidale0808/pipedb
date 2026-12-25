@@ -1,4 +1,5 @@
-//! Mirrors `pipedb/core/scan.py`.
+//! Reading a Table's rows in Sort Key order, by merging its Parts. A Part is read only when its
+//! first row is due.
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;

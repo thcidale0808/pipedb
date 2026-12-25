@@ -1,5 +1,4 @@
 //! Infer the types of a parsed statement's parameters, and replace them and functions by values.
-//! Mirrors `pipedb/sql/binding.py`.
 
 use std::collections::BTreeMap;
 
