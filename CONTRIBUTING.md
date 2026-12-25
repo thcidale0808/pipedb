@@ -11,7 +11,8 @@ feature. For a large change, open one before you write the code.
 
 ## Set up
 
-You need Rust 1.89 or later. pipedb runs on Linux and macOS.
+You need Rust 1.89 or later, and a C compiler and `make` to build librdkafka.
+pipedb runs on Linux and macOS.
 
 ```bash
 cargo build
@@ -26,6 +27,13 @@ cargo test --locked
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
+```
+
+With Docker, you can run the Stream tests against a Kafka broker, which
+`cargo test` skips:
+
+```bash
+tests/kafka_check.sh
 ```
 
 With Docker, you can also check what `psql` 18 prints against

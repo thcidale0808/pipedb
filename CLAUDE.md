@@ -15,6 +15,8 @@ Run `cargo test --locked` and `cargo clippy` before saying a change is done.
 
 `cargo test` also checks `README.md`'s SQL, reference lists and library program (`src/readme_tests.rs`, `tests/readme_library.rs`, with the program in `examples/library.rs`). With Docker, `tests/walkthrough_check.sh` runs the walkthrough's `psql` commands and compares their output; it needs a release build.
 
+With Docker, `tests/kafka_check.sh` runs the Stream tests in `tests/kafka_streams.rs` against a Kafka broker; `cargo test` skips them.
+
 With Docker, `tests/psql_check.sh` compares what `psql` 18 prints with `tests/fixtures/psql.txt`; it needs `cargo build --release`.
 
 `tests/fixtures/` records how pipedb behaves. After an intended change in behaviour, rewrite it with `PIPEDB_REWRITE_FIXTURES=1 cargo test` until no fixture changes, run the tests without the variable, and review the diff. A reply added or removed has to be edited by hand. The variable is refused when `CI` is set.

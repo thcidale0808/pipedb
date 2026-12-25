@@ -25,6 +25,7 @@ linux=(
   "Rust tests (ubuntu-latest)"
   "Rust minimum version"
   "psql 18 against the server"
+  "Streams against a Kafka broker"
   "Dependency advisories, licences and sources"
   "Workflow lint"
   "Linux passed"

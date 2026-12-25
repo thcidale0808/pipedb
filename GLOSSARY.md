@@ -56,6 +56,16 @@ _Avoid_: Live part, valid part, visible part
 The lifecycle state of an Operation: `pending` while in progress, then `committed` or `failed`. A Pending Operation found at startup counts as failed, and its records are not visible.
 _Avoid_: State, result
 
+### Streams
+
+**Stream**:
+A named, saved rule that inserts the records of an outside source into one Table as they arrive. Each batch of records is one Operation.
+_Avoid_: Pipeline, connector, subscription
+
+**Stream Engine**:
+The kind of source a Stream reads, such as `KAFKA`, with its own options.
+_Avoid_: Driver, provider
+
 ### Queries
 
 **Scan**:
