@@ -5,8 +5,8 @@ clients such as `psql` and DBeaver, or as a Rust [library](#library).
 
 ## Setup
 
-pipedb runs on Linux and macOS, and needs Rust 1.89 or later, with a C compiler
-and `make` to build its Kafka client. The crate is not
+pipedb runs on Linux and macOS, and needs Rust 1.89 or later. To build its Kafka
+client it also needs a C compiler, `make` and, on macOS, CMake. The crate is not
 published, so install the `pipedb` binary from a clone:
 
 ```bash

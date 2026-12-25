@@ -15,4 +15,4 @@ The definition keeps what every engine has (name, Table, source) apart from the 
 - Readers may see rows twice after a crash.
 - One bad record stops a Stream until someone moves its consumer group past it and restarts the Server.
 - Batches are cut by size or age, so a slow topic makes many small Parts until merging exists.
-- pipedb now builds librdkafka from source, which needs a C compiler and `make`.
+- pipedb now builds librdkafka from source, which needs a C compiler and `make`, and CMake on macOS: librdkafka's own `configure` cannot cross-compile between the two Apple targets.

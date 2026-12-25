@@ -11,8 +11,8 @@ feature. For a large change, open one before you write the code.
 
 ## Set up
 
-You need Rust 1.89 or later, and a C compiler and `make` to build librdkafka.
-pipedb runs on Linux and macOS.
+You need Rust 1.89 or later. To build librdkafka you also need a C compiler,
+`make` and, on macOS, CMake. pipedb runs on Linux and macOS.
 
 ```bash
 cargo build
