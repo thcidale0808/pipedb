@@ -1,34 +1,23 @@
 # pipedb
 
-Python package using a `src/` layout. Code lives in `src/pipedb/`, tests in `tests/`.
+Rust crate in `rust/`: the library and the `pipedb` binary. Code lives in `rust/src/`, tests in `rust/tests/`.
 
 ## Commands
 
 ```bash
-source .venv/bin/activate
-pip install -e ".[dev]"   # install with dev tools
-pytest                     # run tests
-ruff check .               # lint
-ruff format .              # format
-```
-
-Run `pytest` and `ruff check .` before saying a change is done.
-
-## Rust port
-
-`rust/` holds a Rust port of pipedb. The Python package is the reference, so a change to its behaviour needs the same change in Rust.
-
-```bash
-cargo build --manifest-path rust/Cargo.toml    # build before pytest: tests/parity/ runs this binary
-cargo test --manifest-path rust/Cargo.toml
+cargo build --manifest-path rust/Cargo.toml
+cargo test --locked --manifest-path rust/Cargo.toml
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path rust/Cargo.toml      # add --check to only check
 ```
 
-The parity tests are skipped when the binary is not built, and test a stale one as it is.
+Run `cargo test --locked` and `cargo clippy` before saying a change is done.
 
-`rust/tests/fixtures/` records what Python does, and `pytest` fails when it is out of date.
-After a change in behaviour, record it again with `python -m tests.parity.golden`.
+`cargo test` also checks `README.md`'s SQL, reference lists and library program (`rust/src/readme_tests.rs`, `rust/tests/readme_library.rs`, with the program in `rust/examples/library.rs`). With Docker, `rust/tests/walkthrough_check.sh` runs the walkthrough's `psql` commands and compares their output; it needs a release build.
+
+With Docker, `rust/tests/psql_check.sh` compares what `psql` 18 prints with `rust/tests/fixtures/psql.txt`; it needs `cargo build --release --manifest-path rust/Cargo.toml`.
+
+`rust/tests/fixtures/` records how pipedb behaves. After an intended change in behaviour, rewrite it with `PIPEDB_REWRITE_FIXTURES=1 cargo test --manifest-path rust/Cargo.toml` until no fixture changes, run the tests without the variable, and review the diff. A reply added or removed has to be edited by hand. The variable is refused when `CI` is set.
 
 ## Commit messages
 

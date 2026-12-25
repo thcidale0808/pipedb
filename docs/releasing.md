@@ -1,6 +1,6 @@
 # Releasing
 
-Releases cover the Rust crate in `rust/`. The Python package is not published.
+Releases cover the Rust crate in `rust/`.
 
 Once it is on, a release is a merge. Nothing is published unless [CI](ci.md)
 passed on that commit of `main`, with `macOS (arm64)` itself green; an Intel

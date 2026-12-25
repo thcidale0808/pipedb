@@ -11,13 +11,9 @@ feature. For a large change, open one before you write the code.
 
 ## Set up
 
-You need Rust 1.89 or later, and Python 3.11 or later. pipedb runs on Linux and
-macOS.
+You need Rust 1.89 or later. pipedb runs on Linux and macOS.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
 cargo build --manifest-path rust/Cargo.toml
 ```
 
@@ -26,17 +22,36 @@ cargo build --manifest-path rust/Cargo.toml
 Run these before you open a pull request:
 
 ```bash
-pytest
-ruff check .
-ruff format --check .
-cargo test --manifest-path rust/Cargo.toml
+cargo test --locked --manifest-path rust/Cargo.toml
 cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
 cargo fmt --manifest-path rust/Cargo.toml --check
 RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path rust/Cargo.toml --no-deps
 ```
 
-The Python package is the reference for the Rust crate in `rust/`, so a change
-to what one does needs the same change in the other.
+With Docker, you can also check what `psql` 18 prints against
+`rust/tests/fixtures/psql.txt`:
+
+```bash
+cargo build --release --manifest-path rust/Cargo.toml
+rust/tests/psql_check.sh
+rust/tests/walkthrough_check.sh  # the README's walkthrough
+```
+
+After an intended change to that output, save the new one with
+`PSQL_OUTPUT=rust/tests/fixtures/psql.txt rust/tests/psql_check.sh`.
+
+## Test fixtures
+
+`rust/tests/fixtures/` records how pipedb behaves. After an intended change of
+behaviour, rewrite it:
+
+```bash
+PIPEDB_REWRITE_FIXTURES=1 cargo test --manifest-path rust/Cargo.toml
+```
+
+Run that until no fixture changes, then run the tests without the variable and
+review the diff. A reply added or removed still fails, and has to be edited by
+hand. The tests refuse the variable when `CI` is set.
 
 ## Pull requests
 

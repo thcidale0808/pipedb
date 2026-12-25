@@ -14,30 +14,23 @@ reviews:
     ignore_usernames: ["dependabot[bot]"]
   path_filters:
     - "!**/Cargo.lock"
-    - "!tests/parity/*.json"
+    - "!rust/tests/fixtures/**"
+    - "!rust/tests/compat_cases.json"
   path_instructions:
-    - path: "src/pipedb/**"
+    - path: "rust/src/**"
       instructions: >-
-        The Python package is the reference implementation. A change in behaviour
-        here needs the same change in rust/; point it out if it is missing.
-    - path: "rust/**"
-      instructions: >-
-        This is a port of src/pipedb/. It must read and write the same data
-        directory and answer clients as the Python version does. Flag changes in
-        behaviour that have no matching Python change or parity test. Check
+        Data directories and the replies clients get must stay compatible. Check
         durability (fsync order, crash recovery) and locking closely.
-    - path: "tests/**"
+    - path: "rust/tests/**"
       instructions: >-
-        Flag tests that can pass without exercising what they name, such as a
-        parity test that is skipped or compares two identical failures.
+        Flag tests that can pass without exercising what they name, and changed
+        fixtures that no change in behaviour explains.
     - path: ".github/**"
       instructions: >-
         Actions must be pinned to commit SHAs, permissions kept minimal, and no
         secrets exposed to pull requests from forks.
   tools:
     clippy:
-      enabled: true
-    ruff:
       enabled: true
     actionlint:
       enabled: true
