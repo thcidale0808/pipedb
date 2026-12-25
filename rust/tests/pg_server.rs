@@ -1227,6 +1227,47 @@ fn the_error_for_an_oversized_query_survives_the_rest_of_the_query() {
     client.assert_fatal("08P01");
 }
 
+/// Close with a reset rather than the usual end of stream.
+#[cfg(unix)]
+fn reset(socket: TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: the descriptor is open, and the option is a `linger` of the size given.
+    let result = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            std::ptr::from_ref(&linger).cast(),
+            std::mem::size_of_val(&linger) as libc::socklen_t,
+        )
+    };
+    assert_eq!(result, 0);
+    drop(socket);
+}
+
+#[cfg(unix)]
+#[test]
+fn clients_that_reset_the_connection_at_once_are_ignored() {
+    let server = server();
+    for _ in 0..50 {
+        reset(TcpStream::connect(("127.0.0.1", server.port)).unwrap());
+    }
+
+    assert_eq!(server.client().query("COMMIT"), [complete("COMMIT")]);
+    // A reset connection is at most a disconnect, which only the debug log has.
+    let others: Vec<_> = server
+        .logged()
+        .into_iter()
+        .filter(|line| !line.contains(") disconnected: "))
+        .collect();
+    assert_eq!(others, ["Query: COMMIT"]);
+}
+
 #[test]
 fn terminate_and_disconnects_leave_the_server_running() {
     let server = server();
