@@ -1,23 +1,23 @@
 # pipedb
 
-Rust crate in `rust/`: the library and the `pipedb` binary. Code lives in `rust/src/`, tests in `rust/tests/`.
+A Rust crate: the library and the `pipedb` binary. Code lives in `src/`, tests in `tests/`.
 
 ## Commands
 
 ```bash
-cargo build --manifest-path rust/Cargo.toml
-cargo test --locked --manifest-path rust/Cargo.toml
-cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
-cargo fmt --manifest-path rust/Cargo.toml      # add --check to only check
+cargo build
+cargo test --locked
+cargo clippy --all-targets -- -D warnings
+cargo fmt      # add --check to only check
 ```
 
 Run `cargo test --locked` and `cargo clippy` before saying a change is done.
 
-`cargo test` also checks `README.md`'s SQL, reference lists and library program (`rust/src/readme_tests.rs`, `rust/tests/readme_library.rs`, with the program in `rust/examples/library.rs`). With Docker, `rust/tests/walkthrough_check.sh` runs the walkthrough's `psql` commands and compares their output; it needs a release build.
+`cargo test` also checks `README.md`'s SQL, reference lists and library program (`src/readme_tests.rs`, `tests/readme_library.rs`, with the program in `examples/library.rs`). With Docker, `tests/walkthrough_check.sh` runs the walkthrough's `psql` commands and compares their output; it needs a release build.
 
-With Docker, `rust/tests/psql_check.sh` compares what `psql` 18 prints with `rust/tests/fixtures/psql.txt`; it needs `cargo build --release --manifest-path rust/Cargo.toml`.
+With Docker, `tests/psql_check.sh` compares what `psql` 18 prints with `tests/fixtures/psql.txt`; it needs `cargo build --release`.
 
-`rust/tests/fixtures/` records how pipedb behaves. After an intended change in behaviour, rewrite it with `PIPEDB_REWRITE_FIXTURES=1 cargo test --manifest-path rust/Cargo.toml` until no fixture changes, run the tests without the variable, and review the diff. A reply added or removed has to be edited by hand. The variable is refused when `CI` is set.
+`tests/fixtures/` records how pipedb behaves. After an intended change in behaviour, rewrite it with `PIPEDB_REWRITE_FIXTURES=1 cargo test` until no fixture changes, run the tests without the variable, and review the diff. A reply added or removed has to be edited by hand. The variable is refused when `CI` is set.
 
 ## Commit messages
 

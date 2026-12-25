@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Run psql 18 (from the postgres:18 Docker image) against the Server, and fail if what it
-# prints differs from rust/tests/fixtures/psql.txt. Needs Docker Desktop (or Docker Engine on
-# Linux) and a built target/release/pipedb. Usage: rust/tests/psql_check.sh
+# prints differs from tests/fixtures/psql.txt. Needs Docker Desktop (or Docker Engine on
+# Linux) and a built target/release/pipedb. Usage: tests/psql_check.sh
 # After an intended change, save the new output with
-# PSQL_OUTPUT=rust/tests/fixtures/psql.txt rust/tests/psql_check.sh
+# PSQL_OUTPUT=tests/fixtures/psql.txt tests/psql_check.sh
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)

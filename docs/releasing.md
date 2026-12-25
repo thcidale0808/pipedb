@@ -1,6 +1,6 @@
 # Releasing
 
-Releases cover the Rust crate in `rust/`.
+Releases cover the `pipedb` crate.
 
 Once it is on, a release is a merge. Nothing is published unless [CI](ci.md)
 passed on that commit of `main`, with `macOS (arm64)` itself green; an Intel
@@ -8,9 +8,11 @@ fallback pass is not enough. If it did not, re-run CI there and then the
 release.
 
 1. On each push to `main`, [release-plz](https://release-plz.dev) opens or
-   updates a pull request with the next version and `rust/CHANGELOG.md`. Both
+   updates a pull request with the next version and `CHANGELOG.md`. Both
    come from the [Conventional Commits](https://www.conventionalcommits.org/)
-   that touch `rust/`, and `cargo-semver-checks` checks the library's API.
+   that change the crate's files, and `cargo-semver-checks` checks the
+   library's API. Fold the hand-written `Unreleased` lines into the new
+   version there before merging.
 2. **Squash merge** that pull request, never with a merge commit. This publishes
    the crate to crates.io, tags `v<version>` and creates the GitHub release.
 3. The same run builds binaries for Linux and macOS, on x86_64 and arm64,
@@ -44,19 +46,19 @@ Without `--ref` the run is on `main`, and the build provenance would name the
 wrong commit, so it stops unless `main` is still at the tag.
 
 1. **Licence and metadata.** The repository needs its `LICENSE` files, and
-   `rust/Cargo.toml` needs `license`, `description` and `repository`.
+   `Cargo.toml` needs `license`, `description` and `repository`.
    crates.io rejects a crate without the first two, and nothing should be
    published before there is a licence.
-2. In `rust/Cargo.toml`, remove `publish = false`. In `rust/deny.toml`, remove
+2. In `Cargo.toml`, remove `publish = false`. In `deny.toml`, remove
    `private = { ignore = true }`, and allow the licence if it is not listed.
 3. Publish the first version by hand, because crates.io only accepts trusted
    publishing for a crate that already exists:
 
-   1. Write its changelog, and commit `rust/CHANGELOG.md` to `main` with the
+   1. Write its changelog, and commit `CHANGELOG.md` to `main` with the
       changes from step 2:
 
       ```bash
-      release-plz update --manifest-path rust/Cargo.toml --config rust/release-plz.toml
+      release-plz update --config release-plz.toml
       ```
 
    2. From that commit on `main`, check CI, then publish, tag and create the
@@ -64,7 +66,7 @@ wrong commit, so it stops unless `main` is still at the tag.
 
       ```bash
       .github/scripts/require_ci.sh "$(git rev-parse HEAD)"
-      cargo publish --manifest-path rust/Cargo.toml
+      cargo publish
       git tag v0.1.0
       git push origin v0.1.0
       gh release create v0.1.0 --verify-tag --title v0.1.0 --generate-notes

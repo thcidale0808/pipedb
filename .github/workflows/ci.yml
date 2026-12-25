@@ -21,17 +21,12 @@ jobs:
     name: Rust format, lint and docs
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo doc --locked --no-deps
@@ -46,26 +41,18 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
       - run: cargo test --locked
 
   rust-msrv:
     name: Rust minimum version
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -76,8 +63,6 @@ jobs:
           rustup toolchain install "${msrv:?}" --profile minimal
           echo "RUSTUP_TOOLCHAIN=$msrv" >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
       - run: cargo check --locked --all-targets
 
   psql:
@@ -90,11 +75,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: rust
-      - run: cargo build --locked --release --manifest-path rust/Cargo.toml
-      - run: rust/tests/psql_check.sh
-      - run: rust/tests/walkthrough_check.sh
+      - run: cargo build --locked --release
+      - run: tests/psql_check.sh
+      - run: tests/walkthrough_check.sh
 
   dependencies:
     name: Dependency advisories, licences and sources
@@ -105,8 +88,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          manifest-path: rust/Cargo.toml
 
   workflows:
     name: Workflow lint

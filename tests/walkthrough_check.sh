@@ -2,7 +2,7 @@
 # Run the psql commands of the README's walkthrough, in order, on a new data directory, and
 # fail if one prints something other than what the README shows below it. Uses psql 18 from the
 # postgres:18 Docker image, so it needs Docker Desktop (or Docker Engine on Linux), and a built
-# target/release/pipedb. Usage: rust/tests/walkthrough_check.sh
+# target/release/pipedb. Usage: tests/walkthrough_check.sh
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -57,7 +57,7 @@ awk -v work="$work" '
         next
     }
     inside { block = block $0 "\n" }
-' "$root/../README.md"
+' "$root/README.md"
 
 # Times differ from run to run, and the width of the plan's header with them.
 normalise() {
