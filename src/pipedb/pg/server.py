@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import math
+import signal
 import socket
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -28,7 +29,7 @@ from itertools import islice
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from struct import Struct
 from struct import error as StructError
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread, main_thread
 from time import monotonic
 
 from pipedb.core.interface import Database
@@ -195,7 +196,29 @@ class Server(ThreadingTCPServer):
         self._connections_lock = Lock()
         self._open: dict[socket.socket, Thread] = {}  # every open connection
         self._admitted: set[socket.socket] = set()  # those past the connection limit check
+        self._interrupted = False
         super().__init__((HOST, port), _Connection)
+
+    def stop_on_sigint(self) -> None:
+        """Make Ctrl-C end ``serve_forever`` with ``KeyboardInterrupt``.
+
+        Python's own handler raises wherever the main thread is, and the exception is lost if that
+        is a callback, such as the one that forgets the thread of a finished connection. Does
+        nothing off the main thread, which cannot set handlers, or if ``SIGINT`` is not Python's.
+        """
+        if current_thread() is not main_thread():
+            return
+        if signal.getsignal(signal.SIGINT) is signal.default_int_handler:  # not if it is ignored
+            signal.signal(signal.SIGINT, self._interrupt)
+
+    def _interrupt(self, *_) -> None:
+        signal.signal(signal.SIGINT, signal.default_int_handler)  # a second Ctrl-C does not wait
+        self._interrupted = True
+
+    def service_actions(self) -> None:
+        """Raise for a Ctrl-C. ``serve_forever`` calls this at least twice a second."""
+        if self._interrupted:
+            raise KeyboardInterrupt
 
     def admit(self, request: socket.socket) -> bool:
         """Count the connection towards the limit, or return False if the limit is reached."""

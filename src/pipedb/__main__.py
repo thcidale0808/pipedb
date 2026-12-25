@@ -44,6 +44,7 @@ def serve(data_dir: Path, port: int) -> None:
     """Serve the Database in ``data_dir`` until interrupted."""
     try:
         with pipedb.open(data_dir) as db, Server(db, port) as server:
+            server.stop_on_sigint()
             host, port = server.server_address
             print(f"Serving {data_dir} on {host}:{port} (Ctrl-C stops)", flush=True)
             server.serve_forever()
