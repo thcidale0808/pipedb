@@ -7,3 +7,5 @@ Each insert Operation (a statement insert, or one Chunk of a file load) writes i
 - Many small statement inserts produce many small Parts until merging exists, so callers should batch rows per call.
 - Disk usage only grows until a deliberate cleanup mechanism is designed.
 - Changing the Part layout later means every existing Part needs migrating.
+
+[ADR 0004](0004-merges-replace-parts-with-one-record.md) adds the merge process, which does delete the Parts it replaces.

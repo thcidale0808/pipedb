@@ -375,3 +375,7 @@ fn done(tag: &str) -> QueryResult {
 #[cfg(test)]
 #[path = "engine_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "merge_workload_tests.rs"]
+mod merge_workload;

@@ -129,6 +129,32 @@ impl PartFiles {
     }
 }
 
+/// Fail if the Operation of one of `inputs` has not committed. Its Part is Active only because
+/// marking it failed did not work either, until the next start deactivates it, and merging it
+/// would keep its rows for good.
+pub(crate) fn check_committed(system: &mut SystemTables, inputs: &[PartEntry]) -> Result<()> {
+    for input in inputs {
+        let part = system.parts.records()?.get(&input.part_id);
+        // A merged Part is committed by the record that published it.
+        if part.is_some_and(|part| part.contains_key("replaces")) {
+            continue;
+        }
+        let op_id = part
+            .and_then(|part| part.get("op_id"))
+            .map(ToString::to_string);
+        let operation = match op_id {
+            Some(op_id) => system.log.records()?.get(&op_id),
+            None => None,
+        };
+        if operation.and_then(|operation| operation.get("status")) != Some(&json!("committed")) {
+            let part_id = &input.part_id;
+            let message = format!("Part {part_id} is of an Operation that has not committed");
+            return Err(Error::validation(message));
+        }
+    }
+    Ok(())
+}
+
 /// A started merge, whose Part is registered and not yet published.
 pub(crate) struct MergeOperation {
     op_id: u64,

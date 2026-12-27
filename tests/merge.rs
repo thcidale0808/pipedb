@@ -489,6 +489,44 @@ fn a_publication_that_cannot_be_appended_fails_the_merge() {
 }
 
 #[test]
+fn a_part_left_active_by_a_failed_insert_is_not_merged() {
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Faults::default();
+    let db = faults.open(dir.path());
+    three_parts(&db);
+    let before = rows(&db, "events");
+    // The insert can mark itself neither committed nor failed.
+    let committing = Arc::new(AtomicBool::new(false));
+    faults.fail(move |step| match step {
+        Step::Committing(_) => {
+            committing.store(true, Ordering::SeqCst);
+            true
+        }
+        Step::Append(path) => path.ends_with("log.jsonl") && committing.load(Ordering::SeqCst),
+        _ => false,
+    });
+    db.insert_from_statement(
+        "events",
+        &strings(&["id", "name"]),
+        &[vec![int(4), text("failed")]],
+    )
+    .unwrap_err();
+    faults.disarm();
+    assert_eq!(parts(&db).len(), 4);
+
+    let error = db
+        .merge("events", |parts| Some(0..parts.len()))
+        .unwrap_err();
+
+    assert!(error.message.ends_with("has not committed"), "{error}");
+    assert_eq!(merge_statuses(dir.path()), Vec::<String>::new());
+    drop(db);
+    let db = open(dir.path());
+    assert!(merge_all(&db).is_some());
+    assert_eq!(rows(&db, "events"), before);
+}
+
+#[test]
 fn an_unreadable_input_fails_before_anything_is_logged() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());

@@ -11,7 +11,7 @@ use crate::core::create::TableCreation;
 use crate::core::hooks::Hooks;
 use crate::core::insert::Insertion;
 use crate::core::lock::DirLock;
-use crate::core::merge::{MergeOperation, PartFiles, PartMerge, PartPin};
+use crate::core::merge::{self, MergeOperation, PartFiles, PartMerge, PartPin};
 use crate::core::python::{PyPath, PyRepr};
 use crate::core::scan::SnapshotScan;
 use crate::core::stream::{StreamDef, StreamEngine, StreamStore};
@@ -330,10 +330,12 @@ impl Database {
             let records = system.active_parts(table)?;
             let parts = records.iter().map(PartEntry::from_record);
             let parts = parts.collect::<Result<Vec<_>>>()?;
-            match choose(&parts).and_then(|run| parts.get(run)) {
-                Some(inputs) if inputs.len() > 1 => (definition, inputs.to_vec()),
+            let inputs = match choose(&parts).and_then(|run| parts.get(run)) {
+                Some(inputs) if inputs.len() > 1 => inputs.to_vec(),
                 _ => return Ok(None),
-            }
+            };
+            merge::check_committed(system, &inputs)?;
+            (definition, inputs)
         };
 
         let merge = PartMerge {
