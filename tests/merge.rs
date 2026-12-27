@@ -8,11 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use common::*;
 use pipedb::core::database::{Database, PartEntry};
 use pipedb::core::hooks::{Hooks, Step};
-use pipedb::error::Code;
+use pipedb::core::merge::MergePolicy;
+use pipedb::error::{Code, Error};
+use pipedb::merge::MergeRunner;
+use pipedb::pg::server::Log;
 use pipedb::types::Row;
 use serde_json::{Value as Json, json};
 
@@ -499,4 +503,186 @@ fn an_unreadable_input_fails_before_anything_is_logged() {
 
     assert_eq!(error.code, Code::DataCorrupt);
     assert_eq!(system_files(dir.path()), system);
+}
+
+const PAUSE: Duration = Duration::from_millis(5);
+
+/// A policy that merges any two similar Parts.
+fn eager() -> MergePolicy {
+    MergePolicy {
+        min_parts: 2,
+        ..MergePolicy::default()
+    }
+}
+
+/// A started runner, and the warnings it logs.
+fn runner(db: &Arc<Database>, policy: MergePolicy) -> (MergeRunner, Arc<Mutex<Vec<String>>>) {
+    let warnings: Arc<Mutex<Vec<String>>> = Arc::default();
+    let sink = warnings.clone();
+    let log = Log::new(false, move |line| {
+        sink.lock().unwrap().push(line.to_owned())
+    });
+    let runner = MergeRunner::start_with(db.clone(), log, policy, PAUSE).unwrap();
+    (runner, warnings)
+}
+
+fn eventually(what: &str, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !condition() {
+        assert!(Instant::now() < deadline, "never {what}");
+        thread::sleep(PAUSE);
+    }
+}
+
+fn part_count(db: &Database, table: &str) -> usize {
+    db.with_catalog(|catalog| catalog.active_parts(table))
+        .unwrap()
+        .len()
+}
+
+#[test]
+fn the_runner_merges_every_table_while_inserts_run() {
+    const BATCHES: i64 = 64;
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(open(dir.path()));
+    events(&db);
+    create(&db, "other", &COLUMNS, &["id"]);
+    let (merges, warnings) = runner(&db, MergePolicy::default());
+    thread::scope(|scope| {
+        for table in ["events", "other"] {
+            let db = &db;
+            scope.spawn(move || {
+                for batch in 0..BATCHES {
+                    let row = vec![int(BATCHES - batch), text("x")];
+                    insert(db, table, &["id", "name"], &[row]);
+                }
+            });
+        }
+    });
+
+    // 64 one-row Parts merge until no four of them are alike.
+    let few = |table| part_count(&db, table) <= 10;
+    eventually("merged", || few("events") && few("other"));
+    merges.shutdown();
+
+    for table in ["events", "other"] {
+        let ids: Vec<Row> = (1..=BATCHES).map(|id| vec![int(id), text("x")]).collect();
+        assert_eq!(rows(&db, table), ids, "{table}");
+    }
+    assert_eq!(*warnings.lock().unwrap(), Vec::<String>::new());
+    assert!(merge_statuses(dir.path()).iter().all(|s| s == "committed"));
+}
+
+#[test]
+fn one_merge_runs_at_a_time_across_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reached, at_hook) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let resumed = Mutex::new(resumed);
+    let armed = Arc::new(AtomicBool::new(false));
+    let flag = armed.clone();
+    let hooks = Hooks::new(move |step| {
+        if matches!(step, Step::PartWritten(_)) && flag.load(Ordering::SeqCst) {
+            reached.send(()).unwrap();
+            resumed.lock().unwrap().recv().unwrap();
+        }
+        Ok(())
+    });
+    let db = Database::open_with(dir.path(), hooks).unwrap();
+    for table in ["events", "other"] {
+        create(&db, table, &COLUMNS, &["id"]);
+        for id in 0..2 {
+            insert(&db, table, &["id", "name"], &[vec![int(id), text("x")]]);
+        }
+    }
+    armed.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let db = &db;
+        let merge_table = |table| move || db.merge(table, |_| Some(0..2)).unwrap().unwrap();
+        let first = scope.spawn(merge_table("events"));
+        at_hook.recv().unwrap();
+        let second = scope.spawn(merge_table("other"));
+        let early = at_hook.recv_timeout(Duration::from_millis(100));
+        assert!(early.is_err(), "two merges wrote at once");
+        resume.send(()).unwrap();
+        at_hook.recv().unwrap();
+        resume.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+    });
+}
+
+#[test]
+fn a_failed_merge_is_tried_again_without_holding_back_other_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let failing = Arc::new(AtomicBool::new(true));
+    let flag = failing.clone();
+    let hooks = Hooks::new(move |step| match step {
+        Step::PartWritten(path)
+            if flag.load(Ordering::SeqCst)
+                && path.to_string_lossy().contains("tables/events/")
+                && thread::current().name() == Some("merge") =>
+        {
+            Err(Error::internal("disk full"))
+        }
+        _ => Ok(()),
+    });
+    let db = Arc::new(Database::open_with(dir.path(), hooks).unwrap());
+    for table in ["events", "other"] {
+        create(&db, table, &COLUMNS, &["id"]);
+        for id in 0..2 {
+            insert(&db, table, &["id", "name"], &[vec![int(id), text("x")]]);
+        }
+    }
+    let before = rows(&db, "events");
+
+    let (_merges, warnings) = runner(&db, eager());
+    eventually("merged the other Table", || part_count(&db, "other") == 1);
+    eventually("retried", || warnings.lock().unwrap().len() >= 3);
+    assert_eq!(part_count(&db, "events"), 2);
+    assert_eq!(rows(&db, "events"), before);
+    let first = warnings.lock().unwrap()[0].clone();
+    assert_eq!(
+        first,
+        "Could not merge Parts of Table 'events', trying again in 0.005 s: disk full"
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    eventually("merged", || part_count(&db, "events") == 1);
+    assert_eq!(rows(&db, "events"), before);
+    assert_eq!(db.with_system(|s| s.pending_ops()).unwrap().len(), 0);
+}
+
+#[test]
+fn shutting_down_finishes_the_running_merge_and_starts_no_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reached, at_hook) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let resumed = Mutex::new(resumed);
+    let (hooks, armed) = once(
+        |step| matches!(step, Step::PartWritten(_)),
+        move || {
+            reached.send(()).unwrap();
+            resumed.lock().unwrap().recv().unwrap();
+        },
+    );
+    let db = Arc::new(Database::open_with(dir.path(), hooks).unwrap());
+    events(&db);
+    add(&db, &[(1, "a")]);
+    add(&db, &[(2, "a")]);
+    armed.store(true, Ordering::SeqCst);
+    let (merges, _) = runner(&db, eager());
+    at_hook.recv().unwrap();
+    thread::scope(|scope| {
+        let stopping = scope.spawn(|| merges.shutdown());
+        thread::sleep(Duration::from_millis(50));
+        assert!(!stopping.is_finished());
+        resume.send(()).unwrap();
+    });
+    assert_eq!(merge_statuses(dir.path()), ["committed"]);
+
+    add(&db, &[(3, "a")]);
+    add(&db, &[(4, "a")]);
+    thread::sleep(PAUSE * 10);
+    assert_eq!(part_count(&db, "events"), 3);
 }
