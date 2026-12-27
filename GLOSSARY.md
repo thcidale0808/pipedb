@@ -37,7 +37,7 @@ _Avoid_: Key, primary key, index
 ### Operations
 
 **Operation**:
-A single change recorded as one entry in the Operation Log: creating a table, or inserting records (which produces exactly one Part).
+A single change recorded as one entry in the Operation Log: creating a table, inserting records (which produces exactly one Part), or a Merge.
 _Avoid_: Transaction, job
 
 **Chunk**:
@@ -45,12 +45,16 @@ A fixed-size batch of records read from a file during a file insert; each Chunk 
 _Avoid_: Batch, page, block
 
 **Part**:
-An immutable, column-oriented unit on disk holding the records written by exactly one Operation, sorted by the table's Sort Key. A table's visible records are the union of its Active Parts. Parts are never deleted.
+An immutable, column-oriented unit on disk holding the records written by exactly one Operation, sorted by the table's Sort Key. A table's visible records are the union of its Active Parts. A Part is deleted only after a Merge has replaced it, or if a Merge wrote it and did not finish.
 _Avoid_: Segment, SSTable, file, run
 
 **Active Part**:
-A Part whose records are visible. A Part becomes inactive (but stays on disk) when its Operation fails.
+A Part whose records are visible. A Part becomes inactive when its Operation fails, or when a Merge replaces it.
 _Avoid_: Live part, valid part, visible part
+
+**Merge**:
+An Operation that replaces several Active Parts of one table with one Part holding the same records, sorted. Queries see either the old Parts or the new one.
+_Avoid_: Compaction, optimize
 
 **Status**:
 The lifecycle state of an Operation: `pending` while in progress, then `committed` or `failed`. A Pending Operation found at startup counts as failed, and its records are not visible.
