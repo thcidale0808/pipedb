@@ -1,0 +1,441 @@
+//! Replacing Parts with a merged one: what scans see, what survives a crash and when the
+//! replaced files go.
+
+mod common;
+
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::thread;
+
+use common::*;
+use pipedb::core::database::{Database, PartEntry};
+use pipedb::core::hooks::{Hooks, Step};
+use pipedb::error::Code;
+use pipedb::types::Row;
+use serde_json::{Value as Json, json};
+
+const COLUMNS: [(&str, &str); 2] = [("id", "int"), ("name", "str")];
+
+fn events(db: &Database) {
+    create(db, "events", &COLUMNS, &["id"]);
+}
+
+fn add(db: &Database, batch: &[(i64, &str)]) -> u64 {
+    let batch: Vec<Row> = batch
+        .iter()
+        .map(|&(id, name)| vec![int(id), text(name)])
+        .collect();
+    insert(db, "events", &["id", "name"], &batch)
+}
+
+/// Three Parts whose keys overlap and repeat, with a row that occurs twice.
+fn three_parts(db: &Database) {
+    events(db);
+    add(db, &[(2, "a"), (1, "a"), (2, "a")]);
+    add(db, &[(2, "b"), (3, "b")]);
+    add(db, &[(1, "c"), (2, "a")]);
+}
+
+fn parts(db: &Database) -> Vec<PartEntry> {
+    db.with_catalog(|catalog| catalog.active_parts("events"))
+        .unwrap()
+}
+
+fn part_dir(data_dir: &Path, part: &PartEntry) -> PathBuf {
+    data_dir.join(&part.path)
+}
+
+fn merge(db: &Database, run: Range<usize>) -> u64 {
+    db.merge("events", |_| Some(run)).unwrap().unwrap()
+}
+
+fn merge_all(db: &Database) -> Option<u64> {
+    db.merge("events", |parts| Some(0..parts.len())).unwrap()
+}
+
+/// The Operation Log's status of each merge.
+fn merge_statuses(data_dir: &Path) -> Vec<String> {
+    let log = records(data_dir, "log.jsonl");
+    let merges = log.iter().filter(|record| record["operation"] == "merge");
+    merges
+        .map(|merge| {
+            let updates = log
+                .iter()
+                .filter(|record| record["op_id"] == merge["op_id"]);
+            let status = updates
+                .filter_map(|record| record["status"].as_str())
+                .next_back();
+            status.unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// The directories below the Table's `parts`, which must be those of its Active Parts.
+fn assert_only_active_files(db: &Database, data_dir: &Path) {
+    let directory = data_dir.join("tables/events/parts");
+    let mut found: Vec<PathBuf> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    found.sort();
+    let mut active: Vec<PathBuf> = parts(db).iter().map(|p| part_dir(data_dir, p)).collect();
+    active.sort();
+    assert_eq!(found, active);
+}
+
+#[test]
+fn a_merge_keeps_every_row_in_the_same_order() {
+    for run in [0..3, 0..2, 1..3] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = open(dir.path());
+        three_parts(&db);
+        let before = rows(&db, "events");
+        assert_eq!(before.len(), 7);
+        let inputs = parts(&db)[run.clone()].to_vec();
+
+        let op_id = merge(&db, run.clone());
+
+        assert_eq!(rows(&db, "events"), before, "{run:?}");
+        assert_eq!(parts(&db).len(), 3 - run.len() + 1);
+        let merged_rows = parts(&db)[run.start].row_count;
+        let count: u64 = inputs.iter().map(|part| part.row_count).sum();
+        assert_eq!(merged_rows, count);
+        assert_eq!(merge_statuses(dir.path()), ["committed"]);
+        let folded = db
+            .with_system(|system| system.parts_for_op(op_id))
+            .unwrap()
+            .remove(0);
+        let ids: Vec<&str> = inputs.iter().map(|part| part.part_id.as_str()).collect();
+        assert_eq!(folded["replaces"], json!(ids));
+        assert_eq!(folded["active"], Json::Bool(true));
+        // The pins that the Snapshot above held are gone with it.
+        drop(inputs);
+        assert_eq!(merge_all(&db).is_some(), run.len() < 3);
+        assert_only_active_files(&db, dir.path());
+
+        drop(db);
+        let db = open(dir.path());
+        assert_eq!(rows(&db, "events"), before, "{run:?} reopened");
+    }
+}
+
+#[test]
+fn nothing_is_merged_unless_two_parts_are_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    events(&db);
+    assert_eq!(merge_all(&db), None);
+    add(&db, &[(1, "a")]);
+    assert_eq!(merge_all(&db), None);
+    add(&db, &[(2, "a")]);
+    let system = system_files(dir.path());
+    assert_eq!(db.merge("events", |_| None).unwrap(), None);
+    assert_eq!(db.merge("events", |_| Some(1..2)).unwrap(), None);
+    assert_eq!(db.merge("events", |_| Some(0..3)).unwrap(), None);
+    assert_eq!(system_files(dir.path()), system);
+    let error = db.merge("unknown", |_| None).unwrap_err();
+    assert_eq!(error.code, Code::TableNotFound);
+}
+
+#[test]
+fn a_scan_started_before_a_merge_keeps_its_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    three_parts(&db);
+    let before = rows(&db, "events");
+    let replaced: Vec<PathBuf> = parts(&db).iter().map(|p| part_dir(dir.path(), p)).collect();
+
+    // One scan has read nothing, the other only the Parts that its first row needed.
+    let untouched = db.scan("events", None).unwrap();
+    let mut started = db.scan("events", None).unwrap();
+    let first = started.next().unwrap().unwrap();
+
+    merge(&db, 0..3);
+    add(&db, &[(0, "later")]);
+
+    assert!(replaced.iter().all(|directory| directory.is_dir()));
+    let rest: Vec<Row> = started.map(Result::unwrap).collect();
+    assert_eq!([vec![first], rest].concat(), before);
+    let all: Vec<Row> = untouched.map(Result::unwrap).collect();
+    assert_eq!(all, before);
+
+    // Nothing holds them now, so the next merge deletes them.
+    assert!(merge_all(&db).is_some());
+    assert!(replaced.iter().all(|directory| !directory.exists()));
+    assert_only_active_files(&db, dir.path());
+}
+
+/// Runs `action` the first time the hooks reach a matching step.
+fn once(
+    matches: impl Fn(&Step<'_>) -> bool + Send + Sync + 'static,
+    action: impl Fn() + Send + Sync + 'static,
+) -> (Hooks, Arc<AtomicBool>) {
+    let armed = Arc::new(AtomicBool::new(false));
+    let flag = armed.clone();
+    let hooks = Hooks::new(move |step| {
+        if matches(step) && flag.swap(false, Ordering::SeqCst) {
+            action();
+        }
+        Ok(())
+    });
+    (hooks, armed)
+}
+
+#[test]
+fn inserts_and_queries_go_on_while_a_merge_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let database: Arc<OnceLock<Weak<Database>>> = Arc::default();
+    let handle = database.clone();
+    let (hooks, armed) = once(
+        |step| matches!(step, Step::PartWritten(_)),
+        move || {
+            // The merge holds no operation lock here, or these would never return.
+            let db = handle.get().unwrap().upgrade().unwrap();
+            let before = rows(&db, "events").len();
+            add(&db, &[(2, "during"), (0, "during")]);
+            assert_eq!(rows(&db, "events").len(), before + 2);
+        },
+    );
+    let db = Arc::new(Database::open_with(dir.path(), hooks).unwrap());
+    database.set(Arc::downgrade(&db)).unwrap();
+    three_parts(&db);
+    let mut expected = rows(&db, "events");
+    armed.store(true, Ordering::SeqCst);
+
+    merge(&db, 0..3);
+
+    assert!(!armed.load(Ordering::SeqCst), "the hook did not run");
+    // Its keys tie with older rows, which stay first.
+    expected.insert(0, vec![int(0), text("during")]);
+    let last_two = expected.iter().rposition(|row| row[0] == int(2)).unwrap();
+    expected.insert(last_two + 1, vec![int(2), text("during")]);
+    assert_eq!(rows(&db, "events"), expected);
+    assert_eq!(parts(&db).len(), 2);
+}
+
+#[test]
+fn every_scan_sees_each_batch_once_while_inserts_and_merges_run() {
+    const BATCHES: i64 = 40;
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    events(&db);
+    let done = AtomicBool::new(false);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for batch in 0..BATCHES {
+                add(&db, &[(batch % 7, "a"), (batch % 3, "b")]);
+            }
+            done.store(true, Ordering::SeqCst);
+        });
+        scope.spawn(|| {
+            while !done.load(Ordering::SeqCst) {
+                merge_all(&db);
+            }
+        });
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut seen = 0;
+                while !done.load(Ordering::SeqCst) {
+                    let rows = rows(&db, "events");
+                    // Whole batches, never fewer than before.
+                    assert_eq!(rows.len() % 2, 0);
+                    assert!(rows.len() >= seen, "{} after {seen}", rows.len());
+                    assert!(rows.is_sorted_by(|a, b| a[0].compare(&b[0]).is_le()));
+                    seen = rows.len();
+                }
+            });
+        }
+    });
+    merge_all(&db);
+    assert_eq!(rows(&db, "events").len(), 2 * BATCHES as usize);
+    assert_eq!(parts(&db).len(), 1);
+    assert_only_active_files(&db, dir.path());
+}
+
+#[test]
+fn closing_waits_for_a_running_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reached, at_hook) = mpsc::channel();
+    let (resume, resumed) = mpsc::channel::<()>();
+    let resumed = Mutex::new(resumed);
+    let (hooks, armed) = once(
+        |step| matches!(step, Step::PartWritten(_)),
+        move || {
+            reached.send(()).unwrap();
+            resumed.lock().unwrap().recv().unwrap();
+        },
+    );
+    let db = Database::open_with(dir.path(), hooks).unwrap();
+    three_parts(&db);
+    armed.store(true, Ordering::SeqCst);
+    thread::scope(|scope| {
+        let merging = scope.spawn(|| merge(&db, 0..3));
+        at_hook.recv().unwrap();
+        let closing = scope.spawn(|| db.close());
+        thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!closing.is_finished());
+        resume.send(()).unwrap();
+        merging.join().unwrap();
+        closing.join().unwrap();
+    });
+    assert_eq!(merge_statuses(dir.path()), ["committed"]);
+    assert_eq!(db.merge("events", |_| None).unwrap_err().code, Code::Locked);
+}
+
+/// A step of a merge, whether a crash there keeps the merged Part, and the status the merge then
+/// has, or None if it was never logged.
+type CrashPoint = (fn(&Step<'_>) -> bool, bool, Option<&'static str>);
+
+const CRASH_POINTS: [CrashPoint; 9] = [
+    (|s| matches!(s, Step::RecoveryStarted), false, None),
+    (
+        |s| matches!(s, Step::OperationStarted),
+        false,
+        Some("failed"),
+    ),
+    (
+        |s| matches!(s, Step::RecoveryPartAdded),
+        false,
+        Some("failed"),
+    ),
+    (|s| matches!(s, Step::PartAdded), false, Some("failed")),
+    (
+        |s| matches!(s, Step::ColumnWritten(_)),
+        false,
+        Some("failed"),
+    ),
+    (|s| matches!(s, Step::PartWritten(_)), false, Some("failed")),
+    (
+        |s| matches!(s, Step::PartsReplaced(_)),
+        true,
+        Some("committed"),
+    ),
+    (
+        |s| matches!(s, Step::Committing(_)),
+        true,
+        Some("committed"),
+    ),
+    (
+        |s| matches!(s, Step::ClearingRecovery(_)),
+        true,
+        Some("committed"),
+    ),
+];
+
+#[test]
+fn a_crash_at_any_step_leaves_exactly_one_generation() {
+    for (point, (matches, merged, status)) in CRASH_POINTS.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let faults = Faults::default();
+        let db = faults.open(dir.path());
+        three_parts(&db);
+        let before = rows(&db, "events");
+        faults.crash(matches);
+        crashes(|| db.merge("events", |parts| Some(0..parts.len())));
+        drop(db);
+
+        let db = open(dir.path());
+        assert_eq!(rows(&db, "events"), before, "point {point}");
+        assert_eq!(
+            parts(&db).len(),
+            if merged { 1 } else { 3 },
+            "point {point}"
+        );
+        assert_eq!(
+            merge_statuses(dir.path()),
+            Vec::from_iter(status),
+            "point {point}"
+        );
+        assert_eq!(recovery_state(dir.path())["entries"], json!({}));
+
+        // The next merge clears up whatever the crash left.
+        merge_all(&db);
+        assert_eq!(rows(&db, "events"), before, "point {point} merged");
+        assert_only_active_files(&db, dir.path());
+        drop(db);
+        assert_eq!(
+            rows(&open(dir.path()), "events"),
+            before,
+            "point {point} again"
+        );
+    }
+}
+
+#[test]
+fn a_failed_step_leaves_exactly_one_generation() {
+    for (point, (matches, merged, _)) in CRASH_POINTS.into_iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let faults = Faults::default();
+        let db = faults.open(dir.path());
+        three_parts(&db);
+        let before = rows(&db, "events");
+        faults.fail(matches);
+        let result = db.merge("events", |parts| Some(0..parts.len()));
+        faults.disarm();
+
+        // The merge is committed once published, whatever fails after that.
+        let committing = matches(&Step::Committing(0)) || matches(&Step::ClearingRecovery(0));
+        assert_eq!(result.is_ok(), committing, "point {point}");
+        assert_eq!(rows(&db, "events"), before, "point {point}");
+        assert_eq!(
+            parts(&db).len(),
+            if merged { 1 } else { 3 },
+            "point {point}"
+        );
+
+        add(&db, &[(9, "after")]);
+        merge_all(&db);
+        let expected = [before, vec![vec![int(9), text("after")]]].concat();
+        assert_eq!(rows(&db, "events"), expected, "point {point} merged");
+        drop(db);
+        let db = open(dir.path());
+        assert_eq!(rows(&db, "events"), expected, "point {point} reopened");
+        merge_all(&db);
+        assert_only_active_files(&db, dir.path());
+    }
+}
+
+#[test]
+fn a_publication_that_cannot_be_appended_fails_the_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let faults = Faults::default();
+    let db = faults.open(dir.path());
+    three_parts(&db);
+    let before = rows(&db, "events");
+    let written = Arc::new(AtomicBool::new(false));
+    faults.fail(move |step| {
+        if matches!(step, Step::PartWritten(_)) {
+            written.store(true, Ordering::SeqCst);
+        }
+        // The first append to the Part Registry after the Part is written.
+        matches!(step, Step::Append(path) if path.ends_with("parts.jsonl"))
+            && written.swap(false, Ordering::SeqCst)
+    });
+
+    db.merge("events", |parts| Some(0..parts.len()))
+        .unwrap_err();
+
+    assert_eq!(rows(&db, "events"), before);
+    assert_eq!(parts(&db).len(), 3);
+    assert_eq!(merge_statuses(dir.path()), ["failed"]);
+    assert_only_active_files(&db, dir.path());
+}
+
+#[test]
+fn an_unreadable_input_fails_before_anything_is_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    three_parts(&db);
+    let column = part_dir(dir.path(), &parts(&db)[1]).join("name.col");
+    std::fs::remove_file(column).unwrap();
+    let system = system_files(dir.path());
+
+    let error = db
+        .merge("events", |parts| Some(0..parts.len()))
+        .unwrap_err();
+
+    assert_eq!(error.code, Code::DataCorrupt);
+    assert_eq!(system_files(dir.path()), system);
+}
