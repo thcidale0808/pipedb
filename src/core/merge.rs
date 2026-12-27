@@ -104,11 +104,18 @@ impl MergeOperation {
         };
         let rows = inputs.iter().map(|part| part.row_count).sum();
         let source = json!({"kind": "merge", "parts": operation.replaced});
-        system.log.start(op_id, table, "merge", Some(source))?;
-        let registered =
-            system
-                .parts
-                .add_merged_part(&operation.part_id, table, &operation.path, op_id, rows);
+        let registered = system
+            .log
+            .start(op_id, table, "merge", Some(source))
+            .and_then(|()| {
+                system.parts.add_merged_part(
+                    &operation.part_id,
+                    table,
+                    &operation.path,
+                    op_id,
+                    rows,
+                )
+            });
         match registered {
             Ok(()) => Ok(operation),
             Err(error) => {

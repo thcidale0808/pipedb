@@ -284,49 +284,105 @@ fn closing_waits_for_a_running_merge() {
     assert_eq!(db.merge("events", |_| None).unwrap_err().code, Code::Locked);
 }
 
-/// A step of a merge, whether a crash there keeps the merged Part, and the status the merge then
-/// has, or None if it was never logged.
-type CrashPoint = (fn(&Step<'_>) -> bool, bool, Option<&'static str>);
+#[test]
+fn a_merge_fails_if_an_input_stops_being_active_while_it_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let database: Arc<OnceLock<Weak<Database>>> = Arc::default();
+    let handle = database.clone();
+    let (hooks, armed) = once(
+        |step| matches!(step, Step::PartWritten(_)),
+        move || {
+            let db = handle.get().unwrap().upgrade().unwrap();
+            db.with_system(|system| system.parts.set_active("000000000002", false, None))
+                .unwrap();
+        },
+    );
+    let db = Arc::new(Database::open_with(dir.path(), hooks).unwrap());
+    database.set(Arc::downgrade(&db)).unwrap();
+    three_parts(&db);
+    let inputs: Vec<PathBuf> = parts(&db).iter().map(|p| part_dir(dir.path(), p)).collect();
+    armed.store(true, Ordering::SeqCst);
 
-const CRASH_POINTS: [CrashPoint; 9] = [
-    (|s| matches!(s, Step::RecoveryStarted), false, None),
-    (
-        |s| matches!(s, Step::OperationStarted),
-        false,
-        Some("failed"),
-    ),
-    (
-        |s| matches!(s, Step::RecoveryPartAdded),
-        false,
-        Some("failed"),
-    ),
-    (|s| matches!(s, Step::PartAdded), false, Some("failed")),
-    (
-        |s| matches!(s, Step::ColumnWritten(_)),
-        false,
-        Some("failed"),
-    ),
-    (|s| matches!(s, Step::PartWritten(_)), false, Some("failed")),
-    (
-        |s| matches!(s, Step::PartsReplaced(_)),
-        true,
-        Some("committed"),
-    ),
-    (
-        |s| matches!(s, Step::Committing(_)),
-        true,
-        Some("committed"),
-    ),
-    (
-        |s| matches!(s, Step::ClearingRecovery(_)),
-        true,
-        Some("committed"),
-    ),
-];
+    let error = db
+        .merge("events", |parts| Some(0..parts.len()))
+        .unwrap_err();
+
+    assert_eq!(error.message, "Merge inputs are no longer Active Parts");
+    let remaining = |db: &Database| {
+        let ids: Vec<String> = parts(db).into_iter().map(|part| part.part_id).collect();
+        assert_eq!(ids, ["000000000001", "000000000003"]);
+        rows(db, "events")
+    };
+    let kept = remaining(&db);
+    assert_eq!(kept.len(), 5);
+    assert!(inputs.iter().all(|directory| directory.is_dir()));
+    assert!(!dir.path().join("tables/events/parts/000000000004").exists());
+    assert_eq!(merge_statuses(dir.path()), ["failed"]);
+    drop(db);
+    assert_eq!(remaining(&open(dir.path())), kept);
+}
+
+/// A step of a merge, whether a crash there keeps the merged Part, the status the merge has once
+/// recovered, and the one it has when the step fails instead, before any restart. A status is
+/// None if the merge was never logged.
+type CrashPoint = (
+    fn(&Step<'_>) -> bool,
+    bool,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+const CRASH_POINTS: [CrashPoint; 9] = {
+    const FAILED: Option<&str> = Some("failed");
+    const COMMITTED: Option<&str> = Some("committed");
+    // Published and not yet recorded as committed, which the next start does.
+    const PENDING: Option<&str> = Some("pending");
+    [
+        (|s| matches!(s, Step::RecoveryStarted), false, None, None),
+        (
+            |s| matches!(s, Step::OperationStarted),
+            false,
+            FAILED,
+            FAILED,
+        ),
+        (
+            |s| matches!(s, Step::RecoveryPartAdded),
+            false,
+            FAILED,
+            FAILED,
+        ),
+        (|s| matches!(s, Step::PartAdded), false, FAILED, FAILED),
+        (
+            |s| matches!(s, Step::ColumnWritten(_)),
+            false,
+            FAILED,
+            FAILED,
+        ),
+        (|s| matches!(s, Step::PartWritten(_)), false, FAILED, FAILED),
+        (
+            |s| matches!(s, Step::PartsReplaced(_)),
+            true,
+            COMMITTED,
+            PENDING,
+        ),
+        (
+            |s| matches!(s, Step::Committing(_)),
+            true,
+            COMMITTED,
+            PENDING,
+        ),
+        (
+            |s| matches!(s, Step::ClearingRecovery(_)),
+            true,
+            COMMITTED,
+            COMMITTED,
+        ),
+    ]
+};
 
 #[test]
 fn a_crash_at_any_step_leaves_exactly_one_generation() {
-    for (point, (matches, merged, status)) in CRASH_POINTS.into_iter().enumerate() {
+    for (point, (matches, merged, status, _)) in CRASH_POINTS.into_iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
         let faults = Faults::default();
         let db = faults.open(dir.path());
@@ -365,7 +421,7 @@ fn a_crash_at_any_step_leaves_exactly_one_generation() {
 
 #[test]
 fn a_failed_step_leaves_exactly_one_generation() {
-    for (point, (matches, merged, _)) in CRASH_POINTS.into_iter().enumerate() {
+    for (point, (matches, merged, _, status)) in CRASH_POINTS.into_iter().enumerate() {
         let dir = tempfile::tempdir().unwrap();
         let faults = Faults::default();
         let db = faults.open(dir.path());
@@ -378,6 +434,11 @@ fn a_failed_step_leaves_exactly_one_generation() {
         // The merge is committed once published, whatever fails after that.
         let committing = matches(&Step::Committing(0)) || matches(&Step::ClearingRecovery(0));
         assert_eq!(result.is_ok(), committing, "point {point}");
+        assert_eq!(
+            merge_statuses(dir.path()),
+            Vec::from_iter(status),
+            "point {point}"
+        );
         assert_eq!(rows(&db, "events"), before, "point {point}");
         assert_eq!(
             parts(&db).len(),
