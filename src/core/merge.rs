@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,6 +19,56 @@ use crate::core::part::Part;
 use crate::core::system::SystemTables;
 use crate::error::{Error, Result};
 use crate::types::{Identifier, Row};
+
+/// Which run of a Table's Parts is merged next.
+///
+/// A run is adjacent in Snapshot order, so that a merge never reorders rows with equal Sort
+/// Keys, and no Part in it holds more rows than the others together, so that each merge at least
+/// doubles the Part a row is in. A Part over half of `max_rows` is therefore left as it is.
+#[derive(Debug, Clone, Copy)]
+pub struct MergePolicy {
+    /// The most rows of a merged Part, which also bounds the memory a merge needs. A Part is
+    /// read whole, so a bigger one makes a query that needs few of its rows slower.
+    pub max_rows: u64,
+    /// The fewest and the most Parts in one merge.
+    pub min_parts: usize,
+    pub max_parts: usize,
+}
+
+impl Default for MergePolicy {
+    fn default() -> Self {
+        Self {
+            max_rows: 65_536,
+            min_parts: 4,
+            max_parts: 64,
+        }
+    }
+}
+
+impl MergePolicy {
+    /// The longest run that may be merged, and of those the one with the fewest rows.
+    pub fn select(&self, parts: &[PartEntry]) -> Option<Range<usize>> {
+        let mut best: Option<(Range<usize>, u64)> = None;
+        for start in 0..parts.len() {
+            let (mut total, mut largest) = (0u64, 0u64);
+            for (end, part) in (start + 1..).zip(&parts[start..]).take(self.max_parts) {
+                total = total.saturating_add(part.row_count);
+                largest = largest.max(part.row_count);
+                if total > self.max_rows {
+                    break;
+                }
+                let length = end - start;
+                let better = best.as_ref().is_none_or(|(run, rows)| {
+                    length > run.len() || (length == run.len() && total < *rows)
+                });
+                if length >= self.min_parts && largest <= total - largest && better {
+                    best = Some((start..end, total));
+                }
+            }
+        }
+        best.map(|(run, _)| run)
+    }
+}
 
 /// Where a Table's Part is, relative to the data directory.
 fn part_path(table: &str, part_id: &str) -> String {
@@ -242,6 +293,50 @@ mod tests {
             row_count: row_count as u64,
             stats: Some(stats),
             pin: None,
+        }
+    }
+
+    fn selected(rows: &[u64]) -> Option<Range<usize>> {
+        let policy = MergePolicy {
+            max_rows: 100,
+            min_parts: 3,
+            max_parts: 5,
+        };
+        let parts: Vec<PartEntry> = rows
+            .iter()
+            .map(|&row_count| {
+                let stats = PartStats {
+                    min: Vec::new(),
+                    max: Vec::new(),
+                };
+                entry("p", row_count as usize, stats)
+            })
+            .collect();
+        policy.select(&parts)
+    }
+
+    #[test]
+    fn a_policy_picks_a_bounded_run_of_similar_parts() {
+        for (rows, expected) in [
+            (&[][..], None),
+            // Too few.
+            (&[1, 1], None),
+            (&[1, 1, 1], Some(0..3)),
+            // At most `max_parts`, the fewest rows first.
+            (&[2, 2, 2, 2, 2, 1], Some(1..6)),
+            // At most `max_rows`.
+            (&[40, 40, 40], None),
+            (&[30, 30, 30, 30], Some(0..3)),
+            // A Part is not rewritten to add a few rows to it.
+            (&[50, 1, 1], None),
+            (&[50, 1, 1, 1], Some(1..4)),
+            (&[3, 1, 1, 1], Some(0..4)),
+            // A big Part splits the runs, which are never joined over it.
+            (&[1, 1, 90, 1, 1], None),
+            (&[1, 1, 90, 1, 1, 1], Some(3..6)),
+            (&[u64::MAX, u64::MAX, u64::MAX], None),
+        ] {
+            assert_eq!(selected(rows), expected, "{rows:?}");
         }
     }
 
