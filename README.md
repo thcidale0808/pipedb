@@ -598,8 +598,10 @@ record is the commit, so nothing has to be repaired by hand:
   deletes what it had written.
 - If it stops after, the merged Part is in use, and the next start marks the
   merge `committed`.
-- The files of replaced Parts are deleted once no running Query needs them. Any
-  left by a stopped Server are deleted by its first merge after it starts again.
+- The files of replaced Parts are kept while a running Query may still read
+  them, and deleted at the next look for something to merge, which the Server
+  does each second. Any left by a stopped Server are deleted after it starts
+  again.
 
 An older version of pipedb must not open a data directory once a merge has run
 in it: it does not know the record, so its Queries fail or show rows twice.
