@@ -104,6 +104,23 @@ impl TableDef {
             .ok_or_else(|| Error::table_not_found(format!("Table {} does not exist", PyRepr(name))))
     }
 
+    /// The columns as [`Part`] takes them.
+    pub(crate) fn schema(&self) -> Vec<(String, String)> {
+        self.columns
+            .iter()
+            .map(|(column, column_type)| (column.clone(), column_type.name().to_owned()))
+            .collect()
+    }
+
+    /// The Sort Key values of a row in Table column order.
+    pub(crate) fn key_of(&self, row: &[Value]) -> Row {
+        self.sort_key
+            .iter()
+            .filter_map(|name| self.columns.iter().position(|(column, _)| column == name))
+            .map(|index| row[index].clone())
+            .collect()
+    }
+
     /// Where each column of the Table is in `columns`, and its type, in Table order.
     fn ordered_fields(&self, columns: &[String]) -> Result<Vec<(usize, ColumnType)>> {
         let distinct = columns
@@ -317,26 +334,12 @@ impl Insertion<'_> {
         self.system
             .parts
             .add_part(&part_id, name, &path, op_id, rows.len() as u64)?;
-        let schema: Vec<(String, String)> = table
-            .columns
-            .iter()
-            .map(|(column, column_type)| (column.clone(), column_type.name().to_owned()))
-            .collect();
-        let (first, last) = Part::new(self.data_dir.join(&path), &schema)?
+        let (first, last) = Part::new(self.data_dir.join(&path), &table.schema())?
             .with_hooks(self.hooks.clone())
             .write(&table.sort_key, rows)?
             .ok_or_else(|| Error::validation("Insert requires at least one row"))?;
-        let key = |row: Row| -> Row {
-            table
-                .sort_key
-                .iter()
-                .filter_map(|name| schema.iter().position(|(column, _)| column == name))
-                .map(|index| row[index].clone())
-                .collect()
-        };
-        self.system
-            .parts
-            .set_active(&part_id, true, Some((&key(first), &key(last))))?;
+        let stats = (&table.key_of(&first), &table.key_of(&last));
+        self.system.parts.set_active(&part_id, true, Some(stats))?;
         self.system.log.set_status(op_id, "committed")
     }
 }

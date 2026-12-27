@@ -9,6 +9,7 @@ pub mod hooks;
 pub mod insert;
 pub mod jsonl;
 pub mod lock;
+pub mod merge;
 pub mod part;
 pub mod python;
 pub mod scan;
