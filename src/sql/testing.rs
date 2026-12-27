@@ -60,6 +60,7 @@ impl MemoryCatalog {
         rows.sort_by(|a, b| compare_rows(&values(a), &values(b)));
         let part_id = format!("{:012}", total + 1);
         let entry = PartEntry {
+            pin: None,
             path: format!("tables/{table}/parts/{part_id}"),
             part_id,
             row_count: rows.len() as u64,

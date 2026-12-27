@@ -1,12 +1,167 @@
-//! Building the Part that replaces some of a Table's Parts.
+//! Replacing several of a Table's Parts with one that holds the same rows.
+//!
+//! A merge is an Operation. It writes the new Part while it is inactive, then publishes it with a
+//! single Part Registry record, which commits it: after that record a crash is finished at the next
+//! start, and before it the merge counts as failed.
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::json;
 
 use crate::core::database::{PartEntry, PartStats, TableDef};
 use crate::core::hooks::Hooks;
 use crate::core::part::Part;
+use crate::core::system::SystemTables;
 use crate::error::{Error, Result};
-use crate::types::Row;
+use crate::types::{Identifier, Row};
+
+/// Where a Table's Part is, relative to the data directory.
+fn part_path(table: &str, part_id: &str) -> String {
+    format!("tables/{table}/parts/{part_id}")
+}
+
+/// Shared by every scan that may still read a Part.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PartPin(Arc<()>);
+
+/// The files of the Parts that merges replace, kept while a scan may read them.
+#[derive(Default)]
+pub(crate) struct PartFiles {
+    /// The pins of Active Parts that a Snapshot has held.
+    pins: HashMap<String, PartPin>,
+    /// The directories to delete once nothing else holds their pin.
+    retired: Vec<(PathBuf, PartPin)>,
+    /// Whether what earlier runs left has been retired.
+    swept: bool,
+}
+
+impl PartFiles {
+    pub fn pin(&mut self, part_id: &str) -> PartPin {
+        self.pins.entry(part_id.to_owned()).or_default().clone()
+    }
+
+    pub fn retire(&mut self, data_dir: &Path, table: &str, parts: &[PartEntry]) {
+        for part in parts {
+            let pin = self.pins.remove(&part.part_id).unwrap_or_default();
+            let directory = data_dir.join(part_path(table, &part.part_id));
+            self.retired.push((directory, pin));
+        }
+    }
+
+    /// Delete what no scan holds. A directory that cannot be deleted is tried again.
+    pub fn delete_unused(&mut self) {
+        self.retired.retain(|(directory, pin)| {
+            Arc::strong_count(&pin.0) > 1
+                || fs::remove_dir_all(directory)
+                    .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
+        });
+    }
+
+    /// [`PartFiles::delete_unused`], including on first use what an earlier run of the Database
+    /// did not get to delete. No merge may be running.
+    pub fn delete_discarded(&mut self, data_dir: &Path, system: &mut SystemTables) -> Result<()> {
+        if !self.swept {
+            for (table, part_id, path) in system.parts.discarded()? {
+                // Never delete anything but the directory that a Part of the Table has.
+                if Identifier(&table).validate().is_ok() && path == part_path(&table, &part_id) {
+                    self.retired.push((data_dir.join(path), PartPin::default()));
+                }
+            }
+            self.swept = true;
+        }
+        self.delete_unused();
+        Ok(())
+    }
+}
+
+/// A started merge, whose Part is registered and not yet published.
+pub(crate) struct MergeOperation {
+    op_id: u64,
+    part_id: String,
+    path: String,
+    replaced: Vec<String>,
+}
+
+impl MergeOperation {
+    /// Log the Operation and register the Part that will replace `inputs`.
+    pub fn start(
+        system: &mut SystemTables,
+        data_dir: &Path,
+        table: &str,
+        inputs: &[PartEntry],
+    ) -> Result<Self> {
+        let op_id = system.next_op_id()?;
+        let part_id = system.next_part_id()?;
+        let operation = Self {
+            op_id,
+            path: part_path(table, &part_id),
+            part_id,
+            replaced: inputs.iter().map(|part| part.part_id.clone()).collect(),
+        };
+        let rows = inputs.iter().map(|part| part.row_count).sum();
+        let source = json!({"kind": "merge", "parts": operation.replaced});
+        let registered = system
+            .log
+            .start(op_id, table, "merge", Some(source))
+            .and_then(|()| {
+                system.parts.add_merged_part(
+                    &operation.part_id,
+                    table,
+                    &operation.path,
+                    op_id,
+                    rows,
+                )
+            });
+        match registered {
+            Ok(()) => Ok(operation),
+            Err(error) => {
+                operation.abandon(system, data_dir);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn op_id(&self) -> u64 {
+        self.op_id
+    }
+
+    /// Where the merged Part is to be written, relative to the data directory.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Replace the inputs with the written Part.
+    pub fn publish(&self, system: &mut SystemTables, stats: &PartStats) -> Result<()> {
+        system
+            .parts
+            .replace_parts(&self.part_id, &self.replaced, &stats.min, &stats.max)?;
+        // The merge is committed. Should this fail, the next start records it.
+        let _ = system.log.set_status(self.op_id, "committed");
+        Ok(())
+    }
+
+    /// Fail the Operation and delete what it wrote, unless its Part was published after all.
+    pub fn abandon(&self, system: &mut SystemTables, data_dir: &Path) {
+        system.parts.reload();
+        let published = system.parts.records().map(|parts| {
+            let flag = parts.get(&self.part_id).and_then(|part| part.get("active"));
+            flag == Some(&json!(true))
+        });
+        // If it was, or that cannot be told, leave everything to the next start.
+        if matches!(published, Ok(false)) {
+            // Startup recovery finishes a cleanup that fails.
+            let _ = system
+                .log
+                .set_status(self.op_id, "failed")
+                .and_then(|()| system.finish_failed(self.op_id));
+            let _ = fs::remove_dir_all(data_dir.join(&self.path));
+        }
+    }
+}
 
 /// Writes one Part that holds the rows of several Parts of one Table.
 pub struct PartMerge<'a> {
@@ -86,6 +241,7 @@ mod tests {
             path: path.into(),
             row_count: row_count as u64,
             stats: Some(stats),
+            pin: None,
         }
     }
 

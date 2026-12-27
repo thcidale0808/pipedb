@@ -29,6 +29,8 @@ pub enum Step<'a> {
     ColumnWritten(&'a Path),
     PartWritten(&'a Path),
     PartActivated(&'a str, bool),
+    /// A merged Part has replaced the Parts it was made from.
+    PartsReplaced(&'a str),
     /// About to mark an Operation committed.
     Committing(u64),
     /// About to drop an Operation's recovery entry.
@@ -58,6 +60,7 @@ impl Step<'_> {
             Self::PartWritten(_) => "Part.write",
             Self::PartActivated(_, true) => "parts.set_active",
             Self::PartActivated(_, false) => "parts.set_inactive",
+            Self::PartsReplaced(_) => "parts.replace",
             Self::Committing(_) => "log.commit",
             Self::ClearingRecovery(_) => "recovery.clear",
             Self::CommittingOffsets(_) => "stream.commit",

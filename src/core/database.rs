@@ -2,6 +2,7 @@
 //! inserted and scans start.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,6 +11,7 @@ use crate::core::create::TableCreation;
 use crate::core::hooks::Hooks;
 use crate::core::insert::Insertion;
 use crate::core::lock::DirLock;
+use crate::core::merge::{MergeOperation, PartFiles, PartMerge, PartPin};
 use crate::core::python::{PyPath, PyRepr};
 use crate::core::scan::SnapshotScan;
 use crate::core::stream::{StreamDef, StreamEngine, StreamStore};
@@ -39,6 +41,8 @@ pub struct PartEntry {
     pub path: String,
     pub row_count: u64,
     pub stats: Option<PartStats>,
+    /// Keeps the Part's files, should a merge replace it while a scan may still read them.
+    pub(crate) pin: Option<PartPin>,
 }
 
 /// What a query planner reads. Tests can supply their own.
@@ -46,7 +50,7 @@ pub trait Catalog {
     fn committed_tables(&self) -> Result<Vec<TableDef>>;
     /// Fails with `TABLE_NOT_FOUND`.
     fn table(&self, name: &str) -> Result<TableDef>;
-    /// In Part ID order.
+    /// In Snapshot order, which orders rows with equal Sort Keys.
     fn active_parts(&self, table: &str) -> Result<Vec<PartEntry>>;
 }
 
@@ -73,16 +77,23 @@ type StreamListener = Box<dyn Fn(StreamDef) + Send>;
 /// What an Operation needs exclusive access to.
 struct State {
     system: SystemTables,
+    files: PartFiles,
     lock: DirLock,
     stream_listener: Option<StreamListener>,
 }
 
 /// The [`Catalog`] over the System Tables of a Database whose operation lock is held.
-struct SystemCatalog<'a>(RefCell<&'a mut SystemTables>);
+struct SystemCatalog<'a>(RefCell<(&'a mut SystemTables, &'a mut PartFiles)>);
+
+impl<'a> SystemCatalog<'a> {
+    fn new(state: &'a mut State) -> Self {
+        Self(RefCell::new((&mut state.system, &mut state.files)))
+    }
+}
 
 impl Catalog for SystemCatalog<'_> {
     fn committed_tables(&self) -> Result<Vec<TableDef>> {
-        let records = self.0.borrow_mut().committed_tables()?;
+        let records = self.0.borrow_mut().0.committed_tables()?;
         records
             .iter()
             .map(|record| {
@@ -96,12 +107,20 @@ impl Catalog for SystemCatalog<'_> {
     }
 
     fn table(&self, name: &str) -> Result<TableDef> {
-        TableDef::find(&mut self.0.borrow_mut(), name)
+        TableDef::find(self.0.borrow_mut().0, name)
     }
 
     fn active_parts(&self, table: &str) -> Result<Vec<PartEntry>> {
-        let records = self.0.borrow_mut().active_parts(table)?;
-        records.iter().map(PartEntry::from_record).collect()
+        let (system, files) = &mut *self.0.borrow_mut();
+        let records = system.active_parts(table)?;
+        records
+            .iter()
+            .map(|record| {
+                let mut part = PartEntry::from_record(record)?;
+                part.pin = Some(files.pin(&part.part_id));
+                Ok(part)
+            })
+            .collect()
     }
 }
 
@@ -111,6 +130,8 @@ pub struct Database {
     closed: Arc<AtomicBool>,
     /// The operation lock, over what Operations change.
     state: Mutex<State>,
+    /// Held for the whole of a merge, so that one runs at a time.
+    merging: Mutex<()>,
     hooks: Hooks,
 }
 
@@ -131,8 +152,10 @@ impl Database {
         Ok(Self {
             data_dir,
             closed: Arc::default(),
+            merging: Mutex::default(),
             state: Mutex::new(State {
                 system,
+                files: PartFiles::default(),
                 lock,
                 stream_listener: None,
             }),
@@ -264,11 +287,14 @@ impl Database {
 
     /// Capture the Active Parts and return their rows lazily in Sort Key order.
     pub fn scan(&self, table: &str, columns: Option<&[String]>) -> Result<SnapshotScan> {
-        let (definition, parts) = self.with_system(|system| {
-            let definition = TableDef::find_for_scan(system, table)?;
-            let parts = SystemCatalog(RefCell::new(system)).active_parts(table)?;
-            Ok((definition, parts))
-        })?;
+        let (definition, parts) = {
+            let mut state = self.open_state()?;
+            let definition = TableDef::find_for_scan(&mut state.system, table)?;
+            (
+                definition,
+                SystemCatalog::new(&mut state).active_parts(table)?,
+            )
+        };
         let scan = SnapshotScan::new(&self.data_dir, &definition, parts, columns, None)?;
         Ok(scan
             .with_hooks(self.hooks.clone())
@@ -278,7 +304,63 @@ impl Database {
     /// Run `f` under the operation lock, failing if the Database is closed.
     pub fn with_catalog<R>(&self, f: impl FnOnce(&dyn Catalog) -> Result<R>) -> Result<R> {
         let mut state = self.open_state()?;
-        f(&SystemCatalog(RefCell::new(&mut state.system)))
+        f(&SystemCatalog::new(&mut state))
+    }
+
+    /// Replace a run of the Table's Active Parts with one Part holding the same rows, and return
+    /// the merge's Operation ID. `choose` picks the run from the Parts in Snapshot order, under
+    /// the operation lock, so it must not use this Database. Nothing is done, and `None`
+    /// returned, unless it picks at least two.
+    ///
+    /// One merge runs at a time. Inserts and queries go on while it reads and writes. A query
+    /// sees either the replaced Parts or the merged one, and the replaced files are deleted once
+    /// no scan can still read them.
+    pub fn merge(
+        &self,
+        table: &str,
+        choose: impl FnOnce(&[PartEntry]) -> Option<Range<usize>>,
+    ) -> Result<Option<u64>> {
+        // A panic leaves the files as a crash would, as for the operation lock.
+        let _merging = self.merging.lock().unwrap_or_else(PoisonError::into_inner);
+        let (definition, inputs) = {
+            let mut state = self.open_state()?;
+            let State { system, files, .. } = &mut *state;
+            files.delete_discarded(&self.data_dir, system)?;
+            let definition = TableDef::find(system, table)?;
+            let records = system.active_parts(table)?;
+            let parts = records.iter().map(PartEntry::from_record);
+            let parts = parts.collect::<Result<Vec<_>>>()?;
+            match choose(&parts).and_then(|run| parts.get(run)) {
+                Some(inputs) if inputs.len() > 1 => (definition, inputs.to_vec()),
+                _ => return Ok(None),
+            }
+        };
+
+        let merge = PartMerge {
+            data_dir: &self.data_dir,
+            table: &definition,
+            hooks: &self.hooks,
+        };
+        let rows = merge.read(&inputs)?;
+        let operation = MergeOperation::start(
+            &mut self.open_state()?.system,
+            &self.data_dir,
+            table,
+            &inputs,
+        )?;
+        let written = merge.write(operation.path(), rows);
+
+        // The Database cannot have closed, which waits for this merge.
+        let mut state = self.lock_state();
+        let State { system, files, .. } = &mut *state;
+        let published = written.and_then(|stats| operation.publish(system, &stats));
+        if let Err(error) = published {
+            operation.abandon(system, &self.data_dir);
+            return Err(error);
+        }
+        files.retire(&self.data_dir, table, &inputs);
+        files.delete_unused();
+        Ok(Some(operation.op_id()))
     }
 
     pub fn open_guard(&self) -> OpenGuard {
@@ -297,8 +379,9 @@ impl Database {
         &self.data_dir
     }
 
-    /// Release the data directory lock.
+    /// Release the data directory lock, once any merge has finished.
     pub fn close(&self) {
+        let _merging = self.merging.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state = self.lock_state();
         state.stream_listener = None;
         state.lock.release();
