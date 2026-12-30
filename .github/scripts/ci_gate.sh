@@ -27,6 +27,7 @@ linux=(
   "psql 18 against the server"
   "Streams against a Kafka broker"
   "Streams against a RabbitMQ broker"
+  "Streams against an SQS server"
   "Dependency advisories, licences and sources"
   "Workflow lint"
   "Linux passed"
