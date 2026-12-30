@@ -1,26 +1,29 @@
 //! Write immutable Parts and read them for internal use.
 
-use std::fs::{self, File};
 use std::path::PathBuf;
 
 use crate::core::encoding::ColumnFile;
-use crate::core::fsync::Fsync;
 use crate::core::hooks::{Hooks, Step};
 use crate::core::python::PyRepr;
-use crate::core::system::Directory;
-use crate::error::{Error, IoContext, Result};
+use crate::core::remote::files::PartDir;
+use crate::error::{Error, Result};
 use crate::types::{ColumnType, Identifier, Row, Value};
 
-/// An immutable Part at a path, with columns in Table order.
+/// An immutable Part in one place, with columns in Table order.
 #[derive(Debug)]
 pub struct Part {
-    path: PathBuf,
+    dir: PartDir,
     columns: Vec<(String, ColumnType)>,
     hooks: Hooks,
 }
 
 impl Part {
+    /// The Part in a local directory.
     pub fn new(path: impl Into<PathBuf>, schema: &[(String, String)]) -> Result<Self> {
+        Self::at(PartDir::Local(path.into()), schema)
+    }
+
+    pub(crate) fn at(dir: PartDir, schema: &[(String, String)]) -> Result<Self> {
         let mut columns: Vec<(String, ColumnType)> = Vec::new();
         for (name, type_name) in schema {
             Identifier(name).validate()?;
@@ -36,7 +39,7 @@ impl Part {
             return Err(Error::schema("A Table must have at least one column"));
         }
         Ok(Self {
-            path: path.into(),
+            dir,
             columns,
             hooks: Hooks::default(),
         })
@@ -73,7 +76,7 @@ impl Part {
             ));
         }
 
-        fs::create_dir(&self.path).at(&self.path)?;
+        self.dir.create()?;
         // A stable sort, so that rows with equal keys keep their order.
         rows.sort_by(|a, b| {
             sort_positions
@@ -83,16 +86,14 @@ impl Part {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         for (index, (name, column_type)) in self.columns.iter().enumerate() {
-            let path = self.path.join(format!("{name}.col"));
-            ColumnFile(&path).write(*column_type, rows.iter().map(|row| &row[index]))?;
+            let data = ColumnFile::encode(*column_type, rows.iter().map(|row| &row[index]))?;
+            self.dir.write(name, data)?;
+            let path = self.dir.column(name);
             self.hooks.hit(Step::ColumnWritten(&path))?;
-            File::open(&path).at(&path)?.fsync().unnamed()?;
+            self.dir.sync_column(name)?;
         }
-        Directory(&self.path).sync()?;
-        if let Some(parent) = self.path.parent() {
-            Directory(parent).sync()?;
-        }
-        self.hooks.hit(Step::PartWritten(&self.path))?;
+        self.dir.sync()?;
+        self.hooks.hit(Step::PartWritten(&self.dir.path()))?;
         Ok(rows.first().cloned().zip(rows.last().cloned()))
     }
 
@@ -100,9 +101,9 @@ impl Part {
     pub fn read(&self) -> Result<Vec<Row>> {
         let mut columns: Vec<Vec<Value>> = Vec::new();
         for (name, expected_type) in &self.columns {
-            let path = self.path.join(format!("{name}.col"));
+            let path = self.dir.column(name);
             self.hooks.hit(Step::ReadColumn(&path))?;
-            let (column_type, values) = ColumnFile(&path).read_in_part()?;
+            let (column_type, values) = ColumnFile::decode(&self.dir.read(name)?)?;
             if column_type != *expected_type {
                 return Err(Error::corruption(format!(
                     "Unexpected column type in {}",

@@ -1,6 +1,5 @@
 //! Runs SQL statements against a Database, and describes them for the wire server.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::core::database::{Catalog, Database};
@@ -9,7 +8,7 @@ use crate::error::{Code, Error, Result};
 use crate::pg::catalog::{Session, Settings, VirtualTable};
 use crate::sql::ast::{Expr, Literal, Select, Statement, StreamSource};
 use crate::sql::binding::{Binder, ParamTypes, beyond_int64};
-use crate::sql::executor::{DiskParts, Executor, Guard, Guarded, PartReader};
+use crate::sql::executor::{Executor, Guard, Guarded, PartReader, StoredParts};
 use crate::sql::explain::{self, Explainer};
 use crate::sql::parser::Parser;
 use crate::sql::planner::Planner;
@@ -108,7 +107,7 @@ pub(crate) trait Backend {
 }
 
 impl Backend for Database {
-    type Reader = DiskParts;
+    type Reader = StoredParts;
 
     fn guard(&self) -> Guard {
         let guard = self.open_guard();
@@ -119,8 +118,8 @@ impl Backend for Database {
         Database::with_catalog(self, f)
     }
 
-    fn reader(&self) -> DiskParts {
-        DiskParts(Path::to_path_buf(self.data_dir()), self.hooks())
+    fn reader(&self) -> StoredParts {
+        StoredParts(self.files().clone(), self.hooks())
     }
 
     fn create_table(

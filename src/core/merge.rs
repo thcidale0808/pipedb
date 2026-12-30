@@ -6,15 +6,14 @@
 //!
 //! The replaced Parts are retired, not deleted: their files stay and they are no longer Active.
 
-use std::fs;
 use std::ops::Range;
-use std::path::Path;
 
 use serde_json::json;
 
 use crate::core::database::{PartEntry, PartStats, TableDef};
 use crate::core::hooks::Hooks;
 use crate::core::part::Part;
+use crate::core::remote::files::PartFiles;
 use crate::core::system::SystemTables;
 use crate::error::{Error, Result};
 use crate::types::Row;
@@ -69,11 +68,6 @@ impl MergePolicy {
     }
 }
 
-/// Where a Table's Part is, relative to the data directory.
-fn part_path(table: &str, part_id: &str) -> String {
-    format!("tables/{table}/parts/{part_id}")
-}
-
 /// Fail if the Operation of one of `inputs` has not committed. Its Part is Active only because
 /// marking it failed did not work either, until the next start deactivates it, and merging it
 /// would keep its rows for good.
@@ -112,15 +106,15 @@ impl MergeOperation {
     /// Log the Operation and register the Part that will replace `inputs`.
     pub fn start(
         system: &mut SystemTables,
-        data_dir: &Path,
-        table: &str,
+        files: &PartFiles,
+        table: &TableDef,
         inputs: &[PartEntry],
     ) -> Result<Self> {
         let op_id = system.next_op_id()?;
         let part_id = system.next_part_id()?;
         let operation = Self {
             op_id,
-            path: part_path(table, &part_id),
+            path: files.new_path(&table.name, &part_id),
             part_id,
             replaced: inputs.iter().map(|part| part.part_id.clone()).collect(),
         };
@@ -128,16 +122,17 @@ impl MergeOperation {
         let source = json!({"kind": "merge", "parts": operation.replaced});
         let registered = system
             .log
-            .start(op_id, table, "merge", Some(source))
+            .start(op_id, &table.name, "merge", Some(source))
             .and_then(|()| {
+                let (name, path) = (&table.name, &operation.path);
                 system
                     .parts
-                    .add_part(&operation.part_id, table, &operation.path, op_id, rows)
+                    .add_part(&operation.part_id, name, path, op_id, rows)
             });
         match registered {
             Ok(()) => Ok(operation),
             Err(error) => {
-                operation.abandon(system, data_dir);
+                operation.abandon(system, files, table);
                 Err(error)
             }
         }
@@ -164,7 +159,7 @@ impl MergeOperation {
 
     /// Fail the Operation and delete what it wrote, which no reader has seen, unless its Part
     /// was published after all. The Parts it was to replace are left as they are.
-    pub fn abandon(&self, system: &mut SystemTables, data_dir: &Path) {
+    pub fn abandon(&self, system: &mut SystemTables, files: &PartFiles, table: &TableDef) {
         system.parts.reload();
         let published = system.parts.records().map(|parts| {
             let flag = parts.get(&self.part_id).and_then(|part| part.get("active"));
@@ -177,14 +172,17 @@ impl MergeOperation {
                 .log
                 .set_status(self.op_id, "failed")
                 .and_then(|()| system.finish_failed(self.op_id));
-            let _ = fs::remove_dir_all(data_dir.join(&self.path));
+            files.remove(
+                &self.path,
+                table.columns.iter().map(|(name, _)| name.as_str()),
+            );
         }
     }
 }
 
 /// Writes one Part that holds the rows of several Parts of one Table.
 pub struct PartMerge<'a> {
-    pub data_dir: &'a Path,
+    pub files: &'a PartFiles,
     pub table: &'a TableDef,
     pub hooks: &'a Hooks,
 }
@@ -219,7 +217,7 @@ impl PartMerge<'_> {
     }
 
     fn part(&self, path: &str) -> Result<Part> {
-        let part = Part::new(self.data_dir.join(path), &self.table.schema())?;
+        let part = Part::at(self.files.part(path), &self.table.schema())?;
         Ok(part.with_hooks(self.hooks.clone()))
     }
 }
@@ -312,7 +310,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (table, hooks) = (table(), Hooks::default());
         let merge = PartMerge {
-            data_dir: dir.path(),
+            files: &PartFiles::local(dir.path()),
             table: &table,
             hooks: &hooks,
         };
@@ -344,7 +342,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (table, hooks) = (table(), Hooks::default());
         let merge = PartMerge {
-            data_dir: dir.path(),
+            files: &PartFiles::local(dir.path()),
             table: &table,
             hooks: &hooks,
         };

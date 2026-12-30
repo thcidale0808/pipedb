@@ -39,6 +39,14 @@ impl ColumnFile<'_> {
         column_type: ColumnType,
         values: impl IntoIterator<Item = V>,
     ) -> Result<()> {
+        fs::write(self.0, Self::encode(column_type, values)?).at(self.0)
+    }
+
+    /// The contents of a file with validated values in order.
+    pub(crate) fn encode<V: Into<Input>>(
+        column_type: ColumnType,
+        values: impl IntoIterator<Item = V>,
+    ) -> Result<Vec<u8>> {
         let mut payload = Vec::new();
         let mut row_count: u64 = 0;
         for value in values {
@@ -64,7 +72,7 @@ impl ColumnFile<'_> {
         data.push(Self::type_code(column_type));
         data.extend(row_count.to_le_bytes());
         Self::compress(&payload, &mut data, u32::MAX as usize)?;
-        fs::write(self.0, data).at(self.0)
+        Ok(data)
     }
 
     /// Append the zlib stream of `payload` to `data`, handing the library at most `call_limit`
@@ -123,27 +131,28 @@ impl ColumnFile<'_> {
         Self::decode(&fs::read(self.0).at(self.0)?)
     }
 
-    /// Read the file as part of a Part, where a missing file or a bad path is corruption.
-    pub(crate) fn read_in_part(&self) -> Result<(ColumnType, Vec<Value>)> {
+    /// The contents of a file of a Part, where a missing file or a bad path is corruption.
+    pub(crate) fn bytes_in_part(&self) -> Result<Vec<u8>> {
         match fs::read(self.0) {
-            Ok(data) => Self::decode(&data),
-            Err(error) if Self::is_bad_path(&error) => Err(Error::corruption(format!(
-                "Missing or invalid column file {}",
-                self.0.display()
-            ))),
-            Err(error) => Err(error).at(self.0),
+            Err(error) if Self::is_bad_path(&error) => Err(self.missing()),
+            read => read.at(self.0),
         }
     }
 
+    pub(crate) fn missing(&self) -> Error {
+        let path = self.0.display();
+        Error::corruption(format!("Missing or invalid column file {path}"))
+    }
+
     /// The errors that Python raises for a missing column file or an invalid path.
-    pub(crate) fn is_bad_path(error: &io::Error) -> bool {
+    fn is_bad_path(error: &io::Error) -> bool {
         matches!(
             error.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory
         )
     }
 
-    fn decode(data: &[u8]) -> Result<(ColumnType, Vec<Value>)> {
+    pub(crate) fn decode(data: &[u8]) -> Result<(ColumnType, Vec<Value>)> {
         let Some((header, body)) = data.split_first_chunk::<HEADER_SIZE>() else {
             return Err(Error::corruption("Truncated column file header"));
         };

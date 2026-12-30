@@ -5,14 +5,17 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use serde_json::{Value as Json, json};
 
 use crate::core::fsync::Fsync;
 use crate::core::hooks::{Hooks, Step};
-use crate::core::jsonl::{JsonlFile, Record, Records};
+use crate::core::jsonl::{JsonlFile, Record};
 use crate::core::python::{PyJson, PyPath};
+use crate::core::remote::owner::Ownership;
+use crate::core::stream::{STREAMS_FILENAME, StreamStore};
 use crate::error::{Code, Error, IoContext, Result};
 use crate::types::{Row, Value};
 
@@ -30,6 +33,53 @@ pub(crate) struct Directory<'a>(pub &'a Path);
 impl Directory<'_> {
     pub fn sync(&self) -> Result<()> {
         File::open(self.0).at(self.0)?.fsync().unnamed()
+    }
+}
+
+/// Replace the contents of a file, so that a crash leaves the old ones or the new ones.
+pub(crate) fn replace_file(path: &Path, data: &[u8]) -> Result<()> {
+    let temporary = path.with_extension("tmp");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&temporary)
+        .at(&temporary)?;
+    file.write_all(data).unnamed()?;
+    file.fsync().unnamed()?;
+    fs::rename(&temporary, path).at(&temporary)?;
+    path.parent().map_or(Ok(()), |dir| Directory(dir).sync())
+}
+
+/// What a record that commits something needs besides being appended to its file.
+#[derive(Debug, Clone)]
+pub(crate) enum Commit {
+    /// Nothing: the file is synced.
+    Local,
+    /// Proof that this process still owns the Parts on S3, which another data directory may
+    /// otherwise already use.
+    Confirm(Arc<Ownership>),
+    /// To be published, with everything appended before it.
+    Publish(Arc<Ownership>),
+}
+
+impl Commit {
+    /// Call it right before the append.
+    pub fn before(&self) -> Result<()> {
+        match self {
+            Self::Local | Self::Publish(_) => Ok(()),
+            Self::Confirm(owner) => owner.publish(),
+        }
+    }
+
+    /// Call it after the append, and before anyone is told of the commit.
+    pub fn after(&self) -> Result<()> {
+        match self {
+            Self::Local => Ok(()),
+            // Only does something if the append took suspiciously long.
+            Self::Confirm(owner) => owner.confirm(),
+            Self::Publish(owner) => owner.publish(),
+        }
     }
 }
 
@@ -77,49 +127,45 @@ impl RecoveryState {
 #[derive(Debug, Clone)]
 struct RecoveryFile {
     path: PathBuf,
-    log_path: PathBuf,
-    parts_path: PathBuf,
+    log: JsonlFile,
+    parts: JsonlFile,
+    /// Set if this file is not on disk but part of what the owner publishes.
+    remote: Option<Arc<Ownership>>,
     hooks: Hooks,
 }
 
 impl RecoveryFile {
-    fn new(directory: &Path, hooks: Hooks) -> Self {
-        Self {
-            path: directory.join(RECOVERY_FILENAME),
-            log_path: directory.join(LOG_FILENAME),
-            parts_path: directory.join(PARTS_FILENAME),
-            hooks,
+    fn write(&self, state: &RecoveryState) -> Result<()> {
+        let data =
+            serde_json::to_vec(&state.0).map_err(|error| Error::internal(error.to_string()))?;
+        match &self.remote {
+            Some(owner) => owner.set_recovery(data),
+            None => replace_file(&self.path, &data),
         }
     }
 
-    fn append_offset(&self, path: &Path) -> Result<u64> {
-        self.hooks.hit(Step::AppendOffset(path))?;
-        let file = JsonlFile::open_file(path).at(path)?;
-        let size = file.metadata().unnamed()?.len();
-        JsonlFile::complete_end(&file, size).unnamed()
+    /// The contents of the file, or None if there is none.
+    fn contents(&self) -> Result<Option<Vec<u8>>> {
+        if let Some(owner) = &self.remote {
+            return Ok(Some(owner.recovery()?).filter(|data| !data.is_empty()));
+        }
+        match fs::read(&self.path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            read => read.map(Some).at(&self.path),
+        }
     }
 
-    fn records_from(&self, path: &Path, offset: u64) -> Result<Records> {
-        JsonlFile::with_hooks(path, self.hooks.clone()).records_from(offset)
-    }
-
-    fn write(&self, state: &RecoveryState) -> Result<()> {
-        let temporary = self.path.with_extension("tmp");
-        let data =
-            serde_json::to_vec(&state.0).map_err(|error| Error::internal(error.to_string()))?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&temporary)
-            .at(&temporary)?;
-        file.write_all(&data).unnamed()?;
-        file.fsync().unnamed()?;
-        fs::rename(&temporary, &self.path).at(&temporary)?;
-        self.sync_parent()
+    fn exists(&self) -> Result<bool> {
+        match &self.remote {
+            Some(_) => Ok(self.contents()?.is_some()),
+            None => Ok(self.path.exists()),
+        }
     }
 
     fn sync_parent(&self) -> Result<()> {
+        if self.remote.is_some() {
+            return Ok(());
+        }
         self.path
             .parent()
             .map_or(Ok(()), |dir| Directory(dir).sync())
@@ -130,13 +176,9 @@ impl RecoveryFile {
     }
 
     fn read(&self) -> Result<RecoveryState> {
-        let data = match fs::read(&self.path) {
-            Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                return Err(self.corrupt("invalid recovery file"));
-            }
-            Err(error) => return Err(error).at(&self.path),
-        };
+        let data = self
+            .contents()?
+            .ok_or_else(|| self.corrupt("invalid recovery file"))?;
         let state: Json =
             serde_json::from_slice(&data).map_err(|_| self.corrupt("invalid recovery file"))?;
 
@@ -172,12 +214,12 @@ impl RecoveryFile {
         Ok(RecoveryState(record(state)))
     }
 
-    fn bootstrap(&self, table_paths: &[PathBuf]) -> Result<()> {
-        if self.path.exists() {
+    fn bootstrap(&self, tables: [&JsonlFile; 3]) -> Result<()> {
+        if self.exists()? {
             return Ok(());
         }
-        for path in table_paths {
-            if self.append_offset(path)? > 0 {
+        for table in tables {
+            if table.append_offset()? > 0 {
                 return Err(self.corrupt("missing recovery file for existing records"));
             }
         }
@@ -192,7 +234,7 @@ impl RecoveryFile {
         if state.entries().contains_key(&key) {
             self.sync_parent()?;
         } else {
-            let offset = self.append_offset(&self.log_path)?;
+            let offset = self.log.append_offset()?;
             state
                 .entries_mut()
                 .insert(key, json!({"log": offset, "parts": {}}));
@@ -204,7 +246,7 @@ impl RecoveryFile {
 
     fn add_part(&self, op_id: u64, part_id: &str) -> Result<()> {
         let mut state = self.read()?;
-        let offset = self.append_offset(&self.parts_path);
+        let offset = self.parts.append_offset();
         let entry = state
             .entries_mut()
             .get_mut(&op_id.to_string())
@@ -265,9 +307,9 @@ struct SystemTable<R> {
 }
 
 impl<R: Rules> SystemTable<R> {
-    fn new(path: PathBuf, recovery: Option<RecoveryFile>, hooks: Hooks) -> Self {
+    fn new(file: JsonlFile, recovery: Option<RecoveryFile>) -> Self {
         Self {
-            file: JsonlFile::with_hooks(path, hooks),
+            file,
             recovery,
             records: None,
             rules: PhantomData,
@@ -456,6 +498,7 @@ impl Catalog {
 #[derive(Debug)]
 pub struct OperationLog {
     table: SystemTable<LogRules>,
+    commit: Commit,
     hooks: Hooks,
 }
 
@@ -488,9 +531,13 @@ impl OperationLog {
         let committed = status == "committed";
         if committed {
             self.hooks.hit(Step::Committing(op_id))?;
+            self.commit.before()?;
         }
         self.table
             .append(record(json!({"op_id": op_id, "status": status})))?;
+        if committed {
+            self.commit.after()?;
+        }
         match &self.table.recovery {
             // The commit is durable. An interrupted cleanup can be retried at startup.
             Some(recovery) if committed => match recovery.clear(op_id) {
@@ -508,6 +555,7 @@ impl OperationLog {
 #[derive(Debug)]
 pub struct PartRegistry {
     table: SystemTable<PartRules>,
+    commit: Commit,
     hooks: Hooks,
 }
 
@@ -560,6 +608,7 @@ impl PartRegistry {
             return Err(Error::validation("Merge inputs are no longer Active Parts"));
         };
         let order = Self::order(first, &records[first]).to_owned();
+        self.commit.before()?;
         self.table.append(record(json!({
             "part_id": part_id,
             "active": true,
@@ -567,6 +616,7 @@ impl PartRegistry {
             "order": order,
             "replaces": replaced,
         })))?;
+        self.commit.after()?;
         self.hooks.hit(Step::PartsReplaced(part_id))
     }
 
@@ -611,34 +661,61 @@ pub struct SystemTables {
     pub log: OperationLog,
     pub parts: PartRegistry,
     recovery: RecoveryFile,
+    streams: StreamStore,
 }
 
 impl SystemTables {
-    fn new(system_dir: &Path, hooks: Hooks) -> Self {
-        let recovery = RecoveryFile::new(system_dir, hooks.clone());
+    /// The System Tables whose files `open` finds by name.
+    fn new(open: impl Fn(&str) -> JsonlFile, commit: Commit, hooks: Hooks) -> Self {
+        let recovery = RecoveryFile {
+            path: open(RECOVERY_FILENAME).path().to_owned(),
+            log: open(LOG_FILENAME),
+            parts: open(PARTS_FILENAME),
+            remote: match &commit {
+                Commit::Publish(owner) => Some(owner.clone()),
+                Commit::Local | Commit::Confirm(_) => None,
+            },
+            hooks: hooks.clone(),
+        };
         Self {
             main: Catalog {
-                table: SystemTable::new(system_dir.join(CATALOG_FILENAME), None, hooks.clone()),
+                table: SystemTable::new(open(CATALOG_FILENAME), None),
                 hooks: hooks.clone(),
             },
             log: OperationLog {
-                table: SystemTable::new(
-                    recovery.log_path.clone(),
-                    Some(recovery.clone()),
-                    hooks.clone(),
-                ),
+                table: SystemTable::new(recovery.log.clone(), Some(recovery.clone())),
+                commit: commit.clone(),
                 hooks: hooks.clone(),
             },
             parts: PartRegistry {
-                table: SystemTable::new(
-                    recovery.parts_path.clone(),
-                    Some(recovery.clone()),
-                    hooks.clone(),
-                ),
+                table: SystemTable::new(recovery.parts.clone(), Some(recovery.clone())),
+                commit: commit.clone(),
                 hooks,
             },
             recovery,
+            streams: StreamStore {
+                file: open(STREAMS_FILENAME),
+                commit,
+            },
         }
+    }
+
+    /// Whether a data directory has any of the System Tables.
+    pub(crate) fn exist(data_dir: &Path) -> bool {
+        let system_dir = data_dir.join("_system");
+        [
+            CATALOG_FILENAME,
+            LOG_FILENAME,
+            PARTS_FILENAME,
+            RECOVERY_FILENAME,
+            STREAMS_FILENAME,
+        ]
+        .iter()
+        .any(|name| system_dir.join(name).symlink_metadata().is_ok())
+    }
+
+    pub(crate) fn streams(&self) -> &StreamStore {
+        &self.streams
     }
 
     pub fn bootstrap(data_dir: &Path) -> Result<Self> {
@@ -646,6 +723,28 @@ impl SystemTables {
     }
 
     pub fn bootstrap_with(data_dir: &Path, hooks: Hooks) -> Result<Self> {
+        Self::bootstrap_local(data_dir, Commit::Local, hooks)
+    }
+
+    /// The System Tables that `owner` publishes, which are empty in a new Database.
+    pub(crate) fn bootstrap_published(owner: &Arc<Ownership>, hooks: Hooks) -> Result<Self> {
+        let open = |name: &str| JsonlFile::published(owner.clone(), name, hooks.clone());
+        let tables = Self::new(open, Commit::Publish(owner.clone()), hooks.clone());
+        tables.bootstrap_recovery()?;
+        Ok(tables)
+    }
+
+    fn bootstrap_recovery(&self) -> Result<()> {
+        let tables = [
+            &self.main.table.file,
+            &self.log.table.file,
+            &self.parts.table.file,
+        ];
+        self.recovery.bootstrap(tables)
+    }
+
+    /// The System Tables in a data directory, created if there are none.
+    pub(crate) fn bootstrap_local(data_dir: &Path, commit: Commit, hooks: Hooks) -> Result<Self> {
         let system_dir = data_dir.join("_system");
         // Whatever is already there is left to the opening of the System Tables to reject.
         if system_dir.symlink_metadata().is_err() {
@@ -662,8 +761,9 @@ impl SystemTables {
                 _ => {}
             }
         }
-        let tables = Self::new(&system_dir, hooks);
-        tables.recovery.bootstrap(&table_paths)?;
+        let open = |name: &str| JsonlFile::with_hooks(system_dir.join(name), hooks.clone());
+        let tables = Self::new(open, commit, hooks.clone());
+        tables.bootstrap_recovery()?;
         Ok(tables)
     }
 
@@ -700,13 +800,13 @@ impl SystemTables {
     }
 
     fn recover_entries(&mut self, entries: &Record, require_failed: bool) -> Result<()> {
-        let log = self.recovery.log_path.clone();
-        let parts = self.recovery.parts_path.clone();
+        let log = self.recovery.log.clone();
+        let parts = self.recovery.parts.clone();
         let offset = |value: Option<&Json>| value.and_then(|v| PyJson(v).unsigned()).unwrap_or(0);
 
         let first = entries.values().map(|entry| offset(entry.get("log"))).min();
         let mut operations = Folded::new();
-        for record in self.recovery.records_from(&log, first.unwrap_or(0))? {
+        for record in log.records_from(first.unwrap_or(0))? {
             let record = record?;
             let op_id = PyJson(record.get("op_id").unwrap_or(&Json::Null)).text();
             if entries.contains_key(&op_id) {
@@ -744,7 +844,7 @@ impl SystemTables {
         // Merged Parts that replaced their inputs, which commits their Operation.
         let mut published = HashSet::new();
         if let Some(&first) = part_offsets.values().min() {
-            for record in self.recovery.records_from(&parts, first)? {
+            for record in parts.records_from(first)? {
                 let record = record?;
                 if let Some(part_id) = record.get("part_id").and_then(Json::as_str)
                     && part_offsets.contains_key(part_id)
@@ -796,8 +896,8 @@ impl SystemTables {
         }
 
         // A previous process may have died after writing a complete line but before syncing it.
-        for path in [&log, &parts] {
-            JsonlFile::open_file(path).at(path)?.fsync().unnamed()?;
+        for file in [&log, &parts] {
+            file.sync()?;
         }
         Ok(())
     }

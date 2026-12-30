@@ -3,17 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value as Json, json};
 
 use crate::core::jsonl::{JsonlFile, Record};
 use crate::core::python::{PyJson, PyRepr};
-use crate::core::system::Directory;
+use crate::core::system::{Commit, Directory};
 use crate::error::{Error, Result};
 
-const STREAMS_FILENAME: &str = "streams.jsonl";
+pub(crate) const STREAMS_FILENAME: &str = "streams.jsonl";
 
 /// The longest topic name Kafka accepts.
 const MAX_TOPIC_LENGTH: usize = 249;
@@ -354,22 +353,22 @@ impl StreamDef {
     }
 }
 
-/// The saved definitions of a data directory whose lock is held. A directory without any has no
-/// file.
-pub(crate) struct StreamStore<'a>(pub &'a Path);
+/// The saved definitions of a Database that this process owns. A data directory without any has
+/// no file.
+#[derive(Debug)]
+pub(crate) struct StreamStore {
+    pub file: JsonlFile,
+    pub commit: Commit,
+}
 
-impl StreamStore<'_> {
-    fn file(&self) -> JsonlFile {
-        JsonlFile::new(self.0.join("_system").join(STREAMS_FILENAME))
-    }
-
+impl StreamStore {
     /// The Streams in the order they were created.
     pub fn list(&self) -> Result<Vec<StreamDef>> {
-        let file = self.file();
-        file.records()?
+        self.file
+            .records()?
             .map(|record| {
                 StreamDef::from_record(&record?).ok_or_else(|| {
-                    let path = file.path().display();
+                    let path = self.file.path().display();
                     Error::corruption(format!("{path}: invalid Stream definition"))
                 })
             })
@@ -378,15 +377,26 @@ impl StreamStore<'_> {
 
     /// Save a definition durably.
     pub fn add(&self, stream: &StreamDef) -> Result<()> {
-        self.file().append(&stream.to_record())?;
-        // The first Stream creates the file.
-        Directory(&self.0.join("_system")).sync()
+        self.commit.before()?;
+        self.file.append(&stream.to_record())?;
+        if let Some(system_dir) = self.file.directory() {
+            // The first Stream creates the file.
+            Directory(system_dir).sync()?;
+        }
+        self.commit.after()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store(data_dir: &std::path::Path) -> StreamStore {
+        StreamStore {
+            file: JsonlFile::new(data_dir.join("_system").join(STREAMS_FILENAME)),
+            commit: Commit::Local,
+        }
+    }
 
     fn options(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -407,7 +417,7 @@ mod tests {
     fn a_definition_is_read_back_as_it_was_saved() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("_system")).unwrap();
-        let store = StreamStore(dir.path());
+        let store = store(dir.path());
         assert!(store.list().unwrap().is_empty());
         let first = define("a.b-c_1", &[("brokers", "x:1,y:2"), ("group_id", "g")]).unwrap();
         let second = StreamDef {
@@ -453,7 +463,7 @@ mod tests {
         let path = dir.path().join("_system/streams.jsonl");
         std::fs::write(path, format!("{line}\n")).unwrap();
         let expected = define("a", &[("brokers", "x:1"), ("group_id", "g")]).unwrap();
-        assert_eq!(StreamStore(dir.path()).list().unwrap(), [expected]);
+        assert_eq!(store(dir.path()).list().unwrap(), [expected]);
     }
 
     #[test]
@@ -561,7 +571,7 @@ mod tests {
                 format!("{line}\n"),
             )
             .unwrap();
-            let error = StreamStore(dir.path()).list().unwrap_err();
+            let error = store(dir.path()).list().unwrap_err();
             assert_eq!(error.code, crate::error::Code::DataCorrupt);
         }
     }

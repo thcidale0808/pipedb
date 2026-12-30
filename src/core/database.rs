@@ -1,9 +1,9 @@
-//! The Database: a data directory opened under its lock, where Tables are created, rows are
-//! inserted and scans start.
+//! The Database: opened by one process at a time, where Tables are created, rows are inserted and
+//! scans start.
 
 use std::cell::RefCell;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -14,9 +14,14 @@ use crate::core::insert::Insertion;
 use crate::core::lock::DirLock;
 use crate::core::merge::{self, MergeOperation, PartMerge};
 use crate::core::python::{PyPath, PyRepr};
+use crate::core::remote::bucket::Bucket;
+use crate::core::remote::files::PartFiles;
+use crate::core::remote::hybrid::HybridClaim;
+use crate::core::remote::owner::{FullClaim, Ownership};
+use crate::core::remote::{S3Options, Storage};
 use crate::core::scan::SnapshotScan;
-use crate::core::stream::{StreamDef, StreamEngine, StreamStore, TableOptions};
-use crate::core::system::SystemTables;
+use crate::core::stream::{StreamDef, StreamEngine, TableOptions};
+use crate::core::system::{Commit, SystemTables};
 use crate::error::{Code, Error, Result};
 use crate::types::{ColumnType, Identifier, Input, Row, Value};
 
@@ -38,7 +43,7 @@ pub struct PartStats {
 #[derive(Debug, Clone)]
 pub struct PartEntry {
     pub part_id: String,
-    /// Relative to the data directory.
+    /// Relative to the data directory, or to the prefix on S3.
     pub path: String,
     pub row_count: u64,
     pub stats: Option<PartStats>,
@@ -56,17 +61,18 @@ pub trait Catalog {
 /// Lets lazy rows fail with `LOCKED` once their Database closes.
 #[derive(Debug, Clone)]
 pub struct OpenGuard {
-    data_dir: PathBuf,
+    storage: Arc<Storage>,
     closed: Arc<AtomicBool>,
+    owner: Option<Arc<Ownership>>,
 }
 
 impl OpenGuard {
     pub fn check(&self) -> Result<()> {
         if self.closed.load(Ordering::SeqCst) {
-            let message = format!("Database is closed: {}", self.data_dir.display());
+            let message = format!("Database is closed: {}", self.storage);
             return Err(Error::new(Code::Locked, message));
         }
-        Ok(())
+        self.owner.as_ref().map_or(Ok(()), |owner| owner.check())
     }
 }
 
@@ -79,7 +85,8 @@ type StreamListener = Box<dyn Fn(StreamDef) + Send>;
 /// What an Operation needs exclusive access to.
 struct State {
     system: SystemTables,
-    lock: DirLock,
+    /// None if there is no data directory.
+    lock: Option<DirLock>,
     stream_listener: Option<StreamListener>,
     copies: CopyProgress,
 }
@@ -114,7 +121,10 @@ impl Catalog for SystemCatalog<'_> {
 
 /// Shared between connection threads, so it must stay `Send + Sync`.
 pub struct Database {
-    data_dir: PathBuf,
+    storage: Arc<Storage>,
+    files: PartFiles,
+    /// Set if any of the data is on S3.
+    owner: Option<Arc<Ownership>>,
     closed: Arc<AtomicBool>,
     /// The operation lock, over what Operations change.
     state: Mutex<State>,
@@ -131,14 +141,128 @@ impl Database {
 
     /// [`Database::open`] with hooks for tests.
     pub fn open_with(path: &Path, hooks: Hooks) -> Result<Self> {
+        Self::open_storage_with(&Storage::Local(path.to_owned()), hooks)
+    }
+
+    /// Open the Database in `storage`, or create it, and recover its System Tables.
+    ///
+    /// Fails before it writes anything if a Database is there that has another
+    /// [`Storage`], and with `LOCKED` if another process has it open. If the last process to use
+    /// a Database on S3 did not close it, this waits until its lease has ended.
+    pub fn open_storage(storage: &Storage) -> Result<Self> {
+        Self::open_storage_with(storage, Hooks::default())
+    }
+
+    /// [`Database::open_storage`] with hooks for tests.
+    pub fn open_storage_with(storage: &Storage, hooks: Hooks) -> Result<Self> {
+        match storage {
+            Storage::Local(path) => Self::open_local(path, hooks),
+            Storage::Hybrid(path, options) => {
+                options.validate()?;
+                // What the directory says is checked before the first request.
+                HybridClaim::read(&PyPath(path).absolute()?, options)?;
+                Self::open_hybrid(path, options, Bucket::connect(options)?, hooks)
+            }
+            Storage::S3(options) => {
+                options.validate()?;
+                Self::open_s3(options, Bucket::connect(options)?, hooks)
+            }
+        }
+    }
+
+    fn open_local(path: &Path, hooks: Hooks) -> Result<Self> {
         let data_dir = PyPath(path).absolute()?;
-        PyPath(&data_dir).mkdir_parents(true)?;
-        let mut lock = DirLock::new(&data_dir);
-        lock.acquire()?;
+        HybridClaim::check_local(&data_dir)?;
+        let lock = Self::lock_directory(&data_dir)?;
+        HybridClaim::check_local(&data_dir)?;
         let mut system = SystemTables::bootstrap_with(&data_dir, hooks.clone())?;
         system.recover()?;
-        Ok(Self {
-            data_dir,
+        let files = PartFiles::local(&data_dir);
+        let storage = Storage::Local(data_dir);
+        Ok(Self::opened(
+            storage,
+            files,
+            system,
+            Some(lock),
+            None,
+            hooks,
+        ))
+    }
+
+    pub(crate) fn open_hybrid(
+        path: &Path,
+        options: &S3Options,
+        bucket: Bucket,
+        hooks: Hooks,
+    ) -> Result<Self> {
+        let data_dir = PyPath(path).absolute()?;
+        let claim = HybridClaim::read(&data_dir, options)?;
+        Ownership::inspect(&bucket, &claim)?;
+        // Nothing has been written before this.
+        let lock = Self::lock_directory(&data_dir)?;
+        let claim = HybridClaim::read(&data_dir, options)?;
+        let owner = Ownership::acquire(Arc::new(bucket), claim, options.lease, hooks.clone())?;
+        let open = || -> Result<SystemTables> {
+            HybridClaim::claimed(&data_dir, owner.epoch())?;
+            let commit = Commit::Confirm(owner.clone());
+            let mut system = SystemTables::bootstrap_local(&data_dir, commit, hooks.clone())?;
+            system.recover()?;
+            Ok(system)
+        };
+        let system = open().inspect_err(|_| owner.release())?;
+        let files = PartFiles::s3(owner.bucket().clone(), owner.epoch());
+        let storage = Storage::Hybrid(data_dir, options.clone());
+        Ok(Self::opened(
+            storage,
+            files,
+            system,
+            Some(lock),
+            Some(owner),
+            hooks,
+        ))
+    }
+
+    pub(crate) fn open_s3(options: &S3Options, bucket: Bucket, hooks: Hooks) -> Result<Self> {
+        let bucket = Arc::new(bucket);
+        let owner = Ownership::acquire(bucket, FullClaim, options.lease, hooks.clone())?;
+        let open = || -> Result<SystemTables> {
+            let mut system = SystemTables::bootstrap_published(&owner, hooks.clone())?;
+            system.recover()?;
+            owner.publish()?;
+            Ok(system)
+        };
+        let system = open().inspect_err(|_| owner.release())?;
+        let files = PartFiles::s3(owner.bucket().clone(), owner.epoch());
+        let storage = Storage::S3(options.clone());
+        Ok(Self::opened(
+            storage,
+            files,
+            system,
+            None,
+            Some(owner),
+            hooks,
+        ))
+    }
+
+    fn lock_directory(data_dir: &Path) -> Result<DirLock> {
+        PyPath(data_dir).mkdir_parents(true)?;
+        let mut lock = DirLock::new(data_dir);
+        lock.acquire()?;
+        Ok(lock)
+    }
+
+    fn opened(
+        storage: Storage,
+        files: PartFiles,
+        system: SystemTables,
+        lock: Option<DirLock>,
+        owner: Option<Arc<Ownership>>,
+        hooks: Hooks,
+    ) -> Self {
+        Self {
+            storage: Arc::new(storage),
+            files,
+            owner,
             closed: Arc::default(),
             merging: Mutex::default(),
             state: Mutex::new(State {
@@ -148,7 +272,7 @@ impl Database {
                 copies: CopyProgress::default(),
             }),
             hooks,
-        })
+        }
     }
 
     fn lock_state(&self) -> MutexGuard<'_, State> {
@@ -177,7 +301,7 @@ impl Database {
     ) -> Result<u64> {
         let mut state = self.open_state()?;
         TableCreation {
-            data_dir: &self.data_dir,
+            files: &self.files,
             system: &mut state.system,
             hooks: &self.hooks,
         }
@@ -203,8 +327,7 @@ impl Database {
         let mut state = self.open_state()?;
         let table = TableDef::find(&mut state.system, &stream.table)?;
         let mut stream = stream.clone();
-        let store = StreamStore(&self.data_dir);
-        let saved = store.list()?;
+        let saved = state.system.streams().list()?;
         if let StreamEngine::Table(options) = &mut stream.engine {
             let source = TableDef::find(&mut state.system, &stream.source)?;
             // Inserts commit under this lock, so each has either committed or gets a later ID.
@@ -238,7 +361,7 @@ impl Database {
             }
         }
         Self::reject_cycle(&stream, &saved)?;
-        store.add(&stream)?;
+        state.system.streams().add(&stream)?;
         if let Some(listener) = &state.stream_listener {
             listener(stream);
         }
@@ -285,7 +408,7 @@ impl Database {
     /// the next one.
     pub(crate) fn read_copy(&self, batch: &mut CopyBatch) -> Result<Vec<Row>> {
         let reader = PartMerge {
-            data_dir: &self.data_dir,
+            files: &self.files,
             table: &batch.source,
             hooks: &self.hooks,
         };
@@ -327,15 +450,14 @@ impl Database {
 
     /// The saved Streams, in the order they were created.
     pub fn streams(&self) -> Result<Vec<StreamDef>> {
-        let _state = self.open_state()?;
-        StreamStore(&self.data_dir).list()
+        self.open_state()?.system.streams().list()
     }
 
     /// Tell `listener` of every saved Stream now, and of each one created later, so that it hears
     /// of each exactly once. It runs under the operation lock, so it must not use this Database.
     pub fn watch_streams(&self, listener: impl Fn(StreamDef) + Send + 'static) -> Result<()> {
         let mut state = self.open_state()?;
-        for stream in StreamStore(&self.data_dir).list()? {
+        for stream in state.system.streams().list()? {
             listener(stream);
         }
         state.stream_listener = Some(Box::new(listener));
@@ -378,7 +500,7 @@ impl Database {
 
     fn insertion<'a>(&'a self, state: &'a mut State) -> Insertion<'a> {
         Insertion {
-            data_dir: &self.data_dir,
+            files: &self.files,
             system: &mut state.system,
             hooks: &self.hooks,
         }
@@ -391,7 +513,7 @@ impl Database {
             let parts = SystemCatalog(RefCell::new(system)).active_parts(table)?;
             Ok((definition, parts))
         })?;
-        let scan = SnapshotScan::new(&self.data_dir, &definition, parts, columns, None)?;
+        let scan = SnapshotScan::new(&self.files, &definition, parts, columns, None)?;
         Ok(scan
             .with_hooks(self.hooks.clone())
             .guarded(self.open_guard()))
@@ -446,24 +568,20 @@ impl Database {
     /// Operation ID. The caller holds `merging`.
     fn apply_merge(&self, table: &TableDef, inputs: &[PartEntry]) -> Result<u64> {
         let merge = PartMerge {
-            data_dir: &self.data_dir,
+            files: &self.files,
             table,
             hooks: &self.hooks,
         };
         let rows = merge.read(inputs)?;
-        let operation = MergeOperation::start(
-            &mut self.open_state()?.system,
-            &self.data_dir,
-            &table.name,
-            inputs,
-        )?;
+        let operation =
+            MergeOperation::start(&mut self.open_state()?.system, &self.files, table, inputs)?;
         let written = merge.write(operation.path(), rows);
 
         // The Database cannot have closed, which waits for this merge.
         let system = &mut self.lock_state().system;
         let published = written.and_then(|stats| operation.publish(system, &stats));
         if let Err(error) = published {
-            operation.abandon(system, &self.data_dir);
+            operation.abandon(system, &self.files, table);
             return Err(error);
         }
         Ok(operation.op_id())
@@ -471,8 +589,23 @@ impl Database {
 
     pub fn open_guard(&self) -> OpenGuard {
         OpenGuard {
-            data_dir: self.data_dir.clone(),
+            storage: self.storage.clone(),
             closed: self.closed.clone(),
+            owner: self.owner.clone(),
+        }
+    }
+
+    /// Fail with `LOCKED` if another process may have this Database by now. One on S3 can be
+    /// taken over from a process that was silent for too long, such as a suspended one.
+    pub(crate) fn confirm_ownership(&self) -> Result<()> {
+        self.owner.as_ref().map_or(Ok(()), |owner| owner.confirm())
+    }
+
+    /// Call `listener` with the reason if another process takes this Database over, after which
+    /// every use of it fails with `LOCKED`. That only happens to one on S3.
+    pub fn when_lost(&self, listener: impl FnOnce(&str) + Send + 'static) {
+        if let Some(owner) = &self.owner {
+            owner.when_lost(Box::new(listener));
         }
     }
 
@@ -481,16 +614,33 @@ impl Database {
         self.hooks.clone()
     }
 
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
+    #[cfg(test)]
+    pub(crate) fn stop_renewing(&self) {
+        if let Some(owner) = &self.owner {
+            owner.stop_renewing();
+        }
     }
 
-    /// Release the data directory lock, once any merge has finished.
+    pub(crate) fn files(&self) -> &PartFiles {
+        &self.files
+    }
+
+    pub fn storage(&self) -> &Storage {
+        &self.storage
+    }
+
+    /// Let other processes open the Database, once any merge has finished.
     pub fn close(&self) {
         let _merging = self.merging.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state = self.lock_state();
         state.stream_listener = None;
-        state.lock.release();
+        // The data directory last, which protects what a hybrid Database still writes there.
+        if let Some(owner) = &self.owner {
+            owner.release();
+        }
+        if let Some(lock) = &mut state.lock {
+            lock.release();
+        }
         self.closed.store(true, Ordering::SeqCst);
     }
 }

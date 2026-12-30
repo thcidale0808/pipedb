@@ -49,8 +49,14 @@ pub struct Serving {
 
 impl Serving {
     pub fn start(dir: &Path) -> Self {
+        Self::start_on(dir, &["data"], "data")
+    }
+
+    /// `pipedb serve` with `args` in `dir`, which calls its Database `name`.
+    pub fn start_on(dir: &Path, args: &[&str], name: &str) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pipedb"))
-            .args(["serve", "data", "--port", "0"])
+            .args(["serve", "--port", "0"])
+            .args(args)
             .current_dir(dir)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -71,7 +77,7 @@ impl Serving {
             .read_line(&mut banner)
             .unwrap();
         let address = banner
-            .strip_prefix("Serving data on ")
+            .strip_prefix(&format!("Serving {name} on "))
             .and_then(|rest| rest.strip_suffix(" (Ctrl-C stops)\n"))
             .unwrap_or_else(|| panic!("{banner:?} {}", log.lock().unwrap()))
             .to_string();
@@ -86,6 +92,20 @@ impl Serving {
     pub fn kill(mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
+    }
+
+    /// Send a signal, such as `SIGSTOP`.
+    #[allow(dead_code)] // only the S3 tests use it
+    pub fn signal(&self, signal: i32) {
+        // SAFETY: it only sends a signal to a child that has not been waited for.
+        let sent = unsafe { libc::kill(self.child.id() as i32, signal) };
+        assert_eq!(sent, 0);
+    }
+
+    /// Wait for the process to end by itself, and return its exit code.
+    #[allow(dead_code)] // only the S3 tests use it
+    pub fn exit_code(&mut self) -> Option<i32> {
+        self.child.wait().unwrap().code()
     }
 
     pub fn client(&self) -> Client {

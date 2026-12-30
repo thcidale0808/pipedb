@@ -5,11 +5,13 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pipedb::core::database::Database;
 use pipedb::core::python::PyRepr;
+use pipedb::core::remote::{S3Options, Storage};
 use pipedb::error::{Code, Error, Result};
 use pipedb::merge::MergeRunner;
 use pipedb::pg::server::{DEFAULT_PORT, Limits, Log, Server, ShutdownHandle, os_error_message};
@@ -17,17 +19,28 @@ use pipedb::stream::runner::StreamRunner;
 use pipedb::types::Value;
 
 const USAGE: &str = "usage: pipedb [-h] {serve,demo} ...";
-const SERVE_USAGE: &str = "usage: pipedb serve [-h] [--port PORT] [--log-queries] DATA_DIR";
+const SERVE_USAGE: &str = "\
+usage: pipedb serve [-h] [--port PORT] [--log-queries] [--storage {local,hybrid,s3}]
+                    [--s3-bucket BUCKET] [--s3-region REGION] [--s3-prefix PREFIX]
+                    [--s3-endpoint URL]
+                    [DATA_DIR]";
 const DEMO_USAGE: &str = "usage: pipedb demo [-h]";
 
 const SERVE_HELP: &str = "
 positional arguments:
-  DATA_DIR
+  DATA_DIR              required, except with --storage s3, which has none
 
 options:
-  -h, --help     show this help message and exit
-  --port PORT    default: 5432; 0 picks a free port
-  --log-queries  log the SQL that clients send to stderr
+  -h, --help            show this help message and exit
+  --port PORT           default: 5432; 0 picks a free port
+  --log-queries         log the SQL that clients send to stderr
+  --storage {local,hybrid,s3}
+                        default: local, with everything in DATA_DIR; hybrid keeps
+                        the Tables' Parts on S3, and s3 keeps everything there
+  --s3-bucket BUCKET    required with hybrid and s3
+  --s3-region REGION    required with hybrid and s3
+  --s3-prefix PREFIX    required with hybrid and s3; only for this Database
+  --s3-endpoint URL     another store that speaks the S3 protocol
 ";
 
 const HELP: &str = "
@@ -49,10 +62,10 @@ pub fn run(args: &[OsString]) -> Result<()> {
     let args: Vec<Arg> = args.iter().map(Arg::new).collect();
     match CommandLine::parse(&args) {
         Ok(Command::Serve {
-            data_dir,
+            storage,
             port,
             log_queries,
-        }) => serve(&data_dir, port, log_queries),
+        }) => serve(&storage, port, log_queries),
         Ok(Command::Demo) => demo(),
         Ok(Command::Help(usage, help)) => {
             print!("{usage}\n{help}");
@@ -68,7 +81,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
 #[derive(Debug, PartialEq)]
 enum Command {
     Serve {
-        data_dir: PathBuf,
+        storage: Storage,
         port: u16,
         log_queries: bool,
     },
@@ -110,6 +123,87 @@ impl Arg {
     }
 }
 
+/// The options that say where the Database is, as they were given.
+#[derive(Default)]
+struct StorageArgs {
+    mode: Option<String>,
+    bucket: Option<String>,
+    region: Option<String>,
+    prefix: Option<String>,
+    endpoint: Option<String>,
+}
+
+impl StorageArgs {
+    const OPTIONS: [&str; 5] = [
+        "--storage",
+        "--s3-bucket",
+        "--s3-region",
+        "--s3-prefix",
+        "--s3-endpoint",
+    ];
+
+    fn option(&mut self, name: &str) -> Option<&mut Option<String>> {
+        Some(match name {
+            "--storage" => &mut self.mode,
+            "--s3-bucket" => &mut self.bucket,
+            "--s3-region" => &mut self.region,
+            "--s3-prefix" => &mut self.prefix,
+            "--s3-endpoint" => &mut self.endpoint,
+            _ => return None,
+        })
+    }
+
+    /// What was asked for, or what is wrong with it.
+    fn storage(self, data_dir: Option<PathBuf>) -> std::result::Result<Storage, String> {
+        let mode = self.mode.as_deref().unwrap_or("local");
+        let data_dir = match (mode, data_dir) {
+            ("s3", Some(_)) => {
+                return Err("argument DATA_DIR: not allowed with --storage s3".to_owned());
+            }
+            ("local" | "hybrid", None) => {
+                return Err("the following arguments are required: DATA_DIR".to_owned());
+            }
+            (_, data_dir) => data_dir.unwrap_or_default(),
+        };
+        let s3 = [
+            ("--s3-bucket", &self.bucket),
+            ("--s3-region", &self.region),
+            ("--s3-prefix", &self.prefix),
+        ];
+        if mode == "local" {
+            let endpoint = ("--s3-endpoint", &self.endpoint);
+            let given = s3.iter().chain([&endpoint]).find(|(_, v)| v.is_some());
+            return match given {
+                Some((name, _)) => Err(format!("argument {name}: needs --storage hybrid or s3")),
+                None => Ok(Storage::Local(data_dir)),
+            };
+        }
+        let missing: Vec<&str> = s3
+            .iter()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| *name)
+            .collect();
+        if !missing.is_empty() {
+            let missing = missing.join(", ");
+            return Err(format!(
+                "the following arguments are required with --storage {mode}: {missing}"
+            ));
+        }
+        let mut options = S3Options::new(
+            self.bucket.unwrap_or_default(),
+            self.region.unwrap_or_default(),
+            self.prefix.unwrap_or_default(),
+        );
+        options.endpoint = self.endpoint;
+        options.validate().map_err(|error| error.message)?;
+        Ok(if mode == "s3" {
+            Storage::S3(options)
+        } else {
+            Storage::Hybrid(data_dir, options)
+        })
+    }
+}
+
 /// The command line, without the program's name.
 struct CommandLine<'a> {
     rest: std::iter::Peekable<std::slice::Iter<'a, Arg>>,
@@ -117,6 +211,7 @@ struct CommandLine<'a> {
     data_dir: Option<PathBuf>,
     port: u16,
     log_queries: bool,
+    storage: StorageArgs,
     unrecognized: Vec<&'a str>,
 }
 
@@ -128,6 +223,7 @@ impl<'a> CommandLine<'a> {
             data_dir: None,
             port: DEFAULT_PORT,
             log_queries: false,
+            storage: StorageArgs::default(),
             unrecognized: Vec::new(),
         };
         // Options may come before the command.
@@ -168,9 +264,11 @@ impl<'a> CommandLine<'a> {
                 line.unrecognized.push(&arg.text);
             }
         }
-        if serve && line.data_dir.is_none() {
-            return Err(line.error("the following arguments are required: DATA_DIR"));
-        }
+        let storage = std::mem::take(&mut line.storage);
+        let storage = serve
+            .then(|| storage.storage(line.data_dir.take()))
+            .transpose()
+            .map_err(|message| line.error(message))?;
         if !line.unrecognized.is_empty() {
             let message = format!("unrecognized arguments: {}", line.unrecognized.join(" "));
             return Err(UsageError {
@@ -178,9 +276,9 @@ impl<'a> CommandLine<'a> {
                 message,
             });
         }
-        Ok(match line.data_dir {
-            Some(data_dir) => Command::Serve {
-                data_dir,
+        Ok(match storage {
+            Some(storage) => Command::Serve {
+                storage,
                 port: line.port,
                 log_queries: line.log_queries,
             },
@@ -217,32 +315,42 @@ impl<'a> CommandLine<'a> {
                 Some((given, value)) => (given, Some(value)),
                 None => (arg, None),
             };
-            let options: &[&str] = if serve {
-                &["--help", "--port", "--log-queries"]
-            } else {
-                &["--help"]
-            };
-            let found = options
-                .iter()
-                .find(|o| given.starts_with("--") && o.starts_with(given));
-            match found {
-                Some(&name) => (name, explicit),
-                None => {
+            let options = ["--help", "--port", "--log-queries"]
+                .into_iter()
+                .chain(StorageArgs::OPTIONS)
+                .take(if serve { usize::MAX } else { 1 });
+            let found: Vec<&str> = options
+                .filter(|o| given.starts_with("--") && o.starts_with(given))
+                .collect();
+            match found[..] {
+                [name] => (name, explicit),
+                [] => {
                     self.unrecognized.push(arg);
                     return Ok(false);
+                }
+                [..] => {
+                    let found = found.join(", ");
+                    let message = format!("ambiguous option: {given} could match {found}");
+                    return Err(self.error(message));
                 }
             }
         };
         if name == "--port" {
-            let value = match explicit {
-                Some(value) => value,
-                None => self
-                    .rest
-                    .next_if(|next| !Self::is_option(&next.text))
-                    .map(|next| next.text.as_str())
-                    .ok_or_else(|| self.error("argument --port: expected one argument"))?,
-            };
+            let value = self.value(name, explicit)?;
             self.port = self.parse_port(value)?;
+            return Ok(false);
+        }
+        if StorageArgs::OPTIONS.contains(&name) {
+            let value = self.value(name, explicit)?;
+            if name == "--storage" && !matches!(value, "local" | "hybrid" | "s3") {
+                return Err(self.error(format!(
+                    "argument --storage: invalid choice: {} (choose from 'local', 'hybrid', 's3')",
+                    PyRepr(value)
+                )));
+            }
+            if let Some(option) = self.storage.option(name) {
+                *option = Some(value.to_owned());
+            }
             return Ok(false);
         }
         if let Some(value) = explicit {
@@ -255,6 +363,22 @@ impl<'a> CommandLine<'a> {
         }
         self.log_queries |= name == "--log-queries";
         Ok(name == "--help")
+    }
+
+    /// The value of an option that takes one: after its `=`, or the next argument.
+    fn value(
+        &mut self,
+        name: &str,
+        explicit: Option<&'a str>,
+    ) -> std::result::Result<&'a str, UsageError> {
+        match explicit {
+            Some(value) => Ok(value),
+            None => self
+                .rest
+                .next_if(|next| !Self::is_option(&next.text))
+                .map(|next| next.text.as_str())
+                .ok_or_else(|| self.error(format!("argument {name}: expected one argument"))),
+        }
     }
 
     /// Read a port as Python's `int()` would.
@@ -344,17 +468,14 @@ impl Interrupt {
     }
 }
 
-/// Serve the Database in `data_dir` until interrupted.
-fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
+/// Serve the Database in `storage` until interrupted, or until another process takes it over.
+fn serve(storage: &Storage, port: u16, log_queries: bool) -> Result<()> {
     let interrupt = Interrupt::install();
     let fail = |reason: String| -> ! {
-        eprintln!(
-            "Cannot serve {} on port {port}: {reason}",
-            data_dir.display()
-        );
+        eprintln!("Cannot serve {storage} on port {port}: {reason}");
         std::process::exit(1);
     };
-    let db = match Database::open(data_dir) {
+    let db = match Database::open_storage(storage) {
         Ok(db) => Arc::new(db),
         // Python shows an operating system error without a code.
         Err(error) if error.code == Code::Internal => fail(error.message),
@@ -374,11 +495,17 @@ fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
         Err(error) => fail(error.to_string()),
     };
     interrupt.stops(server.shutdown_handle());
+    let lost = Arc::new(AtomicBool::new(false));
+    let (stop, seen) = (server.shutdown_handle(), lost.clone());
+    db.when_lost(move |reason| {
+        eprintln!("Stopping: {reason}");
+        seen.store(true, Ordering::SeqCst);
+        stop.shutdown();
+    });
     let mut stdout = std::io::stdout();
     let announced = writeln!(
         stdout,
-        "Serving {} on {} (Ctrl-C stops)",
-        data_dir.display(),
+        "Serving {storage} on {} (Ctrl-C stops)",
         server.address()
     )
     .and_then(|()| stdout.flush());
@@ -390,6 +517,9 @@ fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
     streams.shutdown();
     merges.shutdown();
     db.close();
+    if lost.load(Ordering::SeqCst) {
+        std::process::exit(1);
+    }
     Ok(())
 }
 
@@ -463,7 +593,7 @@ mod tests {
 
     fn served(data_dir: &str, port: u16, log_queries: bool) -> Command {
         Command::Serve {
-            data_dir: data_dir.into(),
+            storage: Storage::Local(data_dir.into()),
             port,
             log_queries,
         }
@@ -478,7 +608,7 @@ mod tests {
             Ok(served("d", 6000, true))
         );
         assert_eq!(
-            parse("serve --po +7 --log d --port 8"),
+            parse("serve --po +7 --log d --port 8 --stor local"),
             Ok(served("d", 8, true))
         );
         assert_eq!(parse("serve -- -d"), Ok(served("-d", 5432, false)));
@@ -526,6 +656,82 @@ mod tests {
     }
 
     #[test]
+    fn storage_flags() {
+        let place = "--s3-bucket my-bucket --s3-region us-east-1 --s3-prefix a/b";
+        let options = S3Options::new("my-bucket", "us-east-1", "a/b");
+        let serve = |storage| {
+            Ok(Command::Serve {
+                storage,
+                port: DEFAULT_PORT,
+                log_queries: false,
+            })
+        };
+        assert_eq!(
+            parse("serve d --storage=local"),
+            Ok(served("d", 5432, false))
+        );
+        assert_eq!(
+            parse(&format!("serve --storage hybrid {place} d")),
+            serve(Storage::Hybrid("d".into(), options.clone()))
+        );
+        let options = S3Options {
+            endpoint: Some("http://127.0.0.1:9000".into()),
+            ..options
+        };
+        assert_eq!(
+            parse(&format!(
+                "serve --storage s3 {place} --s3-endpoint http://127.0.0.1:9000"
+            )),
+            serve(Storage::S3(options))
+        );
+
+        let error = |message: &str| Err(format!("{SERVE_USAGE}\npipedb serve: error: {message}"));
+        for (line, message) in [
+            (
+                "d --storage gcs",
+                "argument --storage: invalid choice: 'gcs' (choose from 'local', 'hybrid', 's3')",
+            ),
+            (
+                "--storage hybrid --s3-bucket b d",
+                "the following arguments are required with --storage hybrid: --s3-region, \
+                 --s3-prefix",
+            ),
+            (
+                "--storage s3",
+                "the following arguments are required with --storage s3: --s3-bucket, \
+                 --s3-region, --s3-prefix",
+            ),
+            (
+                "--storage hybrid",
+                "the following arguments are required: DATA_DIR",
+            ),
+            (
+                "--storage s3 d",
+                "argument DATA_DIR: not allowed with --storage s3",
+            ),
+            (
+                "d --s3-prefix x",
+                "argument --s3-prefix: needs --storage hybrid or s3",
+            ),
+            (
+                "d --storage local --s3-endpoint http://x",
+                "argument --s3-endpoint: needs --storage hybrid or s3",
+            ),
+            ("d --s3-p", "argument --s3-prefix: expected one argument"),
+            (
+                "d --s3 x",
+                "ambiguous option: --s3 could match --s3-bucket, --s3-region, --s3-prefix, \
+                 --s3-endpoint",
+            ),
+        ] {
+            assert_eq!(parse(&format!("serve {line}")), error(message), "{line}");
+        }
+        let line = place.replace("a/b", "/a");
+        let refused = parse(&format!("serve --storage s3 {line}")).unwrap_err();
+        assert!(refused.contains("Invalid S3 prefix '/a'"), "{refused}");
+    }
+
+    #[test]
     fn a_path_keeps_bytes_that_are_not_utf8() {
         let raw = OsString::from_vec(b"caf\xe9//./dir/".to_vec());
         let args = [
@@ -535,7 +741,11 @@ mod tests {
                 raw,
             },
         ];
-        let Ok(Command::Serve { data_dir, .. }) = CommandLine::parse(&args) else {
+        let Ok(Command::Serve {
+            storage: Storage::Local(data_dir),
+            ..
+        }) = CommandLine::parse(&args)
+        else {
             panic!("not a serve command");
         };
         assert_eq!(data_dir.as_os_str().as_bytes(), b"caf\xe9/dir");

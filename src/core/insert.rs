@@ -10,6 +10,7 @@ use crate::core::hooks::Hooks;
 use crate::core::jsonl::Record;
 use crate::core::part::Part;
 use crate::core::python::{PyJson, PyNumber, PyPath, PyRepr};
+use crate::core::remote::files::PartFiles;
 use crate::core::system::SystemTables;
 use crate::error::{Code, CsvFailure, Error, Result};
 use crate::types::{ColumnType, Input, Row, Value};
@@ -184,9 +185,9 @@ impl CsvProgress {
     }
 }
 
-/// Insert rows into Tables of a data directory whose lock is held.
+/// Insert rows into Tables of a Database that this process owns.
 pub struct Insertion<'a> {
-    pub data_dir: &'a Path,
+    pub files: &'a PartFiles,
     pub system: &'a mut SystemTables,
     pub hooks: &'a Hooks,
 }
@@ -336,11 +337,11 @@ impl Insertion<'_> {
         let name = &table.name;
         self.system.log.start(op_id, name, "insert", Some(source))?;
         let part_id = self.system.next_part_id()?;
-        let path = format!("tables/{name}/parts/{part_id}");
+        let path = self.files.new_path(name, &part_id);
         self.system
             .parts
             .add_part(&part_id, name, &path, op_id, rows.len() as u64)?;
-        let (first, last) = Part::new(self.data_dir.join(&path), &table.schema())?
+        let (first, last) = Part::at(self.files.part(&path), &table.schema())?
             .with_hooks(self.hooks.clone())
             .write(&table.sort_key, rows)?
             .ok_or_else(|| Error::validation("Insert requires at least one row"))?;

@@ -1,14 +1,16 @@
 //! Append-only JSON Lines storage for System Tables.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::Value as Json;
 
 use crate::core::fsync::Fsync;
 use crate::core::hooks::{Hooks, Step};
+use crate::core::remote::owner::Ownership;
 use crate::error::{Error, IoContext, Result};
 
 /// One JSON object, with its keys in the order they were written.
@@ -18,6 +20,8 @@ pub type Record = serde_json::Map<String, Json>;
 #[derive(Debug, Clone)]
 pub struct JsonlFile {
     path: PathBuf,
+    /// Set if the file is not on disk but part of what this owner publishes, under its name.
+    remote: Option<(Arc<Ownership>, String)>,
     hooks: Hooks,
 }
 
@@ -29,12 +33,27 @@ impl JsonlFile {
     pub fn with_hooks(path: impl Into<PathBuf>, hooks: Hooks) -> Self {
         Self {
             path: path.into(),
+            remote: None,
+            hooks,
+        }
+    }
+
+    /// A file called `name` whose records become durable when `owner` publishes them.
+    pub(crate) fn published(owner: Arc<Ownership>, name: &str, hooks: Hooks) -> Self {
+        Self {
+            path: format!("{}/_system/{name}", owner.bucket().url()).into(),
+            remote: Some((owner, name.to_owned())),
             hooks,
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The directory it is in, if it is on disk.
+    pub(crate) fn directory(&self) -> Option<&Path> {
+        self.path.parent().filter(|_| self.remote.is_none())
     }
 
     /// Open a file for reading, refusing a directory as Python's `open` does.
@@ -62,12 +81,35 @@ impl JsonlFile {
         Ok(0)
     }
 
+    /// Where the next record will start.
+    pub(crate) fn append_offset(&self) -> Result<u64> {
+        self.hooks.hit(Step::AppendOffset(&self.path))?;
+        if let Some((owner, name)) = &self.remote {
+            return owner.length(name);
+        }
+        let file = Self::open_file(&self.path).at(&self.path)?;
+        let size = file.metadata().unnamed()?.len();
+        Self::complete_end(&file, size).unnamed()
+    }
+
+    /// Make every record that can be read durable, on disk.
+    pub(crate) fn sync(&self) -> Result<()> {
+        if self.remote.is_some() {
+            return Ok(());
+        }
+        let file = Self::open_file(&self.path).at(&self.path)?;
+        file.fsync().unnamed()
+    }
+
     /// Append a record and sync the file before returning.
     pub fn append(&self, record: &Record) -> Result<()> {
         self.hooks.hit(Step::Append(&self.path))?;
         let mut line =
             serde_json::to_vec(record).map_err(|error| Error::internal(error.to_string()))?;
         line.push(b'\n');
+        if let Some((owner, name)) = &self.remote {
+            return owner.append(name, &line);
+        }
 
         let mut file = OpenOptions::new()
             .read(true)
@@ -94,8 +136,12 @@ impl JsonlFile {
     /// Stream complete records in order, ignoring a torn tail. A missing file has none.
     pub fn records(&self) -> Result<Records> {
         self.hooks.hit(Step::ReadRecords(&self.path))?;
+        if let Some((owner, name)) = &self.remote {
+            let lines = owner.read(name, 0)?;
+            return Ok(self.records_in(Cursor::new(lines), Position::Line(1)));
+        }
         let reader = match Self::open_file(&self.path) {
-            Ok(file) => Some(BufReader::new(file)),
+            Ok(file) => Some(Reader(Box::new(BufReader::new(file)))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error).at(&self.path),
         };
@@ -109,13 +155,21 @@ impl JsonlFile {
     /// Stream the complete records that start at byte `offset`.
     pub(crate) fn records_from(&self, offset: u64) -> Result<Records> {
         self.hooks.hit(Step::ReadSuffix(&self.path, offset))?;
+        if let Some((owner, name)) = &self.remote {
+            let lines = owner.read(name, offset)?;
+            return Ok(self.records_in(Cursor::new(lines), Position::Byte(offset)));
+        }
         let mut file = Self::open_file(&self.path).at(&self.path)?;
         file.seek(SeekFrom::Start(offset)).unnamed()?;
-        Ok(Records {
-            reader: Some(BufReader::new(file)),
+        Ok(self.records_in(BufReader::new(file), Position::Byte(offset)))
+    }
+
+    fn records_in(&self, reader: impl BufRead + Send + 'static, position: Position) -> Records {
+        Records {
+            reader: Some(Reader(Box::new(reader))),
             path: self.path.clone(),
-            position: Position::Byte(offset),
-        })
+            position,
+        }
     }
 }
 
@@ -126,10 +180,18 @@ enum Position {
     Byte(u64),
 }
 
+struct Reader(Box<dyn BufRead + Send>);
+
+impl std::fmt::Debug for Reader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reader")
+    }
+}
+
 /// The records of a [`JsonlFile`]. Ends after the first error.
 #[derive(Debug)]
 pub struct Records {
-    reader: Option<BufReader<File>>,
+    reader: Option<Reader>,
     path: PathBuf,
     position: Position,
 }
@@ -140,7 +202,7 @@ impl Records {
             return Ok(None);
         };
         let mut line = Vec::new();
-        reader.read_until(b'\n', &mut line).unnamed()?;
+        reader.0.read_until(b'\n', &mut line).unnamed()?;
         if line.last() != Some(&b'\n') {
             return Ok(None);
         }
