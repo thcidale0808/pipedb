@@ -1,6 +1,7 @@
 //! Named Streams: what each one reads and the Table it inserts into, saved in
 //! `_system/streams.jsonl`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
 use std::path::Path;
@@ -54,11 +55,11 @@ pub struct TableOptions {
     pub start: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Identity<'a> {
     /// What the engine calls it, which also tells the engines' identities apart.
     pub kind: &'static str,
-    pub name: &'a str,
+    pub name: Cow<'a, str>,
 }
 
 /// The options of one `CREATE STREAM`, by the names its engine knows.
@@ -259,6 +260,15 @@ impl SqsOptions {
         url.ends_with(".fifo")
     }
 
+    /// The region, account and name of the queue at `url`. The host does not matter: AWS has
+    /// several for each region, and requests do not go to the one in the URL.
+    fn queue(&self, url: &str) -> String {
+        let mut parts = url.rsplitn(3, '/');
+        let name = parts.next().unwrap_or_default();
+        let account = parts.next().unwrap_or_default();
+        format!("{}/{account}/{name}", self.region)
+    }
+
     fn validate(&self, url: &str) -> Result<()> {
         let host = Self::host_of(url)?;
         if !Self::is_region(&self.region) {
@@ -319,6 +329,7 @@ impl SqsOptions {
             | ["sqs" | "sqs-fips", region, "api", "aws"]
             | [region, "queue", "amazonaws", "com"]
             | [.., "sqs", region, "vpce", "amazonaws", "com"] => region,
+            ["queue", "amazonaws", "com"] => "us-east-1",
             _ => return None,
         };
         Self::is_region(region).then_some(region)
@@ -377,16 +388,16 @@ impl StreamDef {
         Some(match &self.engine {
             StreamEngine::Kafka(kafka) => Identity {
                 kind: "Consumer group",
-                name: &kafka.group_id,
+                name: kafka.group_id.as_str().into(),
             },
             StreamEngine::RabbitMq(rabbitmq) => Identity {
                 kind: "Consumer",
-                name: &rabbitmq.consumer_name,
+                name: rabbitmq.consumer_name.as_str().into(),
             },
             // Two Streams would each get a part of the messages.
-            StreamEngine::Sqs(_) => Identity {
+            StreamEngine::Sqs(sqs) => Identity {
                 kind: "SQS queue",
-                name: &self.source,
+                name: sqs.queue(&self.source).into(),
             },
             StreamEngine::Table(_) => return None,
         })
@@ -569,6 +580,7 @@ mod tests {
             ("sqs-fips.us-east-2.amazonaws.com", "us-east-2"),
             ("sqs.cn-north-1.amazonaws.com.cn", "cn-north-1"),
             ("sqs.us-west-2.api.aws", "us-west-2"),
+            ("queue.amazonaws.com", "us-east-1"),
             ("eu-west-1.queue.amazonaws.com", "eu-west-1"),
             ("vpce-1-a.sqs.eu-west-1.vpce.amazonaws.com", "eu-west-1"),
         ] {
@@ -638,7 +650,7 @@ mod tests {
         for define in [define, define_rabbitmq] {
             let name = || {
                 let stream = define("t", &brokers).unwrap();
-                stream.identity().unwrap().name.to_owned()
+                stream.identity().unwrap().name.into_owned()
             };
             let first = name();
             assert!(first.starts_with("pipedb-s-"), "{first}");

@@ -267,10 +267,17 @@ fn refused_sqs_streams_are_not_saved() {
     run(&db, &sql("queued", "events", QUEUE, "")).unwrap();
     let other = QUEUE.replace("clicks", "other");
     let secret = QUEUE.replace("sqs.", "user:hunter2@sqs.");
-    for (sql, code) in [
+    let legacy = QUEUE.replace("sqs.eu-west-1.", "eu-west-1.queue.");
+    let local = "http://localhost:9324/123456789012/clicks.fifo";
+    let cases = [
         (sql("queued", "events", &other, ""), Code::StreamExists),
         // The queue of another Stream.
         (sql("s", "events", QUEUE, ""), Code::SchemaInvalid),
+        (sql("s", "events", &legacy, ""), Code::SchemaInvalid),
+        (
+            sql("s", "events", local, "(region = 'eu-west-1')"),
+            Code::SchemaInvalid,
+        ),
         (sql("s", "missing", &other, ""), Code::TableNotFound),
         (sql("s", "pg_type", &other, ""), Code::SqlUnsupported),
         (
@@ -288,9 +295,10 @@ fn refused_sqs_streams_are_not_saved() {
             sql("s", "events", &other, "(secret_access_key = 'hunter2')"),
             Code::SchemaInvalid,
         ),
-    ] {
+    ];
+    for (number, (sql, code)) in cases.into_iter().enumerate() {
         let error = run(&db, &sql).unwrap_err();
-        assert_eq!(error.code, code, "{sql}");
+        assert_eq!(error.code, code, "case {number}");
         assert!(!error.message.contains("hunter2"), "{}", error.message);
     }
     assert_eq!(db.streams().unwrap().len(), 1);

@@ -242,11 +242,11 @@ impl Worker {
             }
         };
         let identity = match (engine, self.stream.identity()) {
-            // A queue is known by its URL, which is the source.
+            // The source already says which queue it is.
             (StreamEngine::Sqs(_), _) | (_, None) => String::new(),
             (_, Some(identity)) => {
                 let kind = identity.kind.to_lowercase();
-                format!(" as {kind} {}", PyRepr(identity.name))
+                format!(" as {kind} {}", PyRepr(&identity.name))
             }
         };
         self.warn(&format!(

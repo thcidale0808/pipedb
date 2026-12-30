@@ -85,9 +85,26 @@ impl Inbox {
 
     /// Take in what one request received, in its order. Returns the messages that are already
     /// inserted, which only have to be deleted.
+    ///
+    /// In a FIFO queue, an inserted message may follow one that is no longer remembered. It must
+    /// not be deleted before that one, nor be overtaken, so it is left for the next time, with
+    /// those after it in its group.
     pub fn receive(&mut self, messages: Vec<Message>) -> Vec<Message> {
         let mut inserted = Vec::new();
+        let mut undeleted = HashSet::new();
+        let mut blocked = HashSet::new();
         for message in messages {
+            if self.fifo {
+                if blocked.contains(&message.group) {
+                    continue;
+                }
+                if !self.inserted.contains(&message.id) {
+                    undeleted.insert(message.group.clone());
+                } else if undeleted.contains(&message.group) {
+                    blocked.insert(message.group);
+                    continue;
+                }
+            }
             if self.inserted.contains(&message.id) {
                 inserted.push(message);
             } else if let Some(held) = self
@@ -282,6 +299,36 @@ mod tests {
         assert_eq!(receipts(&deletes), ["a-2"]);
         assert!(!inbox.has_unread());
         assert_eq!(receipts(&inbox.inserted(2)), ["b-2"]);
+    }
+
+    #[test]
+    fn a_remembered_message_waits_for_a_forgotten_one_before_it() {
+        for fifo in [true, false] {
+            let mut inbox = Inbox::new(fifo);
+            inbox.inserted = RecentIds::new(1);
+            let both = vec![message("a1", "a"), message("a2", "a")];
+            inbox.receive(both);
+            read_all(&mut inbox);
+            // Only a2 is remembered, and neither delete works.
+            inbox.inserted(2);
+            let deletes = inbox.receive(vec![
+                again("a1", "a"),
+                again("a2", "a"),
+                message("a3", "a"),
+                message("b1", "b"),
+            ]);
+            let read: Vec<_> = read_all(&mut inbox)
+                .into_iter()
+                .map(|read| read.1)
+                .collect();
+            if fifo {
+                assert!(deletes.is_empty());
+                assert_eq!(read, ["body a1", "body b1"]);
+            } else {
+                assert_eq!(receipts(&deletes), ["a2-2"]);
+                assert_eq!(read, ["body a1", "body a3", "body b1"]);
+            }
+        }
     }
 
     #[test]
