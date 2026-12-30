@@ -4,6 +4,9 @@
 //! the Part is committed. A crash in between inserts the batch again. A record that does not fit
 //! the Table stops the Stream before it: its offset is never committed, so it is not skipped.
 //!
+//! An SQS queue has no offsets: committing deletes the messages. A malformed one stays in the
+//! queue while the Stream goes on, as deleting the others does not touch it.
+//!
 //! A Stream from another Table has no offsets to commit: each batch commits its rows and how far
 //! the Stream is together, so nothing is inserted twice.
 
@@ -23,6 +26,7 @@ use crate::stream::kafka::KafkaSource;
 use crate::stream::rabbitmq::RabbitMqSource;
 use crate::stream::record::RowMapper;
 use crate::stream::source::{Offsets, Polled, Record, Source};
+use crate::stream::sqs::SqsSource;
 use crate::types::Row;
 
 /// A batch is inserted once it holds this many rows or bytes of records, or is this old.
@@ -190,9 +194,11 @@ impl Worker {
                     return Err(error);
                 }
             };
+            let idle = record.is_none() && source.waits_for_commit();
             if let Some(record) = record {
                 match mapper.map(record.value.as_deref()) {
                     Ok(row) => batch.push(&record, row),
+                    Err(error) if source.skip(&record, &error) => {}
                     Err(error) => {
                         // What came before it is good.
                         self.store(source, &columns, &mut batch)?;
@@ -202,7 +208,7 @@ impl Worker {
                     }
                 }
             }
-            if batch.is_due() {
+            if idle || batch.is_due() {
                 self.store(source, &columns, &mut batch)?;
             }
         }
@@ -227,14 +233,22 @@ impl Worker {
                 "RabbitMQ stream",
                 Box::new(RabbitMqSource::new(name, source, options, log)),
             ),
+            StreamEngine::Sqs(options) => (
+                "SQS queue",
+                Box::new(SqsSource::new(name, source, options, log)?),
+            ),
             StreamEngine::Table(_) => {
                 return Err(Error::internal("A Table is not read as a broker is"));
             }
         };
-        let identity = engine.identity().map_or_else(String::new, |identity| {
-            let kind = identity.kind.to_lowercase();
-            format!(" as {kind} {}", PyRepr(identity.name))
-        });
+        let identity = match (engine, self.stream.identity()) {
+            // A queue is known by its URL, which is the source.
+            (StreamEngine::Sqs(_), _) | (_, None) => String::new(),
+            (_, Some(identity)) => {
+                let kind = identity.kind.to_lowercase();
+                format!(" as {kind} {}", PyRepr(identity.name))
+            }
+        };
         self.warn(&format!(
             "reads {from} {} into Table {}{identity}",
             PyRepr(source),

@@ -49,9 +49,15 @@ pub struct Serving {
 
 impl Serving {
     pub fn start(dir: &Path) -> Self {
+        Self::start_with(dir, &[])
+    }
+
+    /// [`Serving::start`] with more environment variables.
+    pub fn start_with(dir: &Path, variables: &[(&str, &str)]) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pipedb"))
             .args(["serve", "data", "--port", "0"])
             .current_dir(dir)
+            .envs(variables.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

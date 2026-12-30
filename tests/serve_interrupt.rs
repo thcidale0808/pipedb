@@ -26,6 +26,10 @@ impl Serving {
         let mut child = Command::new(env!("CARGO_BIN_EXE_pipedb"))
             .args(["serve", "data", "--port", "0"])
             .current_dir(dir)
+            // Test credentials for an SQS server that is away.
+            .env("AWS_ACCESS_KEY_ID", "test")
+            .env("AWS_SECRET_ACCESS_KEY", "test")
+            .env("AWS_ENDPOINT_URL_SQS", "http://127.0.0.1:1")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -156,6 +160,7 @@ fn ctrl_c_stops_a_server_whose_streams_brokers_are_away() {
     for sql in [
         "CREATE STREAM s INTO events FROM 't' ENGINE KAFKA (brokers = '127.0.0.1:1')",
         "CREATE STREAM r INTO events FROM 't' ENGINE RABBITMQ (brokers = '127.0.0.1:1')",
+        "CREATE STREAM q INTO events FROM 'https://sqs.eu-west-1.amazonaws.com/123456789012/t' ENGINE SQS",
     ] {
         db.execute(sql, &[], &Default::default()).unwrap();
     }
@@ -171,6 +176,8 @@ fn ctrl_c_stops_a_server_whose_streams_brokers_are_away() {
         "Stream 's' reads Kafka topic 't'",
         "Stream 'r' reads RabbitMQ stream 't'",
         "Stream 'r': RabbitMQ at 127.0.0.1:1: Connection refused",
+        "Stream 'q' reads SQS queue 'https://sqs.eu-west-1.amazonaws.com/123456789012/t'",
+        "Stream 'q': could not read the SQS queue, and keeps trying: could not connect",
     ] {
         assert!(stderr.contains(report), "{stderr}");
     }

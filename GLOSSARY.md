@@ -67,7 +67,7 @@ A named, saved rule that inserts the records of an outside source, or the rows i
 _Avoid_: Pipeline, connector, subscription
 
 **Stream Engine**:
-The kind of broker a Stream reads, `KAFKA` or `RABBITMQ`, with its own options. A Stream from a Table has none.
+The kind of broker a Stream reads, `KAFKA`, `RABBITMQ` or `SQS`, with its own options. A Stream from a Table has none.
 _Avoid_: Driver, provider
 
 ### Queries

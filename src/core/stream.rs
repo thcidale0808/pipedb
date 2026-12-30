@@ -18,6 +18,9 @@ const STREAMS_FILENAME: &str = "streams.jsonl";
 /// The longest topic name Kafka accepts.
 const MAX_TOPIC_LENGTH: usize = 249;
 
+/// The longest name of an SQS queue, with `.fifo`.
+const MAX_QUEUE_LENGTH: usize = 80;
+
 /// The longest name RabbitMQ accepts, in bytes, for a stream and for a consumer.
 const MAX_RABBITMQ_NAME_LENGTH: usize = 255;
 
@@ -27,7 +30,8 @@ pub struct StreamDef {
     pub name: String,
     /// The Table that records are inserted into.
     pub table: String,
-    /// What the engine reads from, such as a Kafka topic, a RabbitMQ stream or a Table.
+    /// What the engine reads from, such as a Kafka topic, a RabbitMQ stream, the URL of an SQS queue or a
+    /// Table.
     pub source: String,
     pub engine: StreamEngine,
 }
@@ -36,26 +40,9 @@ pub struct StreamDef {
 pub enum StreamEngine {
     Kafka(KafkaOptions),
     RabbitMq(RabbitMqOptions),
+    Sqs(SqsOptions),
     /// Another Table of the same Database.
     Table(TableOptions),
-}
-
-impl StreamEngine {
-    /// What the broker keeps this Stream's offsets under, which no two Streams may share. A
-    /// Stream from a Table has no broker, and is known by its own name.
-    pub(crate) fn identity(&self) -> Option<Identity<'_>> {
-        Some(match self {
-            Self::Kafka(kafka) => Identity {
-                kind: "Consumer group",
-                name: &kafka.group_id,
-            },
-            Self::RabbitMq(rabbitmq) => Identity {
-                kind: "Consumer",
-                name: &rabbitmq.consumer_name,
-            },
-            Self::Table(_) => return None,
-        })
-    }
 }
 
 /// Where a Stream from a Table starts.
@@ -245,6 +232,106 @@ impl RabbitMqOptions {
     }
 }
 
+/// How an SQS Stream reaches its queue, whose URL is the Stream's source. The credentials are the
+/// Server's own, from its environment, so there are none to save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqsOptions {
+    /// The AWS region of the queue, such as `eu-west-1`.
+    pub region: String,
+}
+
+impl SqsOptions {
+    /// Read the options of `CREATE STREAM` for the queue at `url`.
+    fn from_options(url: &str, options: &[(String, String)]) -> Result<Self> {
+        let given = GivenOptions::read("SQS", &["region"], options)?;
+        let host = Self::host_of(url)?;
+        let region = match given.get("region") {
+            Some(region) => region,
+            None => Self::region_of(host).map(str::to_owned).ok_or_else(|| {
+                Error::schema("SQS needs the region option, as the queue URL does not name one")
+            })?,
+        };
+        Ok(Self { region })
+    }
+
+    /// Whether the queue is a FIFO queue, whose name always ends like this.
+    pub(crate) fn is_fifo(url: &str) -> bool {
+        url.ends_with(".fifo")
+    }
+
+    fn validate(&self, url: &str) -> Result<()> {
+        let host = Self::host_of(url)?;
+        if !Self::is_region(&self.region) {
+            return Err(Error::schema(
+                "SQS option region must be the name of an AWS region, such as eu-west-1",
+            ));
+        }
+        if Self::region_of(host).is_some_and(|region| region != self.region) {
+            return Err(Error::schema(
+                "SQS option region is not the region in the queue URL",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The host of `http[s]://HOST[:PORT]/ACCOUNT/NAME`.
+    fn host_of(url: &str) -> Result<&str> {
+        Self::find_host(url).ok_or_else(|| {
+            // It may hold a password or a signature, so the message does not repeat it.
+            Error::schema(
+                "The source of an SQS Stream must be a queue URL, such as \
+                 https://sqs.eu-west-1.amazonaws.com/123456789012/clicks",
+            )
+        })
+    }
+
+    fn find_host(url: &str) -> Option<&str> {
+        let rest = url
+            .strip_prefix("https://")
+            .or_else(|| url.strip_prefix("http://"))?;
+        let (authority, path) = rest.split_once('/')?;
+        let (account, name) = path.split_once('/')?;
+        let host = match authority.split_once(':') {
+            Some((host, _)) if RabbitMqOptions::is_address(authority) => host,
+            Some(_) => return None,
+            None => authority,
+        };
+        let is_host = !host.is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+        let is_account = account.len() == 12 && account.bytes().all(|b| b.is_ascii_digit());
+        let stem = name.strip_suffix(".fifo").unwrap_or(name);
+        let is_name = !stem.is_empty()
+            && name.len() <= MAX_QUEUE_LENGTH
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        (is_host && is_account && is_name).then_some(host)
+    }
+
+    /// The region that a host of AWS names.
+    fn region_of(host: &str) -> Option<&str> {
+        let labels: Vec<&str> = host.split('.').collect();
+        let region = match labels[..] {
+            ["sqs" | "sqs-fips", region, "amazonaws", "com"]
+            | ["sqs" | "sqs-fips", region, "amazonaws", "com", "cn"]
+            | ["sqs" | "sqs-fips", region, "api", "aws"]
+            | [region, "queue", "amazonaws", "com"]
+            | [.., "sqs", region, "vpce", "amazonaws", "com"] => region,
+            _ => return None,
+        };
+        Self::is_region(region).then_some(region)
+    }
+
+    fn is_region(region: &str) -> bool {
+        (1..=63).contains(&region.len())
+            && region
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+}
+
 impl StreamDef {
     /// The definition that `CREATE STREAM` asks for. `engine` is the engine's lower-case name.
     pub(crate) fn from_statement(
@@ -257,6 +344,7 @@ impl StreamDef {
         let engine = match engine {
             "kafka" => StreamEngine::Kafka(KafkaOptions::from_options(name, options)?),
             "rabbitmq" => StreamEngine::RabbitMq(RabbitMqOptions::from_options(name, options)?),
+            "sqs" => StreamEngine::Sqs(SqsOptions::from_options(source, options)?),
             _ => {
                 let message = format!("Unknown stream engine {}", PyRepr(engine));
                 return Err(Error::schema(message));
@@ -282,6 +370,28 @@ impl StreamDef {
         }
     }
 
+    /// What no two Streams may share: what the broker keeps this Stream's offsets under, or the
+    /// queue it takes messages from. A Stream from a Table has no broker, and is known by its own
+    /// name.
+    pub(crate) fn identity(&self) -> Option<Identity<'_>> {
+        Some(match &self.engine {
+            StreamEngine::Kafka(kafka) => Identity {
+                kind: "Consumer group",
+                name: &kafka.group_id,
+            },
+            StreamEngine::RabbitMq(rabbitmq) => Identity {
+                kind: "Consumer",
+                name: &rabbitmq.consumer_name,
+            },
+            // Two Streams would each get a part of the messages.
+            StreamEngine::Sqs(_) => Identity {
+                kind: "SQS queue",
+                name: &self.source,
+            },
+            StreamEngine::Table(_) => return None,
+        })
+    }
+
     /// Whether both ask for the same Stream, wherever each starts.
     pub(crate) fn matches(&self, other: &Self) -> bool {
         let mut other = other.clone();
@@ -298,6 +408,7 @@ impl StreamDef {
         match &self.engine {
             StreamEngine::Kafka(kafka) => kafka.validate(&self.source),
             StreamEngine::RabbitMq(rabbitmq) => rabbitmq.validate(&self.source),
+            StreamEngine::Sqs(sqs) => sqs.validate(&self.source),
             StreamEngine::Table(_) if self.source == self.table => {
                 let table = PyRepr(&self.table);
                 let message = format!("A Stream cannot copy Table {table} into itself");
@@ -317,6 +428,7 @@ impl StreamDef {
                 "rabbitmq",
                 json!({"brokers": rabbitmq.brokers, "consumer_name": rabbitmq.consumer_name}),
             ),
+            StreamEngine::Sqs(sqs) => ("sqs", json!({"region": sqs.region})),
             StreamEngine::Table(table) => ("table", json!({"start": table.start})),
         };
         Record::from_iter([
@@ -339,6 +451,9 @@ impl StreamDef {
             "rabbitmq" => StreamEngine::RabbitMq(RabbitMqOptions {
                 brokers: text(options.get("brokers"))?,
                 consumer_name: text(options.get("consumer_name"))?,
+            }),
+            "sqs" => StreamEngine::Sqs(SqsOptions {
+                region: text(options.get("region"))?,
             }),
             "table" => StreamEngine::Table(TableOptions {
                 start: PyJson(options.get("start")?).unsigned()?,
@@ -426,7 +541,95 @@ mod tests {
         store.add(&second).unwrap();
         store.add(&third).unwrap();
         store.add(&fourth).unwrap();
-        assert_eq!(store.list().unwrap(), [first, second, third, fourth]);
+        let fifth = StreamDef {
+            name: "queue".into(),
+            ..define_sqs(QUEUE, &[]).unwrap()
+        };
+        store.add(&fifth).unwrap();
+        assert_eq!(store.list().unwrap(), [first, second, third, fourth, fifth]);
+    }
+
+    const QUEUE: &str = "https://sqs.eu-west-1.amazonaws.com/123456789012/clicks";
+
+    fn define_sqs(source: &str, pairs: &[(&str, &str)]) -> Result<StreamDef> {
+        StreamDef::from_statement("s", "t", source, "sqs", &options(pairs))
+    }
+
+    #[test]
+    fn the_region_comes_from_the_queue_url_or_the_option() {
+        let region = |url: &str, pairs: &[(&str, &str)]| -> Result<String> {
+            match define_sqs(url, pairs)?.engine {
+                StreamEngine::Sqs(options) => Ok(options.region),
+                engine => panic!("{engine:?}"),
+            }
+        };
+        let account = "123456789012/clicks.fifo";
+        for (host, name) in [
+            ("sqs.eu-west-1.amazonaws.com", "eu-west-1"),
+            ("sqs-fips.us-east-2.amazonaws.com", "us-east-2"),
+            ("sqs.cn-north-1.amazonaws.com.cn", "cn-north-1"),
+            ("sqs.us-west-2.api.aws", "us-west-2"),
+            ("eu-west-1.queue.amazonaws.com", "eu-west-1"),
+            ("vpce-1-a.sqs.eu-west-1.vpce.amazonaws.com", "eu-west-1"),
+        ] {
+            let url = format!("https://{host}/{account}");
+            assert_eq!(region(&url, &[]).unwrap(), name, "{host}");
+            assert_eq!(region(&url, &[("region", name)]).unwrap(), name);
+            let error = region(&url, &[("region", "ap-east-1")]).unwrap_err();
+            let message = "SQS option region is not the region in the queue URL";
+            assert_eq!(error.message, message);
+        }
+        let local = format!("http://127.0.0.1:9324/{account}");
+        assert_eq!(region(&local, &[("region", "x-1")]).unwrap(), "x-1");
+        let message = "SQS needs the region option, as the queue URL does not name one";
+        assert_eq!(region(&local, &[]).unwrap_err().message, message);
+    }
+
+    #[test]
+    fn bad_queue_urls_and_sqs_options_are_refused_without_repeating_them() {
+        let long = format!("https://a.b/123456789012/{}", "q".repeat(81));
+        for url in [
+            "clicks",
+            "https://sqs.eu-west-1.amazonaws.com",
+            "https://sqs.eu-west-1.amazonaws.com/123456789012",
+            "https://sqs.eu-west-1.amazonaws.com/123456789012/",
+            "https://sqs.eu-west-1.amazonaws.com/123456789012/.fifo",
+            "https://sqs.eu-west-1.amazonaws.com/123456789012/a.b",
+            "https://sqs.eu-west-1.amazonaws.com/123456789012/a/b",
+            "https://sqs.eu-west-1.amazonaws.com/12345/clicks",
+            "https://sqs.eu-west-1.amazonaws.com/123456789012/clicks?X-Amz-Signature=hunter2",
+            "https://user:hunter2@sqs.eu-west-1.amazonaws.com/123456789012/clicks",
+            "https://user@sqs.eu-west-1.amazonaws.com/123456789012/clicks",
+            "https://a:0/123456789012/clicks",
+            "https:///123456789012/clicks",
+            "ftp://a/123456789012/clicks",
+            &long,
+        ] {
+            let error = define_sqs(url, &[("region", "eu-west-1")]).unwrap_err();
+            assert_eq!(
+                error.message,
+                "The source of an SQS Stream must be a queue URL, such as \
+                 https://sqs.eu-west-1.amazonaws.com/123456789012/clicks",
+                "{url}"
+            );
+        }
+        define_sqs(&long[..long.len() - 1], &[("region", "x-1")]).unwrap();
+        for (pairs, message) in [
+            (
+                &[("secret_access_key", "hunter2")][..],
+                "Unknown SQS option 'secret_access_key'",
+            ),
+            (
+                &[("region", "")],
+                "SQS option region must be a non-empty text",
+            ),
+            (
+                &[("region", "EU hunter2")],
+                "SQS option region must be the name of an AWS region, such as eu-west-1",
+            ),
+        ] {
+            assert_eq!(define_sqs(QUEUE, pairs).unwrap_err().message, message);
+        }
     }
 
     #[test]
@@ -435,7 +638,7 @@ mod tests {
         for define in [define, define_rabbitmq] {
             let name = || {
                 let stream = define("t", &brokers).unwrap();
-                stream.engine.identity().unwrap().name.to_owned()
+                stream.identity().unwrap().name.to_owned()
             };
             let first = name();
             assert!(first.starts_with("pipedb-s-"), "{first}");
