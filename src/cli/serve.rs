@@ -11,13 +11,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use pipedb::core::database::Database;
 use pipedb::core::python::PyRepr;
 use pipedb::error::{Code, Error, Result};
+use pipedb::ingest::{IngestConfig, IngestServer};
 use pipedb::merge::MergeRunner;
 use pipedb::pg::server::{DEFAULT_PORT, Limits, Log, Server, ShutdownHandle, os_error_message};
 use pipedb::stream::runner::StreamRunner;
 use pipedb::types::Value;
 
 const USAGE: &str = "usage: pipedb [-h] {serve,demo} ...";
-const SERVE_USAGE: &str = "usage: pipedb serve [-h] [--port PORT] [--log-queries] DATA_DIR";
+const SERVE_USAGE: &str =
+    "usage: pipedb serve [-h] [--port PORT] [--log-queries] [--ingest FILE] DATA_DIR";
 const DEMO_USAGE: &str = "usage: pipedb demo [-h]";
 
 const SERVE_HELP: &str = "
@@ -28,6 +30,7 @@ options:
   -h, --help     show this help message and exit
   --port PORT    default: 5432; 0 picks a free port
   --log-queries  log the SQL that clients send to stderr
+  --ingest FILE  accept records over HTTP as this JSON file configures
 ";
 
 const HELP: &str = "
@@ -52,7 +55,8 @@ pub fn run(args: &[OsString]) -> Result<()> {
             data_dir,
             port,
             log_queries,
-        }) => serve(&data_dir, port, log_queries),
+            ingest,
+        }) => serve(&data_dir, port, log_queries, ingest.as_deref()),
         Ok(Command::Demo) => demo(),
         Ok(Command::Help(usage, help)) => {
             print!("{usage}\n{help}");
@@ -71,6 +75,7 @@ enum Command {
         data_dir: PathBuf,
         port: u16,
         log_queries: bool,
+        ingest: Option<PathBuf>,
     },
     Demo,
     Help(&'static str, &'static str),
@@ -117,6 +122,7 @@ struct CommandLine<'a> {
     data_dir: Option<PathBuf>,
     port: u16,
     log_queries: bool,
+    ingest: Option<PathBuf>,
     unrecognized: Vec<&'a str>,
 }
 
@@ -128,6 +134,7 @@ impl<'a> CommandLine<'a> {
             data_dir: None,
             port: DEFAULT_PORT,
             log_queries: false,
+            ingest: None,
             unrecognized: Vec::new(),
         };
         // Options may come before the command.
@@ -135,7 +142,7 @@ impl<'a> CommandLine<'a> {
             match line.rest.next() {
                 None => return Err(line.error("the following arguments are required: command")),
                 Some(arg) if Self::is_option(&arg.text) => {
-                    if line.option(&arg.text, false)? {
+                    if line.option(arg, false)? {
                         return Ok(Command::Help(USAGE, HELP));
                     }
                 }
@@ -159,7 +166,7 @@ impl<'a> CommandLine<'a> {
             if !options_ended && arg.text == "--" {
                 options_ended = true;
             } else if !options_ended && Self::is_option(&arg.text) {
-                if line.option(&arg.text, serve)? {
+                if line.option(arg, serve)? {
                     return Ok(Command::Help(line.usage, help));
                 }
             } else if serve && line.data_dir.is_none() {
@@ -183,6 +190,7 @@ impl<'a> CommandLine<'a> {
                 data_dir,
                 port: line.port,
                 log_queries: line.log_queries,
+                ingest: line.ingest,
             },
             None => Command::Demo,
         })
@@ -209,16 +217,17 @@ impl<'a> CommandLine<'a> {
     }
 
     /// Read one option; return true if it asks for help. Long options may be abbreviated.
-    fn option(&mut self, arg: &'a str, serve: bool) -> std::result::Result<bool, UsageError> {
-        let (name, explicit) = if let Some(rest) = arg.strip_prefix("-h") {
+    fn option(&mut self, arg: &'a Arg, serve: bool) -> std::result::Result<bool, UsageError> {
+        let text = arg.text.as_str();
+        let (name, explicit) = if let Some(rest) = text.strip_prefix("-h") {
             ("--help", (!rest.is_empty()).then_some(rest))
         } else {
-            let (given, explicit) = match arg.split_once('=') {
+            let (given, explicit) = match text.split_once('=') {
                 Some((given, value)) => (given, Some(value)),
-                None => (arg, None),
+                None => (text, None),
             };
             let options: &[&str] = if serve {
-                &["--help", "--port", "--log-queries"]
+                &["--help", "--port", "--log-queries", "--ingest"]
             } else {
                 &["--help"]
             };
@@ -228,7 +237,7 @@ impl<'a> CommandLine<'a> {
             match found {
                 Some(&name) => (name, explicit),
                 None => {
-                    self.unrecognized.push(arg);
+                    self.unrecognized.push(text);
                     return Ok(false);
                 }
             }
@@ -243,6 +252,23 @@ impl<'a> CommandLine<'a> {
                     .ok_or_else(|| self.error("argument --port: expected one argument"))?,
             };
             self.port = self.parse_port(value)?;
+            return Ok(false);
+        }
+        if name == "--ingest" {
+            let file = match explicit {
+                Some(_) => {
+                    // The bytes after the `=`, as a path need not be UTF-8.
+                    let bytes = arg.raw.as_bytes();
+                    let at = bytes.iter().position(|&byte| byte == b'=');
+                    OsStr::from_bytes(&bytes[at.map_or(bytes.len(), |at| at + 1)..])
+                }
+                None => self
+                    .rest
+                    .next_if(|next| !Self::is_option(&next.text))
+                    .map(|next| next.raw.as_os_str())
+                    .ok_or_else(|| self.error("argument --ingest: expected one argument"))?,
+            };
+            self.ingest = Some(Self::path(file));
             return Ok(false);
         }
         if let Some(value) = explicit {
@@ -345,7 +371,7 @@ impl Interrupt {
 }
 
 /// Serve the Database in `data_dir` until interrupted.
-fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
+fn serve(data_dir: &Path, port: u16, log_queries: bool, ingest: Option<&Path>) -> Result<()> {
     let interrupt = Interrupt::install();
     let fail = |reason: String| -> ! {
         eprintln!(
@@ -353,6 +379,11 @@ fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
             data_dir.display()
         );
         std::process::exit(1);
+    };
+    // Before the data directory is made, as a mistake in the file is easily fixed.
+    let ingest = match ingest.map(IngestConfig::load).transpose() {
+        Ok(ingest) => ingest,
+        Err(error) => fail(error.to_string()),
     };
     let db = match Database::open(data_dir) {
         Ok(db) => Arc::new(db),
@@ -365,7 +396,21 @@ fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
         Ok(server) => server,
         Err(error) => fail(os_error_message(&error)),
     };
-    let streams = match StreamRunner::start(db.clone(), Log::stderr(log_queries)) {
+    let paused = ingest.as_ref().is_some_and(|config| config.paused);
+    // Before the Streams start, so that a pause holds from the first record.
+    let api = match ingest
+        .map(|config| IngestServer::start(db.clone(), config, Log::stderr(log_queries)))
+        .transpose()
+    {
+        Ok(api) => api,
+        Err(error) => fail(error.to_string()),
+    };
+    let start_streams = if paused {
+        StreamRunner::start_without_staged
+    } else {
+        StreamRunner::start
+    };
+    let streams = match start_streams(db.clone(), Log::stderr(log_queries)) {
         Ok(streams) => streams,
         Err(error) => fail(error.to_string()),
     };
@@ -374,19 +419,27 @@ fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
         Err(error) => fail(error.to_string()),
     };
     interrupt.stops(server.shutdown_handle());
-    let mut stdout = std::io::stdout();
-    let announced = writeln!(
-        stdout,
-        "Serving {} on {} (Ctrl-C stops)",
+    let mut banner = format!(
+        "Serving {} on {} (Ctrl-C stops)\n",
         data_dir.display(),
         server.address()
-    )
-    .and_then(|()| stdout.flush());
+    );
+    if let Some(api) = &api {
+        let delivery = if paused { " (delivery is paused)" } else { "" };
+        banner += &format!("Accepting records on http://{}{delivery}\n", api.address());
+    }
+    let mut stdout = std::io::stdout();
+    let announced = stdout
+        .write_all(banner.as_bytes())
+        .and_then(|()| stdout.flush());
     if let Err(error) = announced {
         fail(os_error_message(&error));
     }
     server.serve_forever();
     server.close();
+    if let Some(api) = api {
+        api.shutdown();
+    }
     streams.shutdown();
     merges.shutdown();
     db.close();
@@ -466,6 +519,7 @@ mod tests {
             data_dir: data_dir.into(),
             port,
             log_queries,
+            ingest: None,
         }
     }
 
@@ -481,6 +535,12 @@ mod tests {
             parse("serve --po +7 --log d --port 8"),
             Ok(served("d", 8, true))
         );
+        for line in ["serve d --ingest i/f.json", "serve --ing=./i//f.json d"] {
+            let Ok(Command::Serve { ingest, .. }) = parse(line) else {
+                panic!("{line}");
+            };
+            assert_eq!(ingest, Some("i/f.json".into()), "{line}");
+        }
         assert_eq!(parse("serve -- -d"), Ok(served("-d", 5432, false)));
         assert_eq!(parse("serve -5"), Ok(served("-5", 5432, false)));
         assert_eq!(parse("demo"), Ok(Command::Demo));
@@ -508,6 +568,8 @@ mod tests {
         let expected = "argument --port: expected one argument";
         assert_eq!(parse("serve d --port"), serve(expected));
         assert_eq!(parse("serve d --port --log-queries"), serve(expected));
+        let expected = "argument --ingest: expected one argument";
+        assert_eq!(parse("serve d --ingest"), serve(expected));
         let ignored = "argument --log-queries: ignored explicit argument '1'";
         assert_eq!(parse("serve d --log-queries=1"), serve(ignored));
         assert_eq!(parse("serve d e -x"), top("unrecognized arguments: e -x"));

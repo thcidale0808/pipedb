@@ -16,7 +16,8 @@ use crate::core::copy::Next;
 use crate::core::database::Database;
 use crate::core::hooks::Step;
 use crate::core::python::PyRepr;
-use crate::core::stream::{StreamDef, StreamEngine, TableOptions};
+use crate::core::staging::Outcome;
+use crate::core::stream::{StreamDef, StreamEngine};
 use crate::error::{Code, Error, Result};
 use crate::pg::server::Log;
 use crate::stream::kafka::KafkaSource;
@@ -53,6 +54,18 @@ pub struct StreamRunner {
 impl StreamRunner {
     /// Start every saved Stream, and each one created from now on.
     pub fn start(db: Arc<Database>, log: Log) -> Result<Self> {
+        Self::start_where(db, log, |_| true)
+    }
+
+    /// [`StreamRunner::start`], but leave staged records where they are. A later runner delivers
+    /// them.
+    pub fn start_without_staged(db: Arc<Database>, log: Log) -> Result<Self> {
+        Self::start_where(db, log, |stream| {
+            !matches!(stream.engine, StreamEngine::Staged(_))
+        })
+    }
+
+    fn start_where(db: Arc<Database>, log: Log, runs: fn(&StreamDef) -> bool) -> Result<Self> {
         let shared = Arc::new(Shared {
             db: db.clone(),
             log: Arc::new(log),
@@ -62,7 +75,7 @@ impl StreamRunner {
         // The Database keeps the listener, so a strong reference would keep it alive for ever.
         let listener = Arc::downgrade(&shared);
         db.watch_streams(move |stream| {
-            if let Some(shared) = listener.upgrade() {
+            if let Some(shared) = listener.upgrade().filter(|_| runs(&stream)) {
                 Worker { shared, stream }.spawn();
             }
         })?;
@@ -148,9 +161,12 @@ impl Worker {
     }
 
     fn run(&self) {
-        let ended = match self.stream.engine {
-            StreamEngine::Table(options) => self.copy_table(options),
-            _ => self.consume(),
+        let ended = match &self.stream.engine {
+            StreamEngine::Table(options) => self.copy_table(options.start, None),
+            StreamEngine::Staged(options) => {
+                self.copy_table(options.start, Some(&options.rejected))
+            }
+            StreamEngine::Kafka(_) | StreamEngine::RabbitMq(_) => self.consume(),
         };
         if let Err(error) = ended {
             // A closed Database is a shutdown, not a fault of the Stream.
@@ -227,7 +243,7 @@ impl Worker {
                 "RabbitMQ stream",
                 Box::new(RabbitMqSource::new(name, source, options, log)),
             ),
-            StreamEngine::Table(_) => {
+            StreamEngine::Table(_) | StreamEngine::Staged(_) => {
                 return Err(Error::internal("A Table is not read as a broker is"));
             }
         };
@@ -291,13 +307,14 @@ impl Worker {
     }
 
     /// Copy what is inserted into the source Table until the Stream is stopped. A batch that
-    /// fails is tried again until it works.
-    fn copy_table(&self, options: TableOptions) -> Result<()> {
+    /// fails is tried again until it works. With a Table for `rejected` records, the source is a
+    /// Staging Table.
+    fn copy_table(&self, start: u64, rejected: Option<&str>) -> Result<()> {
         let (source, table) = (PyRepr(&self.stream.source), PyRepr(&self.stream.table));
         self.warn(&format!("copies Table {source} into Table {table}"));
         let mut wait = RETRY;
         while !self.shared.stopping() {
-            match self.copy_batch(options) {
+            match self.copy_batch(start, rejected) {
                 Ok(more) => {
                     wait = RETRY;
                     if !more {
@@ -320,16 +337,30 @@ impl Worker {
 
     /// Copy one batch, if there is one, and say whether to look for more at once. The operation
     /// lock is held only to choose the batch and to insert it.
-    fn copy_batch(&self, options: TableOptions) -> Result<bool> {
+    fn copy_batch(&self, start: u64, rejected: Option<&str>) -> Result<bool> {
         let db = &self.shared.db;
-        let mut batch = match db.next_copy(&self.stream, options)? {
+        let mut batch = match db.next_copy(&self.stream, start)? {
             Next::Batch(batch) => batch,
             Next::Again => return Ok(true),
             Next::Nothing => return Ok(false),
         };
         let rows = db.read_copy(&mut batch)?;
-        db.hooks().hit(Step::CopyingBatch(&self.stream.name))?;
-        db.commit_copy(&self.stream, &batch, rows)?;
+        match rejected {
+            None => {
+                let rows = rows.into_iter().flatten().collect();
+                db.hooks().hit(Step::CopyingBatch(&self.stream.name))?;
+                db.commit_copy(&self.stream, &batch, rows)?;
+            }
+            Some(rejected) => {
+                let table = db.with_catalog(|catalog| catalog.table(&self.stream.table))?;
+                let mapper = RowMapper::new(table);
+                let outcome = Outcome::of(batch.with_operations(rows), |record| {
+                    mapper.map(Some(record.as_bytes()))
+                })?;
+                db.hooks().hit(Step::CopyingBatch(&self.stream.name))?;
+                db.commit_staged(&self.stream, rejected, &batch, outcome)?;
+            }
+        }
         db.hooks().hit(Step::BatchCopied(&self.stream.name))?;
         Ok(batch.more)
     }

@@ -7,6 +7,11 @@
 //!
 //! The Operation that inserts a batch names the Stream and the last Operation copied. The rows
 //! and the progress therefore commit in one record, and nothing else has to be saved.
+//!
+//! A Stream from a Staging Table splits a batch between two Tables, so it takes up to two
+//! Operations: first the rejected records, then the rows. Each says how far its own half is, and
+//! the first says whether the second is still to come. If that one never commits, the batch is
+//! copied again without the rejections already recorded. Only then are the staged Parts retired.
 
 use std::collections::HashMap;
 
@@ -15,7 +20,7 @@ use serde_json::{Value as Json, json};
 use crate::core::database::{PartEntry, TableDef};
 use crate::core::jsonl::Record;
 use crate::core::python::PyJson;
-use crate::core::stream::StreamDef;
+use crate::core::stream::{StreamDef, StreamEngine};
 use crate::core::system::{Folded, SystemTables};
 use crate::error::{Error, Result};
 
@@ -31,6 +36,9 @@ pub(crate) struct CopyBatch {
     /// The last Operation copied before this batch, and the last one in it.
     after: u64,
     through: u64,
+    /// The last Operation whose rejected records are already recorded. It is past `after` if an
+    /// earlier try failed before the rows were in.
+    rejected: u64,
     /// The Part each insert wrote, with its Operation ID, in the order they committed.
     parts: Vec<(u64, PartEntry)>,
     /// Whether there may be more to copy after it.
@@ -40,6 +48,16 @@ pub(crate) struct CopyBatch {
 impl CopyBatch {
     pub fn parts(&self) -> impl Iterator<Item = &PartEntry> {
         self.parts.iter().map(|(_, part)| part)
+    }
+
+    /// The rows read from each Part, with the Operation that inserted them.
+    pub fn with_operations<T>(&self, read: Vec<T>) -> impl Iterator<Item = (u64, T)> {
+        self.parts.iter().map(|(op_id, _)| *op_id).zip(read)
+    }
+
+    /// Whether the rejected records of this Operation still have to be recorded.
+    pub fn records_rejections_of(&self, op_id: u64) -> bool {
+        op_id > self.rejected
     }
 
     /// Leave the inserts after the first `count` to the next batch.
@@ -55,6 +73,14 @@ impl CopyBatch {
     pub fn identity(&self, stream: &str) -> Json {
         json!({"kind": "stream", "stream": stream, "after": self.after, "through": self.through})
     }
+
+    /// The `source` of the Operation that inserts the rejected records of this batch. It is
+    /// `complete` if no other Operation follows for the batch.
+    pub fn rejected_identity(&self, stream: &str, complete: bool) -> Json {
+        let mut identity = self.identity(stream);
+        identity["complete"] = complete.into();
+        identity
+    }
 }
 
 pub(crate) enum Next {
@@ -69,6 +95,8 @@ pub(crate) enum Next {
 struct Cursor {
     /// The last Operation copied, which is saved with the rows.
     copied: u64,
+    /// The last Operation whose rejected records are recorded, which is saved with them.
+    rejected: u64,
     /// The last Operation known to need no copy, at or after `copied`. It is not saved.
     seen: u64,
 }
@@ -93,6 +121,7 @@ impl CopyProgress {
     pub fn copied(&mut self, stream: &str, batch: &CopyBatch) {
         if let Some(cursor) = self.0.get_mut(stream) {
             cursor.copied = batch.through;
+            cursor.rejected = cursor.rejected.max(batch.through);
             cursor.seen = cursor.seen.max(batch.through);
         }
     }
@@ -107,12 +136,12 @@ impl CopyProgress {
         let cursor = match self.0.get(&stream.name) {
             Some(cursor) => *cursor,
             None => {
-                let copied = Self::restore(system, &stream.name, start)?;
-                let seen = copied;
-                *self
-                    .0
-                    .entry(stream.name.clone())
-                    .or_insert(Cursor { copied, seen })
+                let cursor = Self::restore(system, &stream.name, start)?;
+                if let StreamEngine::Staged(_) = stream.engine {
+                    // What an earlier run recorded the outcome of, and could not retire.
+                    Self::retire_through(system, &stream.source, start, cursor.copied)?;
+                }
+                *self.0.entry(stream.name.clone()).or_insert(cursor)
             }
         };
         let found = Inserts::find(system.log.records()?, &stream.source, cursor.seen);
@@ -138,15 +167,55 @@ impl CopyProgress {
         Ok(Next::Batch(CopyBatch {
             source: TableDef::find(system, &stream.source)?,
             after: cursor.copied,
+            rejected: cursor.rejected,
             through: parts.last().map_or(cursor.copied, |(op_id, _)| *op_id),
             more: found.more || parts.len() < found.committed.len(),
             parts,
         }))
     }
 
-    /// The last Operation that a committed batch of the Stream copied, or `start` without one.
-    fn restore(system: &mut SystemTables, stream: &str, start: u64) -> Result<u64> {
+    /// Retire the Parts of a batch whose outcome is recorded.
+    pub fn retire(system: &mut SystemTables, batch: &CopyBatch) -> Result<()> {
+        let parts: Vec<_> = batch.parts().map(|part| part.part_id.clone()).collect();
+        system.parts.retire_parts(&parts)
+    }
+
+    /// Retire the Parts of the inserts into Table `source` after `start`, up to `copied`.
+    fn retire_through(
+        system: &mut SystemTables,
+        source: &str,
+        start: u64,
+        copied: u64,
+    ) -> Result<()> {
+        let active: Vec<(u64, String)> = system
+            .active_parts(source)?
+            .iter()
+            .filter_map(|part| {
+                let op_id = PyJson(part.get("op_id")?).unsigned()?;
+                let part_id = part.get("part_id")?.as_str()?.to_owned();
+                (start < op_id && op_id <= copied).then_some((op_id, part_id))
+            })
+            .collect();
+        let log = system.log.records()?;
+        let inserted = |op_id: u64| {
+            let operation = log.get(&op_id.to_string());
+            operation.is_some_and(|operation| {
+                operation.get("operation").and_then(Json::as_str) == Some("insert")
+                    && Inserts::status(operation) == Some("committed")
+            })
+        };
+        let parts: Vec<_> = active
+            .into_iter()
+            .filter(|(op_id, _)| inserted(*op_id))
+            .map(|(_, part_id)| part_id)
+            .collect();
+        system.parts.retire_parts(&parts)
+    }
+
+    /// How far the committed batches of the Stream got, which is `start` without one.
+    fn restore(system: &mut SystemTables, stream: &str, start: u64) -> Result<Cursor> {
         let mut copied = start;
+        let mut rejected = start;
         let mut unfinished = Vec::new();
         for (op_id, operation) in Inserts::since(system.log.records()?, start) {
             let Some(source) = operation.get("source").filter(|source| {
@@ -157,9 +226,17 @@ impl CopyProgress {
             };
             if Inserts::status(operation) == Some("committed") {
                 let through = source.get("through").and_then(|op| PyJson(op).unsigned());
-                copied = copied.max(through.ok_or_else(|| {
+                let through = through.ok_or_else(|| {
                     Error::corruption(format!("Operation {op_id} does not say what it copied"))
-                })?);
+                })?;
+                // Only an insert of rejected records says whether it completes its batch.
+                let complete = source.get("complete");
+                if complete.is_some() {
+                    rejected = rejected.max(through);
+                }
+                if complete != Some(&json!(false)) {
+                    copied = copied.max(through);
+                }
             } else {
                 unfinished.push((op_id, Inserts::status(operation) == Some("failed")));
             }
@@ -173,7 +250,11 @@ impl CopyProgress {
                 }
             }
         }
-        Ok(copied)
+        Ok(Cursor {
+            copied,
+            rejected,
+            seen: copied,
+        })
     }
 
     /// Finish the cleanup of an insert that failed.
