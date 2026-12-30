@@ -25,8 +25,11 @@ pub const DEADLINE: Duration = Duration::from_secs(60);
 
 /// A name no other test or run uses, for what a test makes in a broker.
 pub fn unique(name: &str) -> String {
+    // Tests run at once, and the clock can read the same for two of them.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    format!("{name}_{}", nanos.as_nanos())
+    format!("{name}_{}_{count}", nanos.as_nanos())
 }
 
 pub fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
