@@ -230,6 +230,12 @@ impl Insertion<'_> {
         self.commit_rows(&table, rows, json!({"kind": "statement"}))
     }
 
+    /// Insert rows in Table column order as one Part, whose Operation has this `source`.
+    pub(crate) fn insert_rows(&mut self, table: &str, rows: Vec<Row>, source: Json) -> Result<u64> {
+        let table = TableDef::find(self.system, table)?;
+        self.commit_rows(&table, rows, source)
+    }
+
     /// Insert a CSV file as one Part per Chunk and return the Operation IDs.
     pub fn from_file(
         &mut self,

@@ -293,6 +293,23 @@ pub(crate) struct Select {
     pub schema: Option<String>,
 }
 
+/// What a `CREATE STREAM` reads from.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StreamSource {
+    Broker {
+        name: String,
+        /// The lower-case name of a known Stream Engine.
+        engine: String,
+        /// The engine's options, in the order given.
+        options: Vec<(String, String)>,
+    },
+    Table {
+        name: String,
+        schema: Option<String>,
+        if_not_exists: bool,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Statement {
     Select(Select),
@@ -311,13 +328,8 @@ pub(crate) enum Statement {
     CreateStream {
         name: String,
         table: String,
-        /// What the engine reads from.
-        source: String,
-        /// The lower-case name of a known Stream Engine.
-        engine: String,
-        /// The engine's options, in the order given.
-        options: Vec<(String, String)>,
         schema: Option<String>,
+        source: StreamSource,
     },
     Insert {
         table: String,

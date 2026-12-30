@@ -1,7 +1,7 @@
 //! A Server, its clients and the crashes that the Stream tests of every broker share.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::ops::Range;
 use std::os::unix::process::ExitStatusExt;
@@ -120,34 +120,39 @@ impl Client {
         startup.extend(196_608_u32.to_be_bytes());
         startup.extend(parameters);
         client.0.write_all(&startup).unwrap();
-        client.answer().unwrap();
+        client.answer().unwrap().unwrap();
         client
     }
 
     /// The rows of one statement as text, or the message of its error.
     pub fn query(&mut self, sql: &str) -> Result<Vec<Vec<String>>, String> {
+        self.try_query(sql).unwrap()
+    }
+
+    /// [`Client::query`], failing if the Server goes away.
+    pub fn try_query(&mut self, sql: &str) -> io::Result<Result<Vec<Vec<String>>, String>> {
         let mut message = vec![b'Q'];
         message.extend((sql.len() as u32 + 5).to_be_bytes());
         message.extend(sql.as_bytes());
         message.push(0);
-        self.0.write_all(&message).unwrap();
+        self.0.write_all(&message)?;
         self.answer()
     }
 
     /// Read messages up to `ReadyForQuery`.
-    fn answer(&mut self) -> Result<Vec<Vec<String>>, String> {
+    fn answer(&mut self) -> io::Result<Result<Vec<Vec<String>>, String>> {
         let mut rows = Vec::new();
         let mut error = None;
         loop {
             let mut header = [0; 5];
-            self.0.read_exact(&mut header).unwrap();
+            self.0.read_exact(&mut header)?;
             let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
             let mut body = vec![0; length - 4];
-            self.0.read_exact(&mut body).unwrap();
+            self.0.read_exact(&mut body)?;
             match header[0] {
                 b'D' => rows.push(Self::row(&body)),
                 b'E' => error = Some(String::from_utf8_lossy(&body).into_owned()),
-                b'Z' => return error.map_or(Ok(rows), Err),
+                b'Z' => return Ok(error.map_or(Ok(rows), Err)),
                 _ => {}
             }
         }

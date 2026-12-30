@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::{Value as Json, json};
 
 use crate::core::jsonl::{JsonlFile, Record};
-use crate::core::python::PyRepr;
+use crate::core::python::{PyJson, PyRepr};
 use crate::core::system::Directory;
 use crate::error::{Error, Result};
 
@@ -27,7 +27,7 @@ pub struct StreamDef {
     pub name: String,
     /// The Table that records are inserted into.
     pub table: String,
-    /// What the engine reads from, such as a Kafka topic or a RabbitMQ stream.
+    /// What the engine reads from, such as a Kafka topic, a RabbitMQ stream or a Table.
     pub source: String,
     pub engine: StreamEngine,
 }
@@ -36,12 +36,15 @@ pub struct StreamDef {
 pub enum StreamEngine {
     Kafka(KafkaOptions),
     RabbitMq(RabbitMqOptions),
+    /// Another Table of the same Database.
+    Table(TableOptions),
 }
 
 impl StreamEngine {
-    /// What the broker keeps this Stream's offsets under, which no two Streams may share.
-    pub(crate) fn identity(&self) -> Identity<'_> {
-        match self {
+    /// What the broker keeps this Stream's offsets under, which no two Streams may share. A
+    /// Stream from a Table has no broker, and is known by its own name.
+    pub(crate) fn identity(&self) -> Option<Identity<'_>> {
+        Some(match self {
             Self::Kafka(kafka) => Identity {
                 kind: "Consumer group",
                 name: &kafka.group_id,
@@ -50,8 +53,18 @@ impl StreamEngine {
                 kind: "Consumer",
                 name: &rabbitmq.consumer_name,
             },
-        }
+            Self::Table(_) => return None,
+        })
     }
+}
+
+/// Where a Stream from a Table starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TableOptions {
+    /// The last Operation before the Stream was created, whose rows and those before it are not
+    /// copied. [`Database::create_stream`](crate::core::database::Database::create_stream)
+    /// sets it.
+    pub start: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -259,11 +272,38 @@ impl StreamDef {
         Ok(stream)
     }
 
+    /// A definition that copies the rows of Table `source` into `table`.
+    pub fn from_table(name: &str, table: &str, source: &str) -> Self {
+        Self {
+            name: name.to_owned(),
+            table: table.to_owned(),
+            source: source.to_owned(),
+            engine: StreamEngine::Table(TableOptions::default()),
+        }
+    }
+
+    /// Whether both ask for the same Stream, wherever each starts.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        let mut other = other.clone();
+        if let (StreamEngine::Table(own), StreamEngine::Table(options)) =
+            (&self.engine, &mut other.engine)
+        {
+            *options = *own;
+        }
+        *self == other
+    }
+
     /// Check what an engine needs of a definition, however it was made.
     pub(crate) fn validate(&self) -> Result<()> {
         match &self.engine {
             StreamEngine::Kafka(kafka) => kafka.validate(&self.source),
             StreamEngine::RabbitMq(rabbitmq) => rabbitmq.validate(&self.source),
+            StreamEngine::Table(_) if self.source == self.table => {
+                let table = PyRepr(&self.table);
+                let message = format!("A Stream cannot copy Table {table} into itself");
+                Err(Error::schema(message))
+            }
+            StreamEngine::Table(_) => Ok(()),
         }
     }
 
@@ -277,6 +317,7 @@ impl StreamDef {
                 "rabbitmq",
                 json!({"brokers": rabbitmq.brokers, "consumer_name": rabbitmq.consumer_name}),
             ),
+            StreamEngine::Table(table) => ("table", json!({"start": table.start})),
         };
         Record::from_iter([
             ("stream".to_owned(), self.name.as_str().into()),
@@ -298,6 +339,9 @@ impl StreamDef {
             "rabbitmq" => StreamEngine::RabbitMq(RabbitMqOptions {
                 brokers: text(options.get("brokers"))?,
                 consumer_name: text(options.get("consumer_name"))?,
+            }),
+            "table" => StreamEngine::Table(TableOptions {
+                start: PyJson(options.get("start")?).unsigned()?,
             }),
             _ => return None,
         };
@@ -375,9 +419,14 @@ mod tests {
             name: "rabbit".into(),
             ..define_rabbitmq("café/1", &[("brokers", "x:1,y:2")]).unwrap()
         };
+        let fourth = StreamDef {
+            engine: StreamEngine::Table(TableOptions { start: 7 }),
+            ..StreamDef::from_table("copy", "t", "u")
+        };
         store.add(&second).unwrap();
         store.add(&third).unwrap();
-        assert_eq!(store.list().unwrap(), [first, second, third]);
+        store.add(&fourth).unwrap();
+        assert_eq!(store.list().unwrap(), [first, second, third, fourth]);
     }
 
     #[test]
@@ -386,7 +435,7 @@ mod tests {
         for define in [define, define_rabbitmq] {
             let name = || {
                 let stream = define("t", &brokers).unwrap();
-                stream.engine.identity().name.to_owned()
+                stream.engine.identity().unwrap().name.to_owned()
             };
             let first = name();
             assert!(first.starts_with("pipedb-s-"), "{first}");
@@ -505,6 +554,7 @@ mod tests {
         for line in [
             r#"{"stream":"s"}"#,
             r#"{"stream":"s","table":"t","source":"a","engine":"x","options":{}}"#,
+            r#"{"stream":"s","table":"t","source":"a","engine":"table","options":{}}"#,
         ] {
             std::fs::write(
                 dir.path().join("_system/streams.jsonl"),

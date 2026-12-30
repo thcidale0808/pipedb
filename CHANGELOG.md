@@ -19,6 +19,8 @@ The first public version.
 - Streams: `CREATE STREAM ... ENGINE KAFKA` inserts a Kafka topic's JSON
   records into a Table, at least once, and resumes when the Server restarts.
 - `CREATE STREAM ... ENGINE RABBITMQ` does the same for a RabbitMQ stream.
+- `CREATE STREAM [IF NOT EXISTS] ... INTO table FROM table` copies the rows
+  inserted into one Table from then on into another, exactly once.
 - The Server merges small Parts into bigger sorted ones in the background.
 - The `pipedb` binary (`serve` and `demo`) and a Rust library.
 - MIT and Apache-2.0 licenses.
