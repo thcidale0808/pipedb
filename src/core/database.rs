@@ -14,7 +14,7 @@ use crate::core::lock::DirLock;
 use crate::core::merge::{self, MergeOperation, PartMerge};
 use crate::core::python::{PyPath, PyRepr};
 use crate::core::scan::SnapshotScan;
-use crate::core::stream::{StreamDef, StreamEngine, StreamStore};
+use crate::core::stream::{StreamDef, StreamStore};
 use crate::core::system::SystemTables;
 use crate::error::{Code, Error, Result};
 use crate::types::{ColumnType, Identifier, Input, Row, Value};
@@ -186,7 +186,7 @@ impl Database {
         let mut state = self.open_state()?;
         TableDef::find(&mut state.system, &stream.table)?;
         let store = StreamStore(&self.data_dir);
-        let StreamEngine::Kafka(kafka) = &stream.engine;
+        let identity = stream.engine.identity();
         for existing in store.list()? {
             if existing.name == stream.name {
                 let name = PyRepr(&stream.name);
@@ -194,10 +194,9 @@ impl Database {
                     "Stream {name} already exists"
                 )));
             }
-            let StreamEngine::Kafka(other) = &existing.engine;
-            if other.group_id == kafka.group_id {
-                let (group, name) = (PyRepr(&kafka.group_id), PyRepr(&existing.name));
-                let message = format!("Consumer group {group} is already used by Stream {name}");
+            if existing.engine.identity() == identity {
+                let (used, name) = (PyRepr(identity.name), PyRepr(&existing.name));
+                let message = format!("{} {used} is already used by Stream {name}", identity.kind);
                 return Err(Error::schema(message));
             }
         }

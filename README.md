@@ -426,8 +426,9 @@ CREATE TABLE t (a INT NOT NULL) ORDER BY (a);
 CREATE TABLE t (a INT[]) ORDER BY (a);
 CREATE TABLE t (a INT) PARTITION BY (a) ORDER BY (a);
 CREATE STREAM IF NOT EXISTS s INTO events FROM 'events' ENGINE KAFKA (brokers = '127.0.0.1:9092');
+CREATE STREAM IF NOT EXISTS s INTO events FROM 'events' ENGINE RABBITMQ (brokers = '127.0.0.1:5552');
 CREATE STREAM s INTO other.events FROM 'events' ENGINE KAFKA (brokers = '127.0.0.1:9092');
-CREATE STREAM s INTO events FROM 'events' ENGINE RABBITMQ (brokers = '127.0.0.1:9092');
+CREATE STREAM s INTO events FROM 'events' ENGINE PULSAR (brokers = '127.0.0.1:6650');
 
 -- INSERT
 INSERT INTO events VALUES (1, 'ada', 2.5);
@@ -468,17 +469,31 @@ data grid works.
 
 ## Streams
 
-The [Server](#server) can read a Kafka topic into a Table. Create the Table,
-then the Stream that fills it:
+The [Server](#server) can read a Kafka topic or a RabbitMQ stream into a Table.
+Create the Table, then the Stream that fills it:
 
 ```sql
 CREATE TABLE clicks (id BIGINT, user TEXT, score DOUBLE PRECISION, ok BOOLEAN) ORDER BY (id);
 CREATE STREAM clicks_in INTO clicks FROM 'clicks' ENGINE KAFKA (brokers = '127.0.0.1:9092');
 ```
 
-`INTO` names the Table, `FROM` the source, which for Kafka is a topic, and
-`ENGINE` says what kind of source it is. `KAFKA` is the only one so far. Its
-options are:
+`INTO` names the Table, `FROM` the source, and `ENGINE` says what kind of
+source it is: [`KAFKA`](#kafka) or [`RABBITMQ`](#rabbitmq), each with its own
+options.
+
+The Stream is saved in the data directory, and the Server starts it at once.
+Every later `pipedb serve` of that directory resumes it from the offsets that
+the broker keeps for it, without another `CREATE STREAM`. A new Stream starts
+at the oldest record the source still holds. Queries run while Streams insert.
+
+A Database opened as a [library](#library) saves a Stream but does not read
+from it, unless the program starts a
+`pipedb::stream::runner::StreamRunner`. There is no `DROP STREAM` or
+`ALTER STREAM` yet.
+
+### Kafka
+
+The source is a topic. The options are:
 
 | Option | Meaning |
 | --- | --- |
@@ -487,15 +502,35 @@ options are:
 
 pipedb connects to the brokers in plaintext, without TLS or SASL.
 
-The Stream is saved in the data directory, and the Server starts it at once.
-Every later `pipedb serve` of that directory resumes it from the offsets its
-group committed, without another `CREATE STREAM`. A new group starts at the
-oldest record the topic still holds. Queries run while Streams insert.
+### RabbitMQ
 
-A Database opened as a [library](#library) saves a Stream but does not read
-from it, unless the program starts a
-`pipedb::stream::runner::StreamRunner`. There is no `DROP STREAM` or
-`ALTER STREAM` yet.
+The source is a [stream](https://www.rabbitmq.com/docs/streams), not a classic
+or quorum queue. pipedb does not create it: declare a queue with the argument
+`x-queue-type` set to `stream` first. pipedb reads it over the stream
+protocol, so enable that plugin on the broker, which then listens on port 5552:
+
+```bash
+rabbitmq-plugins enable rabbitmq_stream
+```
+
+```sql
+CREATE STREAM clicks_rabbit INTO clicks FROM 'clicks' ENGINE RABBITMQ (brokers = '127.0.0.1:5552');
+```
+
+| Option | Meaning |
+| --- | --- |
+| `brokers` | Required: `host:port` of the stream protocol, or several separated by commas, which are tried in turn |
+| `consumer_name` | The name under which the broker keeps the Stream's offset. By default a new one for this Stream, `pipedb-`, its name, `-` and a number |
+
+pipedb connects in plaintext, as the broker's default user `guest` in the
+virtual host `/`. Use it on a trusted network only. There is no option for
+another user, a password or TLS, and `brokers` refuses a URL, so that no
+secret ends up in the SQL, the data directory or the log. A broker accepts
+`guest` only from its own host by default; its Docker image accepts it from
+anywhere.
+
+Do not give two data directories the same `consumer_name` for one stream. Each
+would read every record, and overwrite the offset of the other.
 
 ### Records
 
@@ -506,25 +541,42 @@ Each record's value is a JSON object with exactly the Table's columns:
 ```
 
 `BIGINT` takes a whole number without a point or exponent, `DOUBLE PRECISION`
-any finite number, `TEXT` a string and `BOOLEAN` `true` or `false`. The
-record's key and headers are ignored.
+any finite number, `TEXT` a string and `BOOLEAN` `true` or `false`. A Kafka
+record's key and headers are ignored, and so are a RabbitMQ message's
+properties and annotations.
+
+The value of a RabbitMQ message is its body, as AMQP 0-9-1 clients and the
+stream clients publish it: binary data in an AMQP 1.0 message. Batches that a
+stream client packed together are read if they are uncompressed or use gzip.
 
 Records are inserted in batches, one Part each, once a batch has 10,000
-records or 16 MiB, or is a second old. A topic with a few records each second
+records or 16 MiB, or is a second old. A source with a few records each second
 therefore makes many small Parts, which the Server
 [merges](#merging-parts) later.
 
 ### Replayed records
 
 Delivery is at least once. A Stream commits the offsets of a batch only after
-its Part is committed, so a crash never loses a record that Kafka still has.
+its Part is committed, so a crash never loses a record that the broker still has.
 A crash, or a failed commit, between the two makes the Stream insert the
 batch again, and the Table then holds those rows twice. Nothing removes them.
 If that matters, give each record a unique ID, so that whoever reads the
 Table can tell a replayed row from a new one.
 
-Kafka removes old records by its retention settings. Records removed while
-the Server is stopped, or while a Stream is stopped, are lost.
+A RabbitMQ Stream that loses its connection also goes on from the offset the
+broker has, which can be behind the last batch if that was when the connection
+broke.
+
+### Retention
+
+Kafka and RabbitMQ remove old records by the retention settings of the topic or
+stream, whether or not pipedb has read them. Records removed while the Server
+is stopped, or while a Stream is stopped, are lost, and the Stream goes on from
+the oldest one left without saying so. Set the retention to longer than the
+longest stop you expect, including the time to notice a
+[malformed record](#malformed-records). In RabbitMQ it is `x-max-age` and
+`x-max-length-bytes`, or a policy with `max-age` and `max-length-bytes`; a
+stream without them keeps everything.
 
 ### Malformed records
 
@@ -537,10 +589,15 @@ Server's log says where it is:
 Stream 'clicks_in' stopped, and reads no more until the Server restarts: [VALUE_INVALID] bad record in partition 0 at offset 42: Field 'id': Expected int, got str
 ```
 
-Restarting the Server reads the same record, and stops there again. Kafka
-cannot change a record, so to go on you have to skip it. Stop the Server, then
-move the group past it with Kafka's own tool. The group is named in the line
-the Stream logs when it starts, `... as consumer group '...'`:
+Restarting the Server reads the same record, and stops there again. Neither
+broker can change a record, so to go on you have to skip it. To keep it, send a
+corrected copy to the topic or stream.
+
+#### Skip a record in Kafka
+
+Stop the Server, then move the group past the record with Kafka's own tool. The
+group is named in the line the Stream logs when it starts,
+`... as consumer group '...'`:
 
 ```bash
 kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9092 \
@@ -550,13 +607,44 @@ kafka-consumer-groups.sh --bootstrap-server 127.0.0.1:9092 \
 
 `clicks:0` is the topic and partition from the message, and the offset is one
 past the bad record. Kafka refuses while the group has members, which after a
-killed Server it has for about 10 seconds. To keep the record, send a
-corrected copy to the topic. Then start the Server again.
+killed Server it has for about 10 seconds. Then start the Server again.
+
+#### Skip a record in RabbitMQ
+
+The log names the offset, without a partition:
+
+```text
+Stream 'clicks_rabbit' stopped, and reads no more until the Server restarts: [VALUE_INVALID] bad record at offset 42: Field 'id': Expected int, got str
+```
+
+1. Stop the Server.
+2. Find the consumer's name in the line the Stream logged when it started,
+   `... as consumer '...'`.
+3. On the broker's host, store the offset of the bad record for that consumer.
+   RabbitMQ keeps the last offset that is done, so this is the offset from the
+   message, not the one after it:
+
+   <!-- tests/rabbitmq_streams.rs runs this command. -->
+   ```bash
+   rabbitmqctl eval '{ok, Pid} = rabbit_stream_manager:lookup_leader(<<"/">>, <<"clicks">>),
+       osiris:write_tracking(Pid, <<"pipedb-clicks_rabbit-18f3a2">>, {offset, 42}).'
+   ```
+
+   It prints `ok`. `clicks` is the RabbitMQ stream, and `/` the virtual host.
+4. Start the Server again. The Stream goes on with the record at offset 43.
+
+RabbitMQ has no command of its own for this, so step 3 calls the broker's
+internals; it is tested with RabbitMQ 4.2. Any stream client that can store an
+offset for a consumer name does the same.
+
+If the message says `cannot read the batch from offset 42 to 51`, no record of
+that batch can be read, usually because of its compression. Store the last of
+its offsets, 51, to skip all of it.
 
 ### Failures
 
-While a broker is away, or a topic does not exist, the Stream logs it and
-keeps trying. It does the same when an insert fails, such as on a full disk.
+While a broker is away, or the topic or stream does not exist, the Stream logs
+it and keeps trying. It does the same when an insert fails, such as on a full disk.
 
 ## Merging Parts
 
@@ -700,8 +788,8 @@ with `pipedb demo`.
 `cargo test` checks this README's SQL statements, unsupported examples, type
 names, error codes, SQLSTATEs and library program. CI also runs the
 walkthrough's `psql` commands and compares what they print, with
-`tests/walkthrough_check.sh`, and the Stream tests against a Kafka broker,
-with `tests/kafka_check.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
+`tests/walkthrough_check.sh`, and the Stream tests against a Kafka and a
+RabbitMQ broker, with `tests/kafka_check.sh` and `tests/rabbitmq_check.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
 checks, and [docs/ci.md](docs/ci.md) for what runs on a pull request.
 
 ## Contributing

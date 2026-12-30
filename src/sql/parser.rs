@@ -11,8 +11,8 @@
 //! explain    := "EXPLAIN" ["ANALYZE"] select        (a select from a table)
 //! create     := "CREATE" "TABLE" table "(" ident type ("," ident type)* ")"
 //!               "ORDER" "BY" "(" ident ("," ident)* ")"    (no schema but public)
-//! stream     := "CREATE" "STREAM" ident "INTO" table "FROM" string "ENGINE" "KAFKA"
-//!               "(" option ("," option)* ")"
+//! stream     := "CREATE" "STREAM" ident "INTO" table "FROM" string "ENGINE"
+//!               ("KAFKA" | "RABBITMQ") "(" option ("," option)* ")"
 //! option     := ident "=" string
 //! type       := "INT" | "INTEGER" | "BIGINT" | "FLOAT" | "REAL" | "DOUBLE" "PRECISION"
 //!             | "TEXT" | "VARCHAR" ["(" integer ")"] | "BOOLEAN"
@@ -152,6 +152,8 @@ pub(crate) const TABLE_OPTION_WORDS: &[&str] = &[
     "using",
     "with",
 ];
+/// The Stream Engines, in lower case.
+const STREAM_ENGINES: &[&str] = &["kafka", "rabbitmq"];
 const COMPARISON_OPS: &[&str] = &["=", "<>", "!=", "<", "<=", ">", ">="];
 const ISOLATION_LEVELS: &[&[&str]] = &[
     &["serializable"],
@@ -692,12 +694,16 @@ impl Parser {
         self.expect_keyword("FROM")?;
         let source = self.expect_string("the source, as text in quotes")?;
         self.expect_word("engine")?;
-        if !self.at_word(&["kafka"]) {
-            if matches!(self.current().kind, TokenKind::Ident { quoted: false, .. }) {
-                let engine = self.upper();
-                return Err(self.unsupported(format!("ENGINE {engine} is not supported")));
-            }
-            return Err(self.error("expected an engine name"));
+        let engine = match &self.current().kind {
+            TokenKind::Ident {
+                name,
+                quoted: false,
+            } => name.to_ascii_lowercase(),
+            _ => return Err(self.error("expected an engine name")),
+        };
+        if !STREAM_ENGINES.contains(&engine.as_str()) {
+            let engine = self.upper();
+            return Err(self.unsupported(format!("ENGINE {engine} is not supported")));
         }
         self.advance();
         self.expect_op("(")?;
@@ -711,7 +717,7 @@ impl Parser {
             name,
             table,
             source,
-            engine: "kafka".into(),
+            engine,
             options,
             schema,
         })

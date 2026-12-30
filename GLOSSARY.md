@@ -67,7 +67,7 @@ A named, saved rule that inserts the records of an outside source into one Table
 _Avoid_: Pipeline, connector, subscription
 
 **Stream Engine**:
-The kind of source a Stream reads, such as `KAFKA`, with its own options.
+The kind of source a Stream reads, `KAFKA` or `RABBITMQ`, with its own options.
 _Avoid_: Driver, provider
 
 ### Queries
