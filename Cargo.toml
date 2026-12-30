@@ -20,7 +20,7 @@ aws-config = { version = "1.8.18", default-features = false, features = ["defaul
 aws-credential-types = { version = "1.2", default-features = false }
 aws-sdk-sqs = { version = "1.102", default-features = false, features = ["default-https-client", "rt-tokio"] }
 ctrlc = "3"
-fancy-regex = "0.16"
+fancy-regex = "0.22"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 httparse = "1"
 indexmap = "2"
