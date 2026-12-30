@@ -88,7 +88,7 @@ impl Place {
     }
 
     fn open_with(&self, hooks: Hooks) -> Database {
-        Database::open_storage_with(&self.storage(), hooks).unwrap()
+        open_soon(&self.storage(), hooks)
     }
 
     /// The same Database for another host. That one has only what is on S3, and for a hybrid
@@ -237,6 +237,24 @@ fn at_once<T: Copy + Send + std::fmt::Debug>(cases: &[T], check: impl Fn(T) + Sy
                 .unwrap();
         }
     });
+}
+
+/// Open a Database that nothing uses any more. A process that another test is starting has a copy
+/// of every open file until it runs its program, so a data directory can stay locked for a moment
+/// after it was closed.
+fn open_soon(storage: &Storage, hooks: Hooks) -> Database {
+    until("the data directory", || {
+        match Database::open_storage_with(storage, hooks.clone()) {
+            Err(error)
+                if error
+                    .message
+                    .starts_with("Data directory is already locked") =>
+            {
+                None
+            }
+            opened => Some(opened.unwrap()),
+        }
+    })
 }
 
 fn try_run(db: &Database, sql: &str) -> Result<Vec<Row>> {
@@ -778,7 +796,7 @@ fn child_process() {
         Mode::S3 => Storage::S3(options),
     };
     let (hooks, armed) = at_step(step, true);
-    let db = Arc::new(Database::open_storage_with(&storage, hooks).unwrap());
+    let db = Arc::new(open_soon(&storage, hooks));
     armed.store(true, Ordering::SeqCst);
     match action {
         "insert" => insert(&db, "t", &[(5, "new"), (0, "new")]),

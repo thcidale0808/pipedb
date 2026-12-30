@@ -376,9 +376,22 @@ fn a_hybrid_database_moves_with_its_directory_but_never_goes_back_to_an_old_copy
 }
 
 /// The old owner is one whose renewals stopped, as if it was suspended. Its System Tables are its
-/// own, so only its checks of the Root Object can stop it.
+/// own, so only its checks of the Root Object can stop it. Each action is the first one it tries,
+/// because it knows better after that, and none may leave a commit in its files.
 #[test]
 fn a_hybrid_owner_that_was_replaced_can_change_nothing() {
+    let insert = |db: &Database| {
+        let sql = "INSERT INTO t (id, value) VALUES (4, 'd')";
+        db.execute(sql, &[], &Session::default()).map(|_| ())
+    };
+    let merge = |db: &Database| db.merge("t", |parts| Some(0..parts.len())).map(|_| ());
+    thread::scope(|scope| {
+        scope.spawn(|| a_replaced_hybrid_owner_cannot(insert));
+        scope.spawn(|| a_replaced_hybrid_owner_cannot(merge));
+    });
+}
+
+fn a_replaced_hybrid_owner_cannot(action: impl Fn(&Database) -> Result<()>) {
     let shared = Shared::new();
     let dir = tempfile::tempdir().unwrap();
     let host = |name: &str| dir.path().join(name);
@@ -388,24 +401,20 @@ fn a_hybrid_owner_that_was_replaced_can_change_nothing() {
     run(&old, "INSERT INTO t (id, value) VALUES (2, 'b')");
     old.stop_renewing();
     copy_dir(&host("old"), &host("new"));
-    let log = std::fs::read(host("old").join("_system/log.jsonl")).unwrap();
+    let read = |name: &str| std::fs::read_to_string(host("old").join("_system").join(name));
+    let before = ["log.jsonl", "parts.jsonl"].map(|name| (name, read(name).unwrap().len()));
     let new = shared.open_hybrid(&host("new")).unwrap();
     run(&new, "INSERT INTO t (id, value) VALUES (3, 'c')");
 
-    let merge = |db: &Database| db.merge("t", |parts| Some(0..parts.len())).map(|_| ());
-    assert_eq!(merge(&old).unwrap_err().code, Code::Locked);
-    for sql in [
-        "INSERT INTO t (id, value) VALUES (4, 'd')",
-        "CREATE TABLE u (id BIGINT) ORDER BY (id)",
-        "SELECT * FROM t",
-    ] {
-        let error = old.execute(sql, &[], &Session::default()).err().unwrap();
-        assert_eq!(error.code, Code::Locked, "{sql}");
+    assert_eq!(action(&old).unwrap_err().code, Code::Locked);
+    for (name, length) in before {
+        let added = read(name).unwrap().split_off(length);
+        let committed = added.contains("committed") || added.contains("replaces");
+        assert!(!committed, "{name}: {added}");
     }
+    let select = old.execute("SELECT * FROM t", &[], &Session::default());
+    assert_eq!(select.err().unwrap().code, Code::Locked);
     drop(old);
-    let after = std::fs::read(host("old").join("_system/log.jsonl")).unwrap();
-    let added = String::from_utf8(after[log.len()..].to_vec()).unwrap();
-    assert!(!added.contains("committed"), "{added}");
     assert_eq!(run(&new, "SELECT id FROM t").len(), 3);
 }
 
