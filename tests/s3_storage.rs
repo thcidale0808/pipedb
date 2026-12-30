@@ -140,7 +140,7 @@ impl Place {
     fn serve(&self) -> Serving {
         let (args, name) = self.serve_args();
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        Serving::start_on(self.host.path(), &args, &name)
+        Serving::start_on(self.host.path(), &args, &name, &[])
     }
 
     /// What a second `pipedb serve` says, which must fail.
@@ -1123,7 +1123,7 @@ fn records_sent_over_http_are_delivered() {
         let (args, name) = place.serve_args();
         let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
         args.extend(["--ingest", "ingest.json"]);
-        let server = Serving::start_on(place.host.path(), &args, &name);
+        let server = Serving::start_on(place.host.path(), &args, &name, &[]);
         let body = r#"{"id": 1, "value": "v"}"#;
         let mut api = TcpStream::connect(server.api.as_ref().unwrap()).unwrap();
         let length = body.len();

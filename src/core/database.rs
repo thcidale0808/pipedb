@@ -347,7 +347,7 @@ impl Database {
                 return Err(Error::schema(message));
             }
         }
-        let identity = stream.engine.identity();
+        let identity = stream.identity();
         for existing in &saved {
             if existing.name == stream.name {
                 if may_exist && existing.matches(&stream) {
@@ -358,10 +358,10 @@ impl Database {
                     "Stream {name} already exists"
                 )));
             }
-            if let Some(identity) = identity
-                && existing.engine.identity() == Some(identity)
+            if let Some(identity) = &identity
+                && existing.identity().as_ref() == Some(identity)
             {
-                let (used, name) = (PyRepr(identity.name), PyRepr(&existing.name));
+                let (used, name) = (PyRepr(&identity.name), PyRepr(&existing.name));
                 let message = format!("{} {used} is already used by Stream {name}", identity.kind);
                 return Err(Error::schema(message));
             }

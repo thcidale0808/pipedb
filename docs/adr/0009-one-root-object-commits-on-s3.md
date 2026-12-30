@@ -18,7 +18,7 @@ What a process publishes only ever grows. So a write without an answer needs no 
 - **A lock object beside the data** cannot stop a process that wakes up after its lock was taken from writing. Making the commit itself conditional can.
 - **One write to S3 for each System Table record**, as with files, would keep the code the same and take about seven requests for an insert.
 - **DynamoDB for the commit** was needed before S3 had conditional writes. Now it would be another service to set up.
-- **The AWS SDK** needs a newer Rust than pipedb does. `object_store` does conditional writes and the credentials of roles, but does not read `~/.aws`.
+- **The AWS SDK**, which SQS Streams use. `object_store` is smaller to use for conditional writes and has a store in memory, on which the tests of ownership run. It finds the credentials of roles, but does not read `~/.aws`.
 
 ## Consequences
 

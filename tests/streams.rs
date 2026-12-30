@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use pipedb::core::database::Database;
-use pipedb::core::stream::{KafkaOptions, RabbitMqOptions, StreamDef, StreamEngine, TableOptions};
+use pipedb::core::stream::{
+    KafkaOptions, RabbitMqOptions, SqsOptions, StreamDef, StreamEngine, TableOptions,
+};
 use pipedb::error::{Code, Result};
 use pipedb::pg::catalog::Session;
 
@@ -222,6 +224,84 @@ fn refused_rabbitmq_streams_are_not_saved() {
     assert_eq!(error.code, Code::SchemaInvalid);
     assert!(!error.message.contains("hunter2"), "{}", error.message);
     assert_eq!(db.streams().unwrap(), [rabbit()]);
+}
+
+const QUEUE: &str = "https://sqs.eu-west-1.amazonaws.com/123456789012/clicks.fifo";
+
+#[test]
+fn an_sqs_stream_is_saved_without_credentials_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = events(dir.path());
+    let sql = format!("CREATE STREAM Queued INTO events FROM '{QUEUE}' ENGINE SQS");
+    assert_eq!(run(&db, &sql).unwrap(), "CREATE STREAM");
+    let local = "http://localhost:9324/000000000000/clicks";
+    let sql =
+        format!("CREATE STREAM local INTO events FROM '{local}' ENGINE sqs (region = 'eu-west-1')");
+    run(&db, &sql).unwrap();
+    let queued = |name: &str, source: &str| StreamDef {
+        name: name.into(),
+        source: source.into(),
+        engine: StreamEngine::Sqs(SqsOptions {
+            region: "eu-west-1".into(),
+        }),
+        ..incoming()
+    };
+    let expected = [queued("queued", QUEUE), queued("local", local)];
+    assert_eq!(db.streams().unwrap(), expected);
+    drop(db);
+    assert_eq!(open(dir.path()).streams().unwrap(), expected);
+    let saved = std::fs::read_to_string(dir.path().join("_system/streams.jsonl")).unwrap();
+    let first = format!(
+        r#"{{"stream":"queued","table":"events","source":"{QUEUE}","engine":"sqs","options":{{"region":"eu-west-1"}}}}"#
+    );
+    assert_eq!(saved.lines().next().unwrap(), first);
+}
+
+#[test]
+fn refused_sqs_streams_are_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = events(dir.path());
+    let sql = |name: &str, table: &str, url: &str, options: &str| {
+        format!("CREATE STREAM {name} INTO {table} FROM '{url}' ENGINE SQS {options}")
+    };
+    run(&db, &sql("queued", "events", QUEUE, "")).unwrap();
+    let other = QUEUE.replace("clicks", "other");
+    let secret = QUEUE.replace("sqs.", "user:hunter2@sqs.");
+    let legacy = QUEUE.replace("sqs.eu-west-1.", "eu-west-1.queue.");
+    let local = "http://localhost:9324/123456789012/clicks.fifo";
+    let cases = [
+        (sql("queued", "events", &other, ""), Code::StreamExists),
+        // The queue of another Stream.
+        (sql("s", "events", QUEUE, ""), Code::SchemaInvalid),
+        (sql("s", "events", &legacy, ""), Code::SchemaInvalid),
+        (
+            sql("s", "events", local, "(region = 'eu-west-1')"),
+            Code::SchemaInvalid,
+        ),
+        (sql("s", "missing", &other, ""), Code::TableNotFound),
+        (sql("s", "pg_type", &other, ""), Code::SqlUnsupported),
+        (
+            sql("IF NOT EXISTS s", "events", &other, ""),
+            Code::SqlUnsupported,
+        ),
+        (sql("s", "events", "clicks", ""), Code::SchemaInvalid),
+        (sql("s", "events", &secret, ""), Code::SchemaInvalid),
+        (sql("s", "events", &other, "()"), Code::SqlSyntax),
+        (
+            sql("s", "events", &other, "(region = 'us-east-1')"),
+            Code::SchemaInvalid,
+        ),
+        (
+            sql("s", "events", &other, "(secret_access_key = 'hunter2')"),
+            Code::SchemaInvalid,
+        ),
+    ];
+    for (number, (sql, code)) in cases.into_iter().enumerate() {
+        let error = run(&db, &sql).unwrap_err();
+        assert_eq!(error.code, code, "case {number}");
+        assert!(!error.message.contains("hunter2"), "{}", error.message);
+    }
+    assert_eq!(db.streams().unwrap().len(), 1);
 }
 
 #[test]

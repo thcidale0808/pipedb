@@ -17,7 +17,7 @@ Run `cargo test --locked` and `cargo clippy` before saying a change is done.
 
 With Docker, `tests/kafka_check.sh` runs the Stream tests in `tests/kafka_streams.rs` against a Kafka broker; `cargo test` skips them.
 
-With Docker, `tests/rabbitmq_check.sh` does the same for `tests/rabbitmq_streams.rs` and a RabbitMQ broker. Both share `tests/stream_harness/`.
+With Docker, `tests/rabbitmq_check.sh` does the same for `tests/rabbitmq_streams.rs` and a RabbitMQ broker, and `tests/sqs_check.sh` for `tests/sqs_streams.rs` and a local SQS-compatible server, with test credentials. They share `tests/stream_harness/`.
 
 `tests/s3_check.sh` runs `tests/s3_storage.rs`, the tests of every Storage Mode, against a local SeaweedFS, which it downloads; `cargo test` skips them. It needs no Docker and never reaches AWS.
 

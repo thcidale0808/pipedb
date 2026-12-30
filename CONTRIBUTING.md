@@ -11,7 +11,7 @@ feature. For a large change, open one before you write the code.
 
 ## Set up
 
-You need Rust 1.89 or later. To build librdkafka you also need a C compiler,
+You need Rust 1.91.1 or later. To build librdkafka you also need a C compiler,
 `make` and, on macOS, CMake. pipedb runs on Linux and macOS.
 
 ```bash
@@ -30,11 +30,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
 With Docker, you can run the Stream tests against a Kafka and a RabbitMQ
-broker, which `cargo test` skips:
+broker and an SQS-compatible server, which `cargo test` skips:
 
 ```bash
 tests/kafka_check.sh
 tests/rabbitmq_check.sh
+tests/sqs_check.sh  # never reaches AWS
 ```
 
 This downloads SeaweedFS, a store that speaks the S3 protocol, and runs the
