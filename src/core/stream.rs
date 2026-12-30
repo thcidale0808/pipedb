@@ -1,6 +1,8 @@
 //! Named Streams: what each one reads and the Table it inserts into, saved in
 //! `_system/streams.jsonl`.
 
+use std::collections::BTreeMap;
+use std::net::Ipv6Addr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,13 +18,16 @@ const STREAMS_FILENAME: &str = "streams.jsonl";
 /// The longest topic name Kafka accepts.
 const MAX_TOPIC_LENGTH: usize = 249;
 
+/// The longest name RabbitMQ accepts, in bytes, for a stream and for a consumer.
+const MAX_RABBITMQ_NAME_LENGTH: usize = 255;
+
 /// A Stream's definition. What differs between Stream Engines is in `engine`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamDef {
     pub name: String,
     /// The Table that records are inserted into.
     pub table: String,
-    /// What the engine reads from, such as a Kafka topic.
+    /// What the engine reads from, such as a Kafka topic or a RabbitMQ stream.
     pub source: String,
     pub engine: StreamEngine,
 }
@@ -30,6 +35,83 @@ pub struct StreamDef {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamEngine {
     Kafka(KafkaOptions),
+    RabbitMq(RabbitMqOptions),
+}
+
+impl StreamEngine {
+    /// What the broker keeps this Stream's offsets under, which no two Streams may share.
+    pub(crate) fn identity(&self) -> Identity<'_> {
+        match self {
+            Self::Kafka(kafka) => Identity {
+                kind: "Consumer group",
+                name: &kafka.group_id,
+            },
+            Self::RabbitMq(rabbitmq) => Identity {
+                kind: "Consumer",
+                name: &rabbitmq.consumer_name,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Identity<'a> {
+    /// What the engine calls it, which also tells the engines' identities apart.
+    pub kind: &'static str,
+    pub name: &'a str,
+}
+
+/// The options of one `CREATE STREAM`, by the names its engine knows.
+struct GivenOptions<'a> {
+    /// The engine's name, for messages.
+    engine: &'static str,
+    values: BTreeMap<&'a str, &'a str>,
+}
+
+impl<'a> GivenOptions<'a> {
+    /// A message names an option but never repeats its value, which may be a secret that does
+    /// not belong there.
+    fn read(engine: &'static str, known: &[&str], options: &'a [(String, String)]) -> Result<Self> {
+        let mut values = BTreeMap::new();
+        for (name, value) in options {
+            if !known.contains(&name.as_str()) {
+                let message = format!("Unknown {engine} option {}", PyRepr(name));
+                return Err(Error::schema(message));
+            }
+            Self::validate_text(engine, name, value)?;
+            if values.insert(name.as_str(), value.as_str()).is_some() {
+                return Err(Error::schema(format!("Duplicate {engine} option {name}")));
+            }
+        }
+        Ok(Self { engine, values })
+    }
+
+    fn get(&self, name: &str) -> Option<String> {
+        self.values.get(name).map(|value| (*value).to_owned())
+    }
+
+    fn require(&self, name: &str) -> Result<String> {
+        self.get(name)
+            .ok_or_else(|| Error::schema(format!("{} needs the {name} option", self.engine)))
+    }
+
+    fn validate_text(engine: &str, name: &str, value: &str) -> Result<()> {
+        if value.trim().is_empty() || value.contains('\0') {
+            let message = format!("{engine} option {name} must be a non-empty text");
+            return Err(Error::schema(message));
+        }
+        Ok(())
+    }
+
+    /// An identity no other Stream has used, so that two data directories cannot share offsets,
+    /// and a Stream created again does not resume from old ones.
+    fn new_identity(stream: &str) -> String {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        format!("pipedb-{stream}-{nanos:x}")
+    }
 }
 
 /// How a Kafka Stream reaches its topic.
@@ -44,44 +126,19 @@ pub struct KafkaOptions {
 impl KafkaOptions {
     /// Read the options of `CREATE STREAM` for the Stream called `stream`.
     fn from_options(stream: &str, options: &[(String, String)]) -> Result<Self> {
-        let mut brokers = None;
-        let mut group_id = None;
-        for (name, value) in options {
-            let slot = match name.as_str() {
-                "brokers" => &mut brokers,
-                "group_id" => &mut group_id,
-                _ => {
-                    let message = format!("Unknown KAFKA option {}", PyRepr(name));
-                    return Err(Error::schema(message));
-                }
-            };
-            Self::validate_text(name, value)?;
-            if slot.replace(value.clone()).is_some() {
-                return Err(Error::schema(format!("Duplicate KAFKA option {name}")));
-            }
-        }
+        let given = GivenOptions::read("KAFKA", &["brokers", "group_id"], options)?;
         Ok(Self {
-            brokers: brokers.ok_or_else(|| Error::schema("KAFKA needs the brokers option"))?,
-            group_id: group_id.unwrap_or_else(|| Self::new_group_id(stream)),
+            brokers: given.require("brokers")?,
+            group_id: given
+                .get("group_id")
+                .unwrap_or_else(|| GivenOptions::new_identity(stream)),
         })
     }
 
-    /// A group no other Stream has used, so that two data directories cannot split a topic
-    /// between them, and a Stream created again does not resume from old offsets.
-    fn new_group_id(stream: &str) -> String {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        format!("pipedb-{stream}-{nanos:x}")
-    }
-
-    fn validate_text(name: &str, value: &str) -> Result<()> {
-        if value.trim().is_empty() || value.contains('\0') {
-            let message = format!("KAFKA option {name} must be a non-empty text");
-            return Err(Error::schema(message));
-        }
-        Ok(())
+    fn validate(&self, topic: &str) -> Result<()> {
+        Self::validate_topic(topic)?;
+        GivenOptions::validate_text("KAFKA", "brokers", &self.brokers)?;
+        GivenOptions::validate_text("KAFKA", "group_id", &self.group_id)
     }
 
     fn validate_topic(topic: &str) -> Result<()> {
@@ -100,6 +157,81 @@ impl KafkaOptions {
     }
 }
 
+/// How a RabbitMQ Stream reaches its stream. It logs in as the broker's default user, so there
+/// are no credentials to save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RabbitMqOptions {
+    /// `host:port` of the stream protocol, or several of them separated by commas.
+    pub brokers: String,
+    /// The name under which the broker keeps the offset where the Stream resumes.
+    pub consumer_name: String,
+}
+
+impl RabbitMqOptions {
+    /// Read the options of `CREATE STREAM` for the Stream called `stream`.
+    fn from_options(stream: &str, options: &[(String, String)]) -> Result<Self> {
+        let given = GivenOptions::read("RABBITMQ", &["brokers", "consumer_name"], options)?;
+        Ok(Self {
+            brokers: given.require("brokers")?,
+            consumer_name: given
+                .get("consumer_name")
+                .unwrap_or_else(|| GivenOptions::new_identity(stream)),
+        })
+    }
+
+    /// The `host:port` of each broker.
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = &str> {
+        self.brokers.split(',').map(str::trim)
+    }
+
+    fn validate(&self, source: &str) -> Result<()> {
+        if !Self::is_name(source) {
+            let message = format!("Invalid RabbitMQ stream name {}", PyRepr(source));
+            return Err(Error::schema(message));
+        }
+        if !self.addresses().all(Self::is_address) {
+            // It may be a URL with a password, so the message does not repeat it.
+            return Err(Error::schema(
+                "RABBITMQ option brokers must be host:port, or several separated by commas",
+            ));
+        }
+        if !Self::is_name(&self.consumer_name) {
+            let message = format!(
+                "RABBITMQ option consumer_name must be 1 to {MAX_RABBITMQ_NAME_LENGTH} bytes, \
+                 without control characters or outer spaces"
+            );
+            return Err(Error::schema(message));
+        }
+        Ok(())
+    }
+
+    fn is_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= MAX_RABBITMQ_NAME_LENGTH
+            && name.trim() == name
+            && !name.contains(char::is_control)
+    }
+
+    fn is_address(address: &str) -> bool {
+        let Some((host, port)) = address.rsplit_once(':') else {
+            return false;
+        };
+        let host = match host.strip_prefix('[') {
+            Some(ip) => ip
+                .strip_suffix(']')
+                .is_some_and(|ip| ip.parse::<Ipv6Addr>().is_ok()),
+            None => {
+                !host.is_empty()
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            }
+        };
+        host && port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u16>().is_ok_and(|port| port != 0)
+    }
+}
+
 impl StreamDef {
     /// The definition that `CREATE STREAM` asks for. `engine` is the engine's lower-case name.
     pub(crate) fn from_statement(
@@ -111,6 +243,7 @@ impl StreamDef {
     ) -> Result<Self> {
         let engine = match engine {
             "kafka" => StreamEngine::Kafka(KafkaOptions::from_options(name, options)?),
+            "rabbitmq" => StreamEngine::RabbitMq(RabbitMqOptions::from_options(name, options)?),
             _ => {
                 let message = format!("Unknown stream engine {}", PyRepr(engine));
                 return Err(Error::schema(message));
@@ -128,10 +261,10 @@ impl StreamDef {
 
     /// Check what an engine needs of a definition, however it was made.
     pub(crate) fn validate(&self) -> Result<()> {
-        let StreamEngine::Kafka(kafka) = &self.engine;
-        KafkaOptions::validate_topic(&self.source)?;
-        KafkaOptions::validate_text("brokers", &kafka.brokers)?;
-        KafkaOptions::validate_text("group_id", &kafka.group_id)
+        match &self.engine {
+            StreamEngine::Kafka(kafka) => kafka.validate(&self.source),
+            StreamEngine::RabbitMq(rabbitmq) => rabbitmq.validate(&self.source),
+        }
     }
 
     fn to_record(&self) -> Record {
@@ -139,6 +272,10 @@ impl StreamDef {
             StreamEngine::Kafka(kafka) => (
                 "kafka",
                 json!({"brokers": kafka.brokers, "group_id": kafka.group_id}),
+            ),
+            StreamEngine::RabbitMq(rabbitmq) => (
+                "rabbitmq",
+                json!({"brokers": rabbitmq.brokers, "consumer_name": rabbitmq.consumer_name}),
             ),
         };
         Record::from_iter([
@@ -157,6 +294,10 @@ impl StreamDef {
             "kafka" => StreamEngine::Kafka(KafkaOptions {
                 brokers: text(options.get("brokers"))?,
                 group_id: text(options.get("group_id"))?,
+            }),
+            "rabbitmq" => StreamEngine::RabbitMq(RabbitMqOptions {
+                brokers: text(options.get("brokers"))?,
+                consumer_name: text(options.get("consumer_name"))?,
             }),
             _ => return None,
         };
@@ -214,6 +355,10 @@ mod tests {
         StreamDef::from_statement("s", "t", source, "kafka", &options(pairs))
     }
 
+    fn define_rabbitmq(source: &str, pairs: &[(&str, &str)]) -> Result<StreamDef> {
+        StreamDef::from_statement("s", "t", source, "rabbitmq", &options(pairs))
+    }
+
     #[test]
     fn a_definition_is_read_back_as_it_was_saved() {
         let dir = tempfile::tempdir().unwrap();
@@ -226,20 +371,108 @@ mod tests {
             ..define("events", &[("brokers", "x:1")]).unwrap()
         };
         store.add(&first).unwrap();
+        let third = StreamDef {
+            name: "rabbit".into(),
+            ..define_rabbitmq("café/1", &[("brokers", "x:1,y:2")]).unwrap()
+        };
         store.add(&second).unwrap();
-        assert_eq!(store.list().unwrap(), [first, second]);
+        store.add(&third).unwrap();
+        assert_eq!(store.list().unwrap(), [first, second, third]);
     }
 
     #[test]
-    fn a_default_group_is_new_each_time() {
-        let group = || {
-            let StreamEngine::Kafka(kafka) = define("t", &[("brokers", "x:1")]).unwrap().engine;
-            kafka.group_id
-        };
-        let first = group();
-        assert!(first.starts_with("pipedb-s-"), "{first}");
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        assert_ne!(first, group());
+    fn a_default_identity_is_new_each_time() {
+        let brokers = [("brokers", "x:1")];
+        for define in [define, define_rabbitmq] {
+            let name = || {
+                let stream = define("t", &brokers).unwrap();
+                stream.engine.identity().name.to_owned()
+            };
+            let first = name();
+            assert!(first.starts_with("pipedb-s-"), "{first}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert_ne!(first, name());
+        }
+    }
+
+    #[test]
+    fn a_saved_kafka_definition_still_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("_system")).unwrap();
+        // A line as it was written before there was a second engine.
+        let line = r#"{"stream":"s","table":"t","source":"a","engine":"kafka","options":{"brokers":"x:1","group_id":"g"}}"#;
+        let path = dir.path().join("_system/streams.jsonl");
+        std::fs::write(path, format!("{line}\n")).unwrap();
+        let expected = define("a", &[("brokers", "x:1"), ("group_id", "g")]).unwrap();
+        assert_eq!(StreamStore(dir.path()).list().unwrap(), [expected]);
+    }
+
+    #[test]
+    fn bad_rabbitmq_options_and_names_are_refused() {
+        let brokers = ("brokers", "localhost:5552");
+        let long = "a".repeat(256);
+        let bad_name = "RABBITMQ option consumer_name must be 1 to 255 bytes, \
+                        without control characters or outer spaces";
+        for (source, pairs, message) in [
+            ("t", &[][..], "RABBITMQ needs the brokers option"),
+            (
+                "t",
+                &[brokers, brokers],
+                "Duplicate RABBITMQ option brokers",
+            ),
+            (
+                "t",
+                &[brokers, ("password", "hunter2")],
+                "Unknown RABBITMQ option 'password'",
+            ),
+            (
+                "t",
+                &[brokers, ("group_id", "g")],
+                "Unknown RABBITMQ option 'group_id'",
+            ),
+            (
+                "t",
+                &[brokers, ("consumer_name", "")],
+                "RABBITMQ option consumer_name must be a non-empty text",
+            ),
+            ("t", &[brokers, ("consumer_name", " a")], bad_name),
+            ("t", &[brokers, ("consumer_name", &long)], bad_name),
+            ("", &[brokers], "Invalid RabbitMQ stream name ''"),
+            ("a ", &[brokers], "Invalid RabbitMQ stream name 'a '"),
+            ("a\n", &[brokers], "Invalid RabbitMQ stream name 'a\\n'"),
+        ] {
+            let error = define_rabbitmq(source, pairs).unwrap_err();
+            assert_eq!(error.message, message);
+        }
+        define_rabbitmq(&long, &[brokers]).unwrap_err();
+        define_rabbitmq(&long[1..], &[brokers]).unwrap();
+    }
+
+    #[test]
+    fn rabbitmq_brokers_are_addresses_and_never_hold_a_password() {
+        for good in ["a:1", "a.b-c_d:5552, 127.0.0.1:65535", "[::1]:5552"] {
+            define_rabbitmq("t", &[("brokers", good)]).unwrap();
+        }
+        for bad in [
+            "a",
+            "a:",
+            ":1",
+            "a:0",
+            "a:65536",
+            "a:+1",
+            "a:1,",
+            "::1:5552",
+            "[x]:1",
+            "guest:hunter2@a:1",
+            "rabbitmq-stream://guest:hunter2@a:5552",
+        ] {
+            let error = define_rabbitmq("t", &[("brokers", bad)]).unwrap_err();
+            assert_eq!(
+                error.message,
+                "RABBITMQ option brokers must be host:port, or several separated by commas",
+                "{bad}"
+            );
+        }
     }
 
     #[test]

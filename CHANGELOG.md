@@ -18,6 +18,7 @@ The first public version.
 - A Server for Postgres clients, tested with `psql` 18 and DBeaver.
 - Streams: `CREATE STREAM ... ENGINE KAFKA` inserts a Kafka topic's JSON
   records into a Table, at least once, and resumes when the Server restarts.
+- `CREATE STREAM ... ENGINE RABBITMQ` does the same for a RabbitMQ stream.
 - The Server merges small Parts into bigger sorted ones in the background.
 - The `pipedb` binary (`serve` and `demo`) and a Rust library.
 - MIT and Apache-2.0 licenses.

@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use pipedb::core::database::Database;
-use pipedb::core::stream::{KafkaOptions, StreamDef, StreamEngine};
+use pipedb::core::stream::{KafkaOptions, RabbitMqOptions, StreamDef, StreamEngine};
 use pipedb::error::{Code, Result};
 use pipedb::pg::catalog::Session;
 
 const OPTIONS: &str = "ENGINE KAFKA (brokers = '127.0.0.1:9092', group_id = 'g1')";
+
+const RABBITMQ: &str = "ENGINE RABBITMQ (brokers = '127.0.0.1:5552', consumer_name = 'g1')";
 
 fn run(db: &Database, sql: &str) -> Result<String> {
     let mut result = db.execute(sql, &[], &Session::default())?;
@@ -38,6 +40,17 @@ fn incoming() -> StreamDef {
     }
 }
 
+fn rabbit() -> StreamDef {
+    StreamDef {
+        name: "rabbit".into(),
+        engine: StreamEngine::RabbitMq(RabbitMqOptions {
+            brokers: "127.0.0.1:5552".into(),
+            consumer_name: "g1".into(),
+        }),
+        ..incoming()
+    }
+}
+
 #[test]
 fn a_stream_is_saved_and_restored_once() {
     let dir = tempfile::tempdir().unwrap();
@@ -45,10 +58,13 @@ fn a_stream_is_saved_and_restored_once() {
     assert!(db.streams().unwrap().is_empty());
     let sql = format!("create stream Incoming into public.events from 'clicks.v1' {OPTIONS};");
     assert_eq!(run(&db, &sql).unwrap(), "CREATE STREAM");
-    assert_eq!(db.streams().unwrap(), [incoming()]);
+    // A Kafka group and a RabbitMQ consumer of the same name have nothing to do with each other.
+    let sql = format!("create stream Rabbit into events from 'clicks.v1' {RABBITMQ}");
+    assert_eq!(run(&db, &sql).unwrap(), "CREATE STREAM");
+    assert_eq!(db.streams().unwrap(), [incoming(), rabbit()]);
     drop(db);
     for _ in 0..2 {
-        assert_eq!(open(dir.path()).streams().unwrap(), [incoming()]);
+        assert_eq!(open(dir.path()).streams().unwrap(), [incoming(), rabbit()]);
     }
 }
 
@@ -162,6 +178,53 @@ fn refused_streams_are_not_saved() {
 }
 
 #[test]
+fn refused_rabbitmq_streams_are_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = events(dir.path());
+    let create = |name: &str| format!("CREATE STREAM {name} INTO events FROM 'clicks.v1'");
+    run(&db, &format!("{} {RABBITMQ}", create("rabbit"))).unwrap();
+    for (sql, code) in [
+        (
+            format!("{} {RABBITMQ}", create("rabbit")),
+            Code::StreamExists,
+        ),
+        // It is refused for every engine, so it never passes for a Stream that was created.
+        (
+            format!("{} {RABBITMQ}", create("IF NOT EXISTS rabbit")),
+            Code::SqlUnsupported,
+        ),
+        // The consumer of another Stream.
+        (format!("{} {RABBITMQ}", create("s")), Code::SchemaInvalid),
+        (
+            format!("{} ENGINE RABBITMQ (consumer_name = 'x')", create("s")),
+            Code::SchemaInvalid,
+        ),
+        (
+            format!(
+                "{} ENGINE RABBITMQ (brokers = 'x:1', group_id = 'x')",
+                create("s")
+            ),
+            Code::SchemaInvalid,
+        ),
+        (format!("{} ENGINE RABBITMQ", create("s")), Code::SqlSyntax),
+        (
+            format!("{} ENGINE \"rabbitmq\" (brokers = 'x:1')", create("s")),
+            Code::SqlSyntax,
+        ),
+    ] {
+        assert_eq!(run(&db, &sql).unwrap_err().code, code, "{sql}");
+    }
+    let secret = format!(
+        "{} ENGINE RABBITMQ (brokers = 'rabbitmq-stream://guest:hunter2@x:5552')",
+        create("s")
+    );
+    let error = run(&db, &secret).unwrap_err();
+    assert_eq!(error.code, Code::SchemaInvalid);
+    assert!(!error.message.contains("hunter2"), "{}", error.message);
+    assert_eq!(db.streams().unwrap(), [rabbit()]);
+}
+
+#[test]
 fn a_definition_made_in_code_is_checked_too() {
     let dir = tempfile::tempdir().unwrap();
     let db = events(dir.path());
@@ -181,8 +244,15 @@ fn a_definition_made_in_code_is_checked_too() {
 fn describing_create_stream_saves_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let db = events(dir.path());
-    let sql = format!("CREATE STREAM incoming INTO events FROM 't' {OPTIONS}");
-    let described = db.describe(&sql).unwrap();
-    assert!(described.columns.is_empty() && described.param_types.is_empty());
+    let heard = Arc::new(Mutex::new(Vec::new()));
+    let names = heard.clone();
+    db.watch_streams(move |stream| names.lock().unwrap().push(stream.name))
+        .unwrap();
+    for options in [OPTIONS, RABBITMQ] {
+        let sql = format!("CREATE STREAM incoming INTO events FROM 't' {options}");
+        let described = db.describe(&sql).unwrap();
+        assert!(described.columns.is_empty() && described.param_types.is_empty());
+    }
     assert!(db.streams().unwrap().is_empty());
+    assert!(heard.lock().unwrap().is_empty());
 }

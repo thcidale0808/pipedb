@@ -15,8 +15,10 @@ use crate::core::python::PyRepr;
 use crate::core::stream::{StreamDef, StreamEngine};
 use crate::error::{Code, Error, Result};
 use crate::pg::server::Log;
-use crate::stream::kafka::{KafkaRecord, KafkaSource, Offsets};
+use crate::stream::kafka::KafkaSource;
+use crate::stream::rabbitmq::RabbitMqSource;
 use crate::stream::record::RowMapper;
+use crate::stream::source::{Offsets, Polled, Record, Source};
 use crate::types::Row;
 
 /// A batch is inserted once it holds this many rows or bytes of records, or is this old.
@@ -99,7 +101,7 @@ struct Batch {
 }
 
 impl Batch {
-    fn push(&mut self, record: &KafkaRecord, row: Row) {
+    fn push(&mut self, record: &Record, row: Row) {
         self.started.get_or_insert_with(Instant::now);
         self.rows.push(row);
         self.bytes += record.value.as_ref().map_or(0, Vec::len);
@@ -163,25 +165,19 @@ impl Worker {
             .with_catalog(|catalog| catalog.table(&self.stream.table))?;
         let columns: Vec<String> = table.columns.iter().map(|(name, _)| name.clone()).collect();
         let mapper = RowMapper::new(table);
-        let StreamEngine::Kafka(options) = &self.stream.engine;
-        let source = KafkaSource::subscribe(
-            &PyRepr(&self.stream.name).to_string(),
-            &self.stream.source,
-            options,
-            self.shared.log.clone(),
-        )?;
-        self.warn(&format!(
-            "reads Kafka topic {} into Table {} as consumer group {}",
-            PyRepr(&self.stream.source),
-            PyRepr(&self.stream.table),
-            PyRepr(&options.group_id),
-        ));
+        let mut source = self.subscribe()?;
+        let source = source.as_mut();
         let mut batch = Batch::default();
         while !self.shared.stopping() {
             let record = match source.poll(POLL) {
-                Ok(record) => record,
+                Ok(Polled::Record(record)) => Some(record),
+                Ok(Polled::Nothing) => None,
+                Ok(Polled::Restarted) => {
+                    batch = Batch::default();
+                    None
+                }
                 Err(error) => {
-                    self.store(&source, &columns, &mut batch)?;
+                    self.store(source, &columns, &mut batch)?;
                     return Err(error);
                 }
             };
@@ -190,25 +186,53 @@ impl Worker {
                     Ok(row) => batch.push(&record, row),
                     Err(error) => {
                         // What came before it is good.
-                        self.store(&source, &columns, &mut batch)?;
-                        let message = format!(
-                            "bad record in partition {} at offset {}: {}",
-                            record.partition, record.offset, error.message
-                        );
+                        self.store(source, &columns, &mut batch)?;
+                        let place = source.place(&record);
+                        let message = format!("bad record {place}: {}", error.message);
                         return Err(Error::validation(message));
                     }
                 }
             }
             if batch.is_due() {
-                self.store(&source, &columns, &mut batch)?;
+                self.store(source, &columns, &mut batch)?;
             }
         }
         Ok(())
     }
 
+    /// Start reading from the source, and log from where and as whom.
+    fn subscribe(&self) -> Result<Box<dyn Source>> {
+        let StreamDef {
+            name,
+            table,
+            source,
+            engine,
+        } = &self.stream;
+        let log = self.shared.log.clone();
+        let (from, opened): (_, Box<dyn Source>) = match engine {
+            StreamEngine::Kafka(options) => (
+                "Kafka topic",
+                Box::new(KafkaSource::subscribe(name, source, options, log)?),
+            ),
+            StreamEngine::RabbitMq(options) => (
+                "RabbitMQ stream",
+                Box::new(RabbitMqSource::new(name, source, options, log)),
+            ),
+        };
+        let identity = engine.identity();
+        self.warn(&format!(
+            "reads {from} {} into Table {} as {} {}",
+            PyRepr(source),
+            PyRepr(table),
+            identity.kind.to_lowercase(),
+            PyRepr(identity.name),
+        ));
+        Ok(opened)
+    }
+
     /// Insert the batch as one Part, then commit its offsets. A failed insert is tried again
     /// until it works or the Stream is stopped.
-    fn store(&self, source: &KafkaSource, columns: &[String], batch: &mut Batch) -> Result<()> {
+    fn store(&self, source: &mut dyn Source, columns: &[String], batch: &mut Batch) -> Result<()> {
         if batch.rows.is_empty() {
             return Ok(());
         }
@@ -230,6 +254,7 @@ impl Worker {
                 if self.shared.stopping() {
                     return Ok(());
                 }
+                source.keep_alive();
                 thread::sleep(POLL);
             }
             wait = (wait * 2).min(LONGEST_RETRY);

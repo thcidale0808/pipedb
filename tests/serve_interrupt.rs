@@ -149,12 +149,16 @@ fn a_second_ctrl_c_does_not_wait_for_the_close() {
 }
 
 #[test]
-fn ctrl_c_stops_a_server_whose_streams_broker_is_away() {
+fn ctrl_c_stops_a_server_whose_streams_brokers_are_away() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(&dir.path().join("data"));
     create(&db, "events", &[("id", "int")], &["id"]);
-    let sql = "CREATE STREAM s INTO events FROM 't' ENGINE KAFKA (brokers = '127.0.0.1:1')";
-    db.execute(sql, &[], &Default::default()).unwrap();
+    for sql in [
+        "CREATE STREAM s INTO events FROM 't' ENGINE KAFKA (brokers = '127.0.0.1:1')",
+        "CREATE STREAM r INTO events FROM 't' ENGINE RABBITMQ (brokers = '127.0.0.1:1')",
+    ] {
+        db.execute(sql, &[], &Default::default()).unwrap();
+    }
     db.close();
     let mut server = Serving::start(dir.path());
     let _client = server.client();
@@ -163,8 +167,11 @@ fn ctrl_c_stops_a_server_whose_streams_broker_is_away() {
     server.interrupt();
     let (status, stderr) = server.exit(Duration::from_secs(15));
     assert!(status.success(), "{status} {stderr}");
-    assert!(
-        stderr.contains("Stream 's' reads Kafka topic 't'"),
-        "{stderr}"
-    );
+    for report in [
+        "Stream 's' reads Kafka topic 't'",
+        "Stream 'r' reads RabbitMQ stream 't'",
+        "Stream 'r': RabbitMQ at 127.0.0.1:1: Connection refused",
+    ] {
+        assert!(stderr.contains(report), "{stderr}");
+    }
 }

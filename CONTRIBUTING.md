@@ -29,11 +29,12 @@ cargo fmt --check
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 ```
 
-With Docker, you can run the Stream tests against a Kafka broker, which
-`cargo test` skips:
+With Docker, you can run the Stream tests against a Kafka and a RabbitMQ
+broker, which `cargo test` skips:
 
 ```bash
 tests/kafka_check.sh
+tests/rabbitmq_check.sh
 ```
 
 With Docker, you can also check what `psql` 18 prints against

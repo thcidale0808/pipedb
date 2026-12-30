@@ -17,6 +17,8 @@ Run `cargo test --locked` and `cargo clippy` before saying a change is done.
 
 With Docker, `tests/kafka_check.sh` runs the Stream tests in `tests/kafka_streams.rs` against a Kafka broker; `cargo test` skips them.
 
+With Docker, `tests/rabbitmq_check.sh` does the same for `tests/rabbitmq_streams.rs` and a RabbitMQ broker. Both share `tests/stream_harness/`.
+
 With Docker, `tests/psql_check.sh` compares what `psql` 18 prints with `tests/fixtures/psql.txt`; it needs `cargo build --release`.
 
 `tests/fixtures/` records how pipedb behaves. After an intended change in behaviour, rewrite it with `PIPEDB_REWRITE_FIXTURES=1 cargo test` until no fixture changes, run the tests without the variable, and review the diff. A reply added or removed has to be edited by hand. The variable is refused when `CI` is set.
