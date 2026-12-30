@@ -45,7 +45,7 @@ A fixed-size batch of records read from a file during a file insert; each Chunk 
 _Avoid_: Batch, page, block
 
 **Part**:
-An immutable, column-oriented unit on disk holding the records written by exactly one Operation, sorted by the table's Sort Key. A table's visible records are the union of its Active Parts. A Part is deleted only after a Merge has replaced it, or if a Merge wrote it and did not finish.
+An immutable, column-oriented unit on disk holding the records written by exactly one Operation, sorted by the table's Sort Key. A table's visible records are the union of its Active Parts. A Merge retires the Parts it replaces without deleting them.
 _Avoid_: Segment, SSTable, file, run
 
 **Active Part**:

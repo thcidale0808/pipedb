@@ -13,7 +13,6 @@ use crate::core::database::{OpenGuard, PartEntry, PartStats, TableDef};
 use crate::core::encoding::ColumnFile;
 use crate::core::hooks::{Hooks, Step};
 use crate::core::jsonl::Record;
-use crate::core::merge::PartPin;
 use crate::core::python::{PyJson, PyPath};
 use crate::error::{Error, IoContext, Result};
 use crate::types::{Input, Row, Value};
@@ -37,7 +36,6 @@ impl PartEntry {
             path: text("path")?,
             row_count: PyJson(field("row_count")?).unsigned().unwrap_or(u64::MAX),
             stats: stats.map(PartStats::from_json).transpose()?,
-            pin: None,
         })
     }
 }
@@ -152,8 +150,6 @@ impl SnapshotScan {
         if rows.values.is_none() {
             let (values, size) = rows.load(self.on_read.is_some(), &self.hooks)?;
             rows.values = Some(values);
-            // The rows are in memory, so a merge may delete the files.
-            rows.pin = None;
             if let Some(on_read) = &mut self.on_read {
                 on_read(size);
             }
@@ -313,7 +309,6 @@ struct PartRows {
     smallest_key: Option<Row>,
     /// The values of each column that are still to be yielded, once read.
     values: Option<Vec<std::vec::IntoIter<Value>>>,
-    pin: Option<PartPin>,
 }
 
 impl PartRows {
@@ -325,7 +320,6 @@ impl PartRows {
             columns,
             smallest_key: part.stats.map(|stats| stats.min),
             values: None,
-            pin: part.pin,
         })
     }
 

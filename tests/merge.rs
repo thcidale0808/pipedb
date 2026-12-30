@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -76,17 +77,26 @@ fn merge_statuses(data_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The directories below the Table's `parts`, which must be those of its Active Parts.
-fn assert_only_active_files(db: &Database, data_dir: &Path) {
+/// The directories below the Table's `parts`, and those of the Parts that have been Active,
+/// which a merge never deletes.
+fn part_directories(data_dir: &Path) -> (BTreeSet<PathBuf>, BTreeSet<PathBuf>) {
     let directory = data_dir.join("tables/events/parts");
-    let mut found: Vec<PathBuf> = std::fs::read_dir(directory)
+    let found = std::fs::read_dir(&directory)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .collect();
-    found.sort();
-    let mut active: Vec<PathBuf> = parts(db).iter().map(|p| part_dir(data_dir, p)).collect();
-    active.sort();
-    assert_eq!(found, active);
+    let published = records(data_dir, "parts.jsonl")
+        .iter()
+        .filter(|record| record["active"] == true)
+        .map(|record| directory.join(record["part_id"].as_str().unwrap()))
+        .collect();
+    (found, published)
+}
+
+/// Replaced Parts are kept, and a merge that did not publish leaves nothing.
+fn assert_only_published_files(data_dir: &Path) {
+    let (found, published) = part_directories(data_dir);
+    assert_eq!(found, published);
 }
 
 #[test]
@@ -114,10 +124,8 @@ fn a_merge_keeps_every_row_in_the_same_order() {
         let ids: Vec<&str> = inputs.iter().map(|part| part.part_id.as_str()).collect();
         assert_eq!(folded["replaces"], json!(ids));
         assert_eq!(folded["active"], Json::Bool(true));
-        // The pins that the Snapshot above held are gone with it.
-        drop(inputs);
         assert_eq!(merge_all(&db).is_some(), run.len() < 3);
-        assert_only_active_files(&db, dir.path());
+        assert_only_published_files(dir.path());
 
         drop(db);
         let db = open(dir.path());
@@ -144,7 +152,7 @@ fn nothing_is_merged_unless_two_parts_are_chosen() {
 }
 
 #[test]
-fn a_scan_started_before_a_merge_keeps_its_files() {
+fn a_merge_keeps_the_files_of_the_parts_it_replaces() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
     three_parts(&db);
@@ -165,10 +173,22 @@ fn a_scan_started_before_a_merge_keeps_its_files() {
     let all: Vec<Row> = untouched.map(Result::unwrap).collect();
     assert_eq!(all, before);
 
-    // Nothing holds them now, so the next merge deletes them.
+    // Retired, not deleted: later merges and restarts leave them, marked as no longer Active.
     assert!(merge_all(&db).is_some());
-    assert!(replaced.iter().all(|directory| !directory.exists()));
-    assert_only_active_files(&db, dir.path());
+    drop(db);
+    let db = open(dir.path());
+    assert!(replaced.iter().all(|directory| directory.is_dir()));
+    assert_only_published_files(dir.path());
+    let retired = db
+        .with_system(|system| {
+            let parts = system.parts.records()?;
+            Ok(["000000000001", "000000000002", "000000000003"].map(|id| parts[id].clone()))
+        })
+        .unwrap();
+    for part in retired {
+        assert_eq!(part["active"], Json::Bool(false));
+        assert_eq!(part["merged_into"], "000000000004");
+    }
 }
 
 /// Runs `action` the first time the hooks reach a matching step.
@@ -255,7 +275,7 @@ fn every_scan_sees_each_batch_once_while_inserts_and_merges_run() {
     merge_all(&db);
     assert_eq!(rows(&db, "events").len(), 2 * BATCHES as usize);
     assert_eq!(parts(&db).len(), 1);
-    assert_only_active_files(&db, dir.path());
+    assert_only_published_files(dir.path());
 }
 
 #[test]
@@ -410,10 +430,11 @@ fn a_crash_at_any_step_leaves_exactly_one_generation() {
         );
         assert_eq!(recovery_state(dir.path())["entries"], json!({}));
 
-        // The next merge clears up whatever the crash left.
         merge_all(&db);
         assert_eq!(rows(&db, "events"), before, "point {point} merged");
-        assert_only_active_files(&db, dir.path());
+        // A crash may also leave the Part that was being written, which is not Active.
+        let (found, published) = part_directories(dir.path());
+        assert!(published.is_subset(&found), "point {point}");
         drop(db);
         assert_eq!(
             rows(&open(dir.path()), "events"),
@@ -458,7 +479,7 @@ fn a_failed_step_leaves_exactly_one_generation() {
         let db = open(dir.path());
         assert_eq!(rows(&db, "events"), expected, "point {point} reopened");
         merge_all(&db);
-        assert_only_active_files(&db, dir.path());
+        assert_only_published_files(dir.path());
     }
 }
 
@@ -485,7 +506,7 @@ fn a_publication_that_cannot_be_appended_fails_the_merge() {
     assert_eq!(rows(&db, "events"), before);
     assert_eq!(parts(&db).len(), 3);
     assert_eq!(merge_statuses(dir.path()), ["failed"]);
-    assert_only_active_files(&db, dir.path());
+    assert_only_published_files(dir.path());
 }
 
 #[test]

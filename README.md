@@ -594,17 +594,18 @@ one Part Registry record that activates it and deactivates the others. That
 record is the commit, so nothing has to be repaired by hand:
 
 - If the Server stops before the record is written, the old Parts stay in use.
-  The next start marks the merge `failed`, and the first merge afterwards
-  deletes what it had written.
+  The next start marks the merge `failed`. What it had written stays on disk,
+  in a Part that is not Active.
 - If it stops after, the merged Part is in use, and the next start marks the
   merge `committed`.
-- The files of replaced Parts are kept while a running Query may still read
-  them, and deleted at the next look for something to merge, which the Server
-  does each second. Any left by a stopped Server are deleted after it starts
-  again.
+- A merge that fails while the Server runs deletes what it had written.
+
+Replaced Parts are retired, not deleted: their files stay on disk, and the Part
+Registry marks them not Active, with the Part they were `merged_into`. So a data
+directory grows with each merge, by about the size of the Part it writes.
 
 An older version of pipedb must not open a data directory once a merge has run
-in it: it does not know the record, so its Queries fail or show rows twice.
+in it: it does not know the record, so its Queries show rows twice.
 
 ## Errors
 

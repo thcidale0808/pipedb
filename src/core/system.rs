@@ -529,26 +529,7 @@ impl PartRegistry {
         op_id: u64,
         row_count: u64,
     ) -> Result<()> {
-        self.register(Self::new_part(part_id, table, path, op_id, row_count))
-    }
-
-    /// [`PartRegistry::add_part`] for the Part that a merge is about to write. Its files are
-    /// deleted if it is never published.
-    pub(crate) fn add_merged_part(
-        &mut self,
-        part_id: &str,
-        table: &str,
-        path: &str,
-        op_id: u64,
-        row_count: u64,
-    ) -> Result<()> {
-        let mut entry = Self::new_part(part_id, table, path, op_id, row_count);
-        entry.insert("merge".into(), true.into());
-        self.register(entry)
-    }
-
-    fn new_part(part_id: &str, table: &str, path: &str, op_id: u64, row_count: u64) -> Record {
-        record(json!({
+        self.table.append(record(json!({
             "part_id": part_id,
             "table": table,
             "path": path,
@@ -556,11 +537,7 @@ impl PartRegistry {
             "stats": null,
             "op_id": op_id,
             "row_count": row_count,
-        }))
-    }
-
-    fn register(&mut self, entry: Record) -> Result<()> {
-        self.table.append(entry)?;
+        })))?;
         self.hooks.hit(Step::PartAdded)
     }
 
@@ -602,26 +579,6 @@ impl PartRegistry {
     fn stats(min: &Row, max: &Row) -> Json {
         let key = |row: &Row| row.iter().map(Value::to_json).collect::<Vec<_>>();
         json!({"min": key(min), "max": key(max)})
-    }
-
-    /// The `(table, part_id, path)` of each Part that no Snapshot to come will hold: replaced by
-    /// a merge, or written by a merge that did not publish it. No merge may be running.
-    pub(crate) fn discarded(&mut self) -> Result<Vec<(String, String, String)>> {
-        let discarded = |part: &Record| {
-            part.contains_key("merged_into")
-                || (part.get("merge") == Some(&Json::Bool(true))
-                    && part.get("active") != Some(&Json::Bool(true)))
-        };
-        let text = |part: &Record, key: &str| {
-            let value = part.get(key).and_then(Json::as_str);
-            value.unwrap_or_default().to_owned()
-        };
-        Ok(self
-            .records()?
-            .iter()
-            .filter(|(_, part)| discarded(part))
-            .map(|(id, part)| (text(part, "table"), id.clone(), text(part, "path")))
-            .collect())
     }
 
     /// Forget what was folded, after an append that may or may not have reached the file.

@@ -3,13 +3,12 @@
 //! A merge is an Operation. It writes the new Part while it is inactive, then publishes it with a
 //! single Part Registry record, which commits it: after that record a crash is finished at the next
 //! start, and before it the merge counts as failed.
+//!
+//! The replaced Parts are retired, not deleted: their files stay and they are no longer Active.
 
-use std::collections::HashMap;
 use std::fs;
-use std::io;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 
 use serde_json::json;
 
@@ -18,7 +17,7 @@ use crate::core::hooks::Hooks;
 use crate::core::part::Part;
 use crate::core::system::SystemTables;
 use crate::error::{Error, Result};
-use crate::types::{Identifier, Row};
+use crate::types::Row;
 
 /// Which run of a Table's Parts is merged next.
 ///
@@ -73,60 +72,6 @@ impl MergePolicy {
 /// Where a Table's Part is, relative to the data directory.
 fn part_path(table: &str, part_id: &str) -> String {
     format!("tables/{table}/parts/{part_id}")
-}
-
-/// Shared by every scan that may still read a Part.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct PartPin(Arc<()>);
-
-/// The files of the Parts that merges replace, kept while a scan may read them.
-#[derive(Default)]
-pub(crate) struct PartFiles {
-    /// The pins of Active Parts that a Snapshot has held.
-    pins: HashMap<String, PartPin>,
-    /// The directories to delete once nothing else holds their pin.
-    retired: Vec<(PathBuf, PartPin)>,
-    /// Whether what earlier runs left has been retired.
-    swept: bool,
-}
-
-impl PartFiles {
-    pub fn pin(&mut self, part_id: &str) -> PartPin {
-        self.pins.entry(part_id.to_owned()).or_default().clone()
-    }
-
-    pub fn retire(&mut self, data_dir: &Path, table: &str, parts: &[PartEntry]) {
-        for part in parts {
-            let pin = self.pins.remove(&part.part_id).unwrap_or_default();
-            let directory = data_dir.join(part_path(table, &part.part_id));
-            self.retired.push((directory, pin));
-        }
-    }
-
-    /// Delete what no scan holds. A directory that cannot be deleted is tried again.
-    pub fn delete_unused(&mut self) {
-        self.retired.retain(|(directory, pin)| {
-            Arc::strong_count(&pin.0) > 1
-                || fs::remove_dir_all(directory)
-                    .is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
-        });
-    }
-
-    /// [`PartFiles::delete_unused`], including on first use what an earlier run of the Database
-    /// did not get to delete. No merge may be running.
-    pub fn delete_discarded(&mut self, data_dir: &Path, system: &mut SystemTables) -> Result<()> {
-        if !self.swept {
-            for (table, part_id, path) in system.parts.discarded()? {
-                // Never delete anything but the directory that a Part of the Table has.
-                if Identifier(&table).validate().is_ok() && path == part_path(&table, &part_id) {
-                    self.retired.push((data_dir.join(path), PartPin::default()));
-                }
-            }
-            self.swept = true;
-        }
-        self.delete_unused();
-        Ok(())
-    }
 }
 
 /// Fail if the Operation of one of `inputs` has not committed. Its Part is Active only because
@@ -185,13 +130,9 @@ impl MergeOperation {
             .log
             .start(op_id, table, "merge", Some(source))
             .and_then(|()| {
-                system.parts.add_merged_part(
-                    &operation.part_id,
-                    table,
-                    &operation.path,
-                    op_id,
-                    rows,
-                )
+                system
+                    .parts
+                    .add_part(&operation.part_id, table, &operation.path, op_id, rows)
             });
         match registered {
             Ok(()) => Ok(operation),
@@ -221,7 +162,8 @@ impl MergeOperation {
         Ok(())
     }
 
-    /// Fail the Operation and delete what it wrote, unless its Part was published after all.
+    /// Fail the Operation and delete what it wrote, which no reader has seen, unless its Part
+    /// was published after all. The Parts it was to replace are left as they are.
     pub fn abandon(&self, system: &mut SystemTables, data_dir: &Path) {
         system.parts.reload();
         let published = system.parts.records().map(|parts| {
@@ -318,7 +260,6 @@ mod tests {
             path: path.into(),
             row_count: row_count as u64,
             stats: Some(stats),
-            pin: None,
         }
     }
 
