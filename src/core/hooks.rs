@@ -31,6 +31,9 @@ pub enum Step<'a> {
     PartActivated(&'a str, bool),
     /// A merged Part has replaced the Parts it was made from.
     PartsReplaced(&'a str),
+    /// About to retire this many staged Parts, whose outcome is recorded.
+    RetiringParts(usize),
+    PartsRetired(usize),
     /// About to mark an Operation committed.
     Committing(u64),
     /// About to drop an Operation's recovery entry.
@@ -65,6 +68,8 @@ impl Step<'_> {
             Self::PartActivated(_, true) => "parts.set_active",
             Self::PartActivated(_, false) => "parts.set_inactive",
             Self::PartsReplaced(_) => "parts.replace",
+            Self::RetiringParts(_) => "parts.retire",
+            Self::PartsRetired(_) => "parts.retired",
             Self::Committing(_) => "log.commit",
             Self::ClearingRecovery(_) => "recovery.clear",
             Self::CommittingOffsets(_) => "stream.commit",
