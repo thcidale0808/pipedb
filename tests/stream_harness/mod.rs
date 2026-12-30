@@ -8,7 +8,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -40,10 +40,30 @@ pub fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// Held while a process starts, which has the open files of this one for a moment, and with them
+/// the lock of every open Database.
+static STARTING: Mutex<()> = Mutex::new(());
+
+pub fn spawn(command: &mut Command) -> Child {
+    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    command.spawn().unwrap()
+}
+
+/// Close a Database that is opened again, here or by another process, while other tests start
+/// processes.
+#[allow(dead_code)]
+pub fn close(db: Database) {
+    let _starting = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    drop(db);
+}
+
 /// `pipedb serve` on the Database in `dir`/data, killed when dropped.
 pub struct Serving {
     child: Child,
     address: String,
+    /// Where it accepts records, if it was started with `--ingest`.
+    #[allow(dead_code)]
+    pub api: Option<String>,
     log: Arc<Mutex<String>>,
 }
 
@@ -52,16 +72,22 @@ impl Serving {
         Self::start_with(dir, &[])
     }
 
-    /// [`Serving::start`] with more environment variables.
-    pub fn start_with(dir: &Path, variables: &[(&str, &str)]) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_pipedb"))
-            .args(["serve", "data", "--port", "0"])
-            .current_dir(dir)
-            .envs(variables.iter().copied())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+    /// [`Serving::start`] with more options.
+    pub fn start_with(dir: &Path, options: &[&str]) -> Self {
+        Self::launch(dir, options, &[])
+    }
+
+    /// [`Serving::start`] with more options and environment variables.
+    pub fn launch(dir: &Path, options: &[&str], variables: &[(&str, &str)]) -> Self {
+        let mut child = spawn(
+            Command::new(env!("CARGO_BIN_EXE_pipedb"))
+                .args(["serve", "data", "--port", "0"])
+                .args(options)
+                .current_dir(dir)
+                .envs(variables.iter().copied())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+        );
         let log = Arc::new(Mutex::new(String::new()));
         let stderr = BufReader::new(child.stderr.take().unwrap());
         let lines = log.clone();
@@ -73,9 +99,17 @@ impl Serving {
             }
         });
         let mut banner = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut banner)
-            .unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        stdout.read_line(&mut banner).unwrap();
+        let api = options.contains(&"--ingest").then(|| {
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            let address = line.strip_prefix("Accepting records on http://");
+            let address = address.and_then(|rest| rest.split_whitespace().next());
+            address
+                .unwrap_or_else(|| panic!("{line:?} {}", log.lock().unwrap()))
+                .to_owned()
+        });
         let address = banner
             .strip_prefix("Serving data on ")
             .and_then(|rest| rest.strip_suffix(" (Ctrl-C stops)\n"))
@@ -84,6 +118,7 @@ impl Serving {
         Self {
             child,
             address,
+            api,
             log,
         }
     }
@@ -92,6 +127,18 @@ impl Serving {
     pub fn kill(mut self) {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
+    }
+
+    /// Stop as Ctrl-C does, and return how long that took.
+    #[allow(dead_code)]
+    pub fn interrupt(mut self) -> Duration {
+        let started = Instant::now();
+        let id = self.child.id();
+        let sent = spawn(Command::new("sh").args(["-c", &format!("kill -INT {id}")])).wait();
+        assert!(sent.unwrap().success());
+        let status = until("the Server to stop", || self.child.try_wait().unwrap());
+        assert!(status.success(), "{status}");
+        started.elapsed()
     }
 
     pub fn client(&self) -> Client {
@@ -283,14 +330,18 @@ pub fn crash_child_process() {
 
 /// Run the saved Streams of `data` until the process aborts at `step`, and return the rows.
 pub fn crash_at(step: &str, data: &Path) -> BTreeMap<i64, usize> {
-    let status = Command::new(std::env::current_exe().unwrap())
-        .args(["crash_child", "--exact", "--ignored", "--nocapture"])
-        .env(CRASH_AT, step)
-        .env(CRASH_DIR, data)
-        .status()
-        .unwrap();
+    let mut child = spawn(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["crash_child", "--exact", "--ignored", "--nocapture"])
+            .env(CRASH_AT, step)
+            .env(CRASH_DIR, data),
+    );
+    let status = child.wait().unwrap();
     assert_eq!(status.signal(), Some(libc::SIGABRT), "{status}");
-    table_ids(&Database::open(data).unwrap())
+    let db = Database::open(data).unwrap();
+    let ids = table_ids(&db);
+    close(db);
+    ids
 }
 
 /// How many times each ID is in `events`.

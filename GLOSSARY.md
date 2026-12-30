@@ -66,8 +66,20 @@ _Avoid_: State, result
 A named, saved rule that inserts the records of an outside source, or the rows inserted into another Table, into one Table as they arrive. Each batch is one Operation.
 _Avoid_: Pipeline, connector, subscription
 
+**Ingestion Target**:
+A name in the URL of the HTTP API, and the Table that the records sent to it are meant for. Only the Server's configuration defines one.
+_Avoid_: Endpoint, topic, sink
+
+**Staging Table**:
+The Table that holds the records of one Ingestion Target, each as the text it arrived as, until a Stream has inserted or rejected them. It is created by pipedb, but is not a System Table.
+_Avoid_: Temp table, queue, buffer
+
+**Rejected Record**:
+A staged record that does not fit its target Table. It is kept with the reason in a Table of its own.
+_Avoid_: Dead letter, error row
+
 **Stream Engine**:
-The kind of broker a Stream reads, `KAFKA`, `RABBITMQ` or `SQS`, with its own options. A Stream from a Table has none.
+The kind of broker a Stream reads, `KAFKA`, `RABBITMQ` or `SQS`, with its own options. A Stream from a Table, or from a Staging Table, has none.
 _Avoid_: Driver, provider
 
 ### Queries

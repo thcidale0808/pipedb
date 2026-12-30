@@ -44,6 +44,25 @@ pub enum StreamEngine {
     Sqs(SqsOptions),
     /// Another Table of the same Database.
     Table(TableOptions),
+    /// A Staging Table, whose records are checked against the Table on the way.
+    Staged(StagedOptions),
+}
+
+impl StreamEngine {
+    /// Whether it reads a Table of the same Database, and not a broker.
+    pub(crate) fn reads_table(&self) -> bool {
+        matches!(self, Self::Table(_) | Self::Staged(_))
+    }
+
+    /// Set the last Operation before the Stream was created, if it reads a Table.
+    fn start_after(&mut self, op_id: u64) {
+        match self {
+            Self::Table(TableOptions { start }) | Self::Staged(StagedOptions { start, .. }) => {
+                *start = op_id
+            }
+            Self::Kafka(_) | Self::RabbitMq(_) | Self::Sqs(_) => {}
+        }
+    }
 }
 
 /// Where a Stream from a Table starts.
@@ -53,6 +72,15 @@ pub struct TableOptions {
     /// copied. [`Database::create_stream`](crate::core::database::Database::create_stream)
     /// sets it.
     pub start: u64,
+}
+
+/// Where a Stream from a Staging Table starts, and where it puts the records it rejects.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedOptions {
+    /// As in [`TableOptions`].
+    pub start: u64,
+    /// The Table of the rejected records.
+    pub rejected: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,19 +427,31 @@ impl StreamDef {
                 kind: "SQS queue",
                 name: sqs.queue(&self.source).into(),
             },
-            StreamEngine::Table(_) => return None,
+            StreamEngine::Table(_) | StreamEngine::Staged(_) => return None,
         })
+    }
+
+    /// The definition that delivers the records of Table `source` into `table`, or, with the
+    /// reason, into `rejected`.
+    pub(crate) fn from_staging(name: &str, table: &str, source: &str, rejected: &str) -> Self {
+        Self {
+            engine: StreamEngine::Staged(StagedOptions {
+                start: 0,
+                rejected: rejected.to_owned(),
+            }),
+            ..Self::from_table(name, table, source)
+        }
+    }
+
+    /// The same Stream, starting after the Operation `op_id` if it reads a Table.
+    pub(crate) fn starting_after(mut self, op_id: u64) -> Self {
+        self.engine.start_after(op_id);
+        self
     }
 
     /// Whether both ask for the same Stream, wherever each starts.
     pub(crate) fn matches(&self, other: &Self) -> bool {
-        let mut other = other.clone();
-        if let (StreamEngine::Table(own), StreamEngine::Table(options)) =
-            (&self.engine, &mut other.engine)
-        {
-            *options = *own;
-        }
-        *self == other
+        self.clone().starting_after(0) == other.clone().starting_after(0)
     }
 
     /// Check what an engine needs of a definition, however it was made.
@@ -420,12 +460,19 @@ impl StreamDef {
             StreamEngine::Kafka(kafka) => kafka.validate(&self.source),
             StreamEngine::RabbitMq(rabbitmq) => rabbitmq.validate(&self.source),
             StreamEngine::Sqs(sqs) => sqs.validate(&self.source),
-            StreamEngine::Table(_) if self.source == self.table => {
+            StreamEngine::Table(_) | StreamEngine::Staged(_) if self.source == self.table => {
                 let table = PyRepr(&self.table);
                 let message = format!("A Stream cannot copy Table {table} into itself");
                 Err(Error::schema(message))
             }
-            StreamEngine::Table(_) => Ok(()),
+            StreamEngine::Staged(staged)
+                if [&self.source, &self.table].contains(&&staged.rejected) =>
+            {
+                let table = PyRepr(&staged.rejected);
+                let message = format!("Rejected records need a Table of their own, not {table}");
+                Err(Error::schema(message))
+            }
+            StreamEngine::Table(_) | StreamEngine::Staged(_) => Ok(()),
         }
     }
 
@@ -441,6 +488,10 @@ impl StreamDef {
             ),
             StreamEngine::Sqs(sqs) => ("sqs", json!({"region": sqs.region})),
             StreamEngine::Table(table) => ("table", json!({"start": table.start})),
+            StreamEngine::Staged(staged) => (
+                "staged",
+                json!({"start": staged.start, "rejected": staged.rejected}),
+            ),
         };
         Record::from_iter([
             ("stream".to_owned(), self.name.as_str().into()),
@@ -468,6 +519,10 @@ impl StreamDef {
             }),
             "table" => StreamEngine::Table(TableOptions {
                 start: PyJson(options.get("start")?).unsigned()?,
+            }),
+            "staged" => StreamEngine::Staged(StagedOptions {
+                start: PyJson(options.get("start")?).unsigned()?,
+                rejected: text(options.get("rejected"))?,
             }),
             _ => return None,
         };
@@ -557,7 +612,12 @@ mod tests {
             ..define_sqs(QUEUE, &[]).unwrap()
         };
         store.add(&fifth).unwrap();
-        assert_eq!(store.list().unwrap(), [first, second, third, fourth, fifth]);
+        let sixth = StreamDef::from_staging("in", "t", "u", "v").starting_after(9);
+        store.add(&sixth).unwrap();
+        assert_eq!(
+            store.list().unwrap(),
+            [first, second, third, fourth, fifth, sixth]
+        );
     }
 
     const QUEUE: &str = "https://sqs.eu-west-1.amazonaws.com/123456789012/clicks";
@@ -770,6 +830,7 @@ mod tests {
             r#"{"stream":"s"}"#,
             r#"{"stream":"s","table":"t","source":"a","engine":"x","options":{}}"#,
             r#"{"stream":"s","table":"t","source":"a","engine":"table","options":{}}"#,
+            r#"{"stream":"s","table":"t","source":"a","engine":"staged","options":{"start":1}}"#,
         ] {
             std::fs::write(
                 dir.path().join("_system/streams.jsonl"),

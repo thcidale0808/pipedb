@@ -1346,6 +1346,7 @@ dependencies = [
  "ctrlc",
  "fancy-regex",
  "flate2",
+ "httparse",
  "indexmap",
  "libc",
  "rdkafka",

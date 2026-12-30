@@ -23,6 +23,9 @@ The first public version.
   Standard or FIFO, and deletes each one once its row is durable.
 - `CREATE STREAM [IF NOT EXISTS] ... INTO table FROM table` copies the rows
   inserted into one Table from then on into another, exactly once.
+- `pipedb serve --ingest FILE` accepts JSON records over HTTP with a token. It
+  acknowledges each one once it is staged on disk, then inserts it into its
+  target Table exactly once, or records why it does not fit.
 - The Server merges small Parts into bigger sorted ones in the background.
 - The `pipedb` binary (`serve` and `demo`) and a Rust library.
 - MIT and Apache-2.0 licenses.

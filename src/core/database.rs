@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use serde_json::json;
+
 use crate::core::copy::{CopyBatch, CopyProgress, Next};
 use crate::core::create::TableCreation;
 use crate::core::hooks::Hooks;
@@ -15,7 +17,8 @@ use crate::core::lock::DirLock;
 use crate::core::merge::{self, MergeOperation, PartMerge};
 use crate::core::python::{PyPath, PyRepr};
 use crate::core::scan::SnapshotScan;
-use crate::core::stream::{StreamDef, StreamEngine, StreamStore, TableOptions};
+use crate::core::staging::{Outcome, Rejection, Staging};
+use crate::core::stream::{StreamDef, StreamEngine, StreamStore};
 use crate::core::system::SystemTables;
 use crate::error::{Code, Error, Result};
 use crate::types::{ColumnType, Identifier, Input, Row, Value};
@@ -205,11 +208,14 @@ impl Database {
         let mut stream = stream.clone();
         let store = StreamStore(&self.data_dir);
         let saved = store.list()?;
-        if let StreamEngine::Table(options) = &mut stream.engine {
+        if stream.engine.reads_table() {
             let source = TableDef::find(&mut state.system, &stream.source)?;
             // Inserts commit under this lock, so each has either committed or gets a later ID.
-            options.start = state.system.next_op_id()?.saturating_sub(1);
-            if source.columns != table.columns {
+            stream = stream.starting_after(state.system.next_op_id()?.saturating_sub(1));
+            if let StreamEngine::Staged(options) = &stream.engine {
+                let rejected = TableDef::find(&mut state.system, &options.rejected)?;
+                Staging::check_columns(&source, &rejected)?;
+            } else if source.columns != table.columns {
                 let (source, table) = (PyRepr(&source.name), PyRepr(&table.name));
                 let message = format!(
                     "Table {source} and Table {table} must have the same columns and types, in \
@@ -247,7 +253,7 @@ impl Database {
 
     /// Fail if `stream` would bring the rows of a Table back to it.
     fn reject_cycle(stream: &StreamDef, saved: &[StreamDef]) -> Result<()> {
-        if !matches!(stream.engine, StreamEngine::Table(_)) {
+        if !stream.engine.reads_table() {
             return Ok(());
         }
         let mut reached = vec![stream.table.as_str()];
@@ -263,7 +269,7 @@ impl Database {
                 return Err(Error::schema(message));
             }
             for other in saved {
-                if matches!(other.engine, StreamEngine::Table(_))
+                if other.engine.reads_table()
                     && other.source == table
                     && !reached.contains(&other.table.as_str())
                 {
@@ -276,30 +282,29 @@ impl Database {
     }
 
     /// What a Stream from a Table copies next, taken under the operation lock.
-    pub(crate) fn next_copy(&self, stream: &StreamDef, options: TableOptions) -> Result<Next> {
+    pub(crate) fn next_copy(&self, stream: &StreamDef, start: u64) -> Result<Next> {
         let state = &mut *self.open_state()?;
-        state.copies.next(&mut state.system, stream, options.start)
+        state.copies.next(&mut state.system, stream, start)
     }
 
-    /// Read the rows of `batch` without any lock. Inserts that would make it too big are left to
-    /// the next one.
-    pub(crate) fn read_copy(&self, batch: &mut CopyBatch) -> Result<Vec<Row>> {
+    /// Read the rows of each Part of `batch` without any lock. Inserts that would make it too big
+    /// are left to the next one.
+    pub(crate) fn read_copy(&self, batch: &mut CopyBatch) -> Result<Vec<Vec<Row>>> {
         let reader = PartMerge {
             data_dir: &self.data_dir,
             table: &batch.source,
             hooks: &self.hooks,
         };
-        let (mut rows, mut bytes, mut count) = (Vec::new(), 0, 0);
+        let (mut rows, mut bytes) = (Vec::new(), 0);
         for part in batch.parts() {
             let read = reader.read(std::slice::from_ref(part))?;
             bytes += read.iter().flatten().map(Value::size).sum::<usize>();
-            rows.extend(read);
-            count += 1;
+            rows.push(read);
             if bytes >= COPY_BYTES {
                 break;
             }
         }
-        batch.keep(count);
+        batch.keep(rows.len());
         Ok(rows)
     }
 
@@ -323,6 +328,89 @@ impl Database {
             Err(_) => state.copies.forget(&stream.name),
         }
         inserted.map(|_| ())
+    }
+
+    /// Record what became of a staged `batch`: the rejected records first, then the valid rows,
+    /// each as one Part, and only then retire the staged Parts. After an error,
+    /// [`Database::next_copy`] tells how much of it was recorded.
+    pub(crate) fn commit_staged(
+        &self,
+        stream: &StreamDef,
+        rejected_table: &str,
+        batch: &CopyBatch,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let state = &mut *self.open_state()?;
+        if !state.copies.expects(&stream.name, batch) {
+            return Ok(());
+        }
+        let recorded = self.record_outcome(state, stream, rejected_table, batch, outcome);
+        match recorded {
+            Ok(()) => state.copies.copied(&stream.name, batch),
+            Err(_) => state.copies.forget(&stream.name),
+        }
+        recorded?;
+        let retired = CopyProgress::retire(&mut state.system, batch);
+        if retired.is_err() {
+            // Restoring the progress retires them.
+            state.copies.forget(&stream.name);
+        }
+        retired
+    }
+
+    fn record_outcome(
+        &self,
+        state: &mut State,
+        stream: &StreamDef,
+        rejected_table: &str,
+        batch: &CopyBatch,
+        outcome: Outcome,
+    ) -> Result<()> {
+        let Outcome { valid, rejected } = outcome;
+        let rejected: Vec<Row> = rejected
+            .into_iter()
+            .filter(|rejection| batch.records_rejections_of(rejection.staged_id))
+            .map(Rejection::into_row)
+            .collect();
+        if !rejected.is_empty() {
+            let source = batch.rejected_identity(&stream.name, valid.is_empty());
+            self.insertion(state)
+                .insert_rows(rejected_table, rejected, source)?;
+        }
+        if !valid.is_empty() {
+            let source = batch.identity(&stream.name);
+            self.insertion(state)
+                .insert_rows(&stream.table, valid, source)?;
+        }
+        Ok(())
+    }
+
+    /// Create what the ingestion target `name` needs to deliver into `table`, unless it is there
+    /// already: its Staging Table, the Table of its rejected records, and the Stream between them.
+    pub fn ensure_ingestion(&self, name: &str, table: &str) -> Result<Staging> {
+        Identifier(name).validate()?;
+        // Before anything is created for a Table that does not exist.
+        self.with_catalog(|catalog| catalog.table(table))?;
+        let staging = Staging::new(name);
+        for (table, columns, sort_key) in staging.tables() {
+            match self.create_table(table, &columns, &[sort_key.to_owned()]) {
+                Err(error) if error.code == Code::TableExists => {}
+                created => drop(created?),
+            }
+        }
+        self.ensure_stream(&staging.stream(table))?;
+        Ok(staging)
+    }
+
+    /// Save one record, the text of a JSON object, durably in a Staging Table, and return its
+    /// Operation ID.
+    pub fn stage(&self, staging: &Staging, record: String) -> Result<u64> {
+        let mut state = self.open_state()?;
+        self.insertion(&mut state).insert_rows(
+            staging.staged(),
+            vec![Staging::row(record)],
+            json!({"kind": "ingest"}),
+        )
     }
 
     /// The saved Streams, in the order they were created.
@@ -406,7 +494,7 @@ impl Database {
     /// Replace a run of the Table's Active Parts with one Part holding the same rows, and return
     /// the merge's Operation ID. `choose` picks the run from the Parts in Snapshot order, under
     /// the operation lock, so it must not use this Database. Nothing is done, and `None`
-    /// returned, unless it picks at least two.
+    /// returned, unless it picks at least two. A Staging Table is never merged.
     ///
     /// One merge runs at a time. Inserts and queries go on while it reads and writes. A query
     /// sees either the replaced Parts or the merged one. The replaced Parts stay on disk,
@@ -438,6 +526,13 @@ impl Database {
             Some(inputs) if inputs.len() > 1 => inputs.to_vec(),
             _ => return Ok(None),
         };
+        // A merged Part could hold both delivered and undelivered records, and so never be retired.
+        let staged = |stream: &StreamDef| {
+            matches!(stream.engine, StreamEngine::Staged(_)) && stream.source == table
+        };
+        if StreamStore(&self.data_dir).list()?.iter().any(staged) {
+            return Ok(None);
+        }
         merge::check_committed(&mut state.system, &inputs)?;
         Ok(Some((definition, inputs)))
     }

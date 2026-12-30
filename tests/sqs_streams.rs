@@ -337,7 +337,7 @@ impl Proxy {
 
     /// Start a Server that reaches the queue through here.
     fn serving(&self, dir: &Path) -> Serving {
-        let server = Serving::start_with(dir, &[("AWS_ENDPOINT_URL_SQS", &self.address)]);
+        let server = Serving::launch(dir, &[], &[("AWS_ENDPOINT_URL_SQS", &self.address)]);
         self.seen.lock().unwrap().reader = Some(server.client());
         server
     }
