@@ -7,7 +7,9 @@ mod stream_harness;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -536,6 +538,29 @@ fn hide_parts(data: &Path, table: &str) -> impl FnOnce() + use<> {
     move || fs::rename(hidden, parts).unwrap()
 }
 
+/// What the README's command for the lag of a Stream prints for the Stream `copy`: the last
+/// insert copied, and the newest one. None without `jq`, which CI has.
+fn documented_lag(data: &Path) -> Option<(Option<u64>, Option<u64>)> {
+    let readme = include_str!("../README.md");
+    let command = readme.split("jq -sc '").nth(1).unwrap();
+    let filter = command.split('\'').next().unwrap();
+    assert!(filter.contains("\"clicks_copy\""));
+    let ran = Command::new("jq")
+        .args(["-sc", &filter.replace("clicks_copy", "copy")])
+        .arg(data.join("_system/log.jsonl"))
+        .output();
+    let output = match ran {
+        Err(error) if error.kind() == ErrorKind::NotFound && std::env::var_os("CI").is_none() => {
+            eprintln!("jq is not installed, so the README's command is not checked");
+            return None;
+        }
+        output => output.unwrap(),
+    };
+    assert!(output.status.success(), "{output:?}");
+    let lag: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    Some((lag["copied"].as_u64(), lag["newest"].as_u64()))
+}
+
 /// A real Server that cannot insert into the destination still serves the source, and catches up
 /// from Parts that it has merged in the meantime.
 #[test]
@@ -551,19 +576,30 @@ fn a_server_serves_the_source_while_delivery_fails() {
     let insert = |id: i64| format!("INSERT INTO clicks (id, value) VALUES ({id}, 'v{id}')");
     client.query(&insert(1000)).unwrap();
     client.query(COPY).unwrap();
+    client.query(&insert(1001)).unwrap();
+    client.wait_for("events", 1001..1002);
+    let before = documented_lag(&data);
+    if let Some((copied, newest)) = before {
+        assert!(copied.is_some() && copied == newest, "{before:?}");
+    }
 
     let show = hide_parts(&data, "events");
     let mut slowest = Duration::ZERO;
     for id in 0..40 {
         let started = Instant::now();
         client.query(&insert(id)).unwrap();
-        assert_eq!(client.ids("clicks").len() as i64, id + 2);
+        assert_eq!(client.ids("clicks").len() as i64, id + 3);
         slowest = slowest.max(started.elapsed());
     }
     println!("slowest insert and query while delivery fails: {slowest:?}");
     until("a failed delivery", || {
         server.logged("Stream 'copy' could not copy").then_some(())
     });
+    // The batches that failed do not count as copied.
+    if let (Some((copied, _)), Some((still, newest))) = (before, documented_lag(&data)) {
+        assert_eq!(still, copied);
+        assert!(newest > copied);
+    }
     until("a merge of the source", || {
         let merges = statuses(&data, "merge", "clicks");
         merges
@@ -580,7 +616,12 @@ fn a_server_serves_the_source_while_delivery_fails() {
     show();
     client.query(&insert(40)).unwrap();
     client.wait_for("events", 40..41);
-    assert_eq!(client.ids("events"), each_once(0..41));
+    let mut all = each_once(0..41);
+    all.insert(1001, 1);
+    assert_eq!(client.ids("events"), all);
+    if let Some((copied, newest)) = documented_lag(&data) {
+        assert_eq!(copied, newest);
+    }
 }
 
 /// Writers and readers of a real Server that is killed again and again while it merges. The

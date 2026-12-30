@@ -682,19 +682,20 @@ destination at once.
 
 The Stream looks for new rows every 0.1 seconds, then has to read and insert
 them. On a laptop, a row was in the destination about 0.25 seconds after its
-`INSERT` returned. A slower disk or a backlog takes longer. The two Operation
-IDs below say how far behind the Stream is. The first is the last insert copied,
-and the second the newest insert into the source:
+`INSERT` returned. A slower disk or a backlog takes longer. This says how far
+behind the Stream is, for the Stream `clicks_copy` from the Table `clicks`:
 
+<!-- tests/table_streams.rs runs this command. -->
 ```bash
-jq -s 'map(select(.source.kind? == "stream" and .source.stream == "clicks_copy")) | last.source.through' \
-    DATA_DIR/_system/log.jsonl
-jq -s 'map(select(.operation == "insert" and .table == "clicks")) | last.op_id' \
-    DATA_DIR/_system/log.jsonl
+jq -sc 'group_by(.op_id) | map(add | select(.operation == "insert" and .status == "committed"))
+    | {copied: (map(select(.source.stream? == "clicks_copy")) | last.source.through),
+       newest: (map(select(.table == "clicks")) | last.op_id)}' DATA_DIR/_system/log.jsonl
 ```
 
-They are equal once everything is copied. The first is `null` before the first
-copy, and stays behind the second if the newest insert failed.
+It prints two Operation IDs, such as `{"copied":41,"newest":57}`: the last insert
+copied, and the newest insert into the source. Both count only what has
+committed. They are equal once everything is copied. `copied` is `null` until
+the Stream has copied something.
 
 #### Recovery
 
