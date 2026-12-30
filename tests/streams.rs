@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use pipedb::core::database::Database;
-use pipedb::core::stream::{KafkaOptions, RabbitMqOptions, StreamDef, StreamEngine};
+use pipedb::core::stream::{KafkaOptions, RabbitMqOptions, StreamDef, StreamEngine, TableOptions};
 use pipedb::error::{Code, Result};
 use pipedb::pg::catalog::Session;
 
@@ -188,7 +188,7 @@ fn refused_rabbitmq_streams_are_not_saved() {
             format!("{} {RABBITMQ}", create("rabbit")),
             Code::StreamExists,
         ),
-        // It is refused for every engine, so it never passes for a Stream that was created.
+        // It is refused for every broker, so it never passes for a Stream that was created.
         (
             format!("{} {RABBITMQ}", create("IF NOT EXISTS rabbit")),
             Code::SqlUnsupported,
@@ -255,4 +255,126 @@ fn describing_create_stream_saves_nothing() {
     }
     assert!(db.streams().unwrap().is_empty());
     assert!(heard.lock().unwrap().is_empty());
+}
+
+/// Tables `a` to `d` with the same columns, but not the same Sort Key.
+fn alike(dir: &std::path::Path) -> Database {
+    let db = open(dir);
+    for (name, sort_key) in [("a", "id"), ("b", "id"), ("c", "name"), ("d", "id")] {
+        create(&db, name, &[("id", "int"), ("name", "str")], &[sort_key]);
+    }
+    db
+}
+
+#[test]
+fn a_stream_from_a_table_is_saved_with_where_it_starts() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = alike(dir.path());
+    let start = insert(&db, "a", &["id", "name"], &[vec![int(1), text("x")]]);
+    let sql = "create stream if not exists Copy into b from public.a;";
+    assert_eq!(run(&db, sql).unwrap(), "CREATE STREAM");
+    let expected = StreamDef {
+        engine: StreamEngine::Table(TableOptions { start }),
+        ..StreamDef::from_table("copy", "b", "a")
+    };
+    assert_eq!(db.streams().unwrap(), std::slice::from_ref(&expected));
+
+    // Asking for it again changes nothing, before and after a restart.
+    insert(&db, "a", &["id", "name"], &[vec![int(2), text("x")]]);
+    run(&db, sql).unwrap();
+    drop(db);
+    let db = open(dir.path());
+    run(&db, sql).unwrap();
+    assert_eq!(db.streams().unwrap(), [expected]);
+
+    for (sql, code) in [
+        ("CREATE STREAM copy INTO b FROM a", Code::StreamExists),
+        // The name is taken by another definition.
+        (
+            "CREATE STREAM IF NOT EXISTS copy INTO c FROM a",
+            Code::StreamExists,
+        ),
+        (
+            "CREATE STREAM IF NOT EXISTS copy INTO b FROM d",
+            Code::StreamExists,
+        ),
+    ] {
+        assert_eq!(run(&db, sql).unwrap_err().code, code, "{sql}");
+    }
+}
+
+#[test]
+fn refused_streams_from_a_table_are_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = alike(dir.path());
+    let other = |name: &str, columns: &[(&str, &str)]| create(&db, name, columns, &["id"]);
+    other("fewer", &[("id", "int")]);
+    other("typed", &[("id", "int"), ("name", "int")]);
+    other("named", &[("id", "int"), ("label", "str")]);
+    other("swapped", &[("name", "str"), ("id", "int")]);
+    let mismatch = "must have the same columns and types, in the same order";
+    for (sql, code, message) in [
+        ("INTO b FROM b", Code::SchemaInvalid, "into itself"),
+        ("INTO b FROM missing", Code::TableNotFound, "'missing'"),
+        ("INTO missing FROM a", Code::TableNotFound, "'missing'"),
+        ("INTO fewer FROM a", Code::SchemaInvalid, mismatch),
+        ("INTO typed FROM a", Code::SchemaInvalid, mismatch),
+        ("INTO named FROM a", Code::SchemaInvalid, mismatch),
+        ("INTO swapped FROM a", Code::SchemaInvalid, mismatch),
+        ("INTO b FROM pg_type", Code::SqlUnsupported, "virtual table"),
+        ("INTO pg_type FROM a", Code::SqlUnsupported, "virtual table"),
+        (
+            "INTO b FROM other.a",
+            Code::SqlUnsupported,
+            "schema 'other'",
+        ),
+        ("INTO b FROM a WHERE id = 1", Code::SqlSyntax, "WHERE"),
+        ("INTO b FROM $1", Code::SqlSyntax, "a Table"),
+    ] {
+        let sql = format!("CREATE STREAM s {sql}");
+        let error = run(&db, &sql).unwrap_err();
+        assert_eq!(error.code, code, "{sql}: {error}");
+        assert!(error.message.contains(message), "{sql}: {error}");
+    }
+    assert!(db.streams().unwrap().is_empty());
+}
+
+#[test]
+fn streams_between_tables_never_make_a_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = alike(dir.path());
+    let create = |name: &str, table: &str, source: &str| {
+        run(
+            &db,
+            &format!("CREATE STREAM {name} INTO {table} FROM {source}"),
+        )
+    };
+    create("ab", "b", "a").unwrap();
+    // A broker's topic with the name of a Table is not that Table.
+    run(
+        &db,
+        &format!("CREATE STREAM topic INTO a FROM 'b' {OPTIONS}"),
+    )
+    .unwrap();
+    create("bc", "c", "b").unwrap();
+    // Two ways to the same Table are no cycle.
+    create("ac", "c", "a").unwrap();
+    create("cd", "d", "c").unwrap();
+    for (table, source) in [("a", "b"), ("a", "c"), ("a", "d"), ("b", "d")] {
+        let error = create("back", table, source).unwrap_err();
+        assert_eq!(error.code, Code::SchemaInvalid);
+        assert!(error.message.contains("would make a cycle"), "{error}");
+    }
+    assert_eq!(db.streams().unwrap().len(), 5);
+}
+
+#[test]
+fn describing_a_stream_from_a_table_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = alike(dir.path());
+    let described = db.describe("CREATE STREAM s INTO b FROM a").unwrap();
+    assert!(described.columns.is_empty() && described.param_types.is_empty());
+    db.describe("CREATE STREAM s INTO b FROM pg_type")
+        .unwrap_err();
+    assert!(db.streams().unwrap().is_empty());
 }

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::core::copy::{CopyBatch, CopyProgress, Next};
 use crate::core::create::TableCreation;
 use crate::core::hooks::Hooks;
 use crate::core::insert::Insertion;
@@ -14,7 +15,7 @@ use crate::core::lock::DirLock;
 use crate::core::merge::{self, MergeOperation, PartMerge};
 use crate::core::python::{PyPath, PyRepr};
 use crate::core::scan::SnapshotScan;
-use crate::core::stream::{StreamDef, StreamStore};
+use crate::core::stream::{StreamDef, StreamEngine, StreamStore, TableOptions};
 use crate::core::system::SystemTables;
 use crate::error::{Code, Error, Result};
 use crate::types::{ColumnType, Identifier, Input, Row, Value};
@@ -69,6 +70,9 @@ impl OpenGuard {
     }
 }
 
+/// A batch that a Stream copies between Tables reads no further Part once it holds this many bytes.
+const COPY_BYTES: usize = 16 * 1024 * 1024;
+
 /// What is told of each Stream.
 type StreamListener = Box<dyn Fn(StreamDef) + Send>;
 
@@ -77,6 +81,7 @@ struct State {
     system: SystemTables,
     lock: DirLock,
     stream_listener: Option<StreamListener>,
+    copies: CopyProgress,
 }
 
 /// The [`Catalog`] over the System Tables of a Database whose operation lock is held.
@@ -140,6 +145,7 @@ impl Database {
                 system,
                 lock,
                 stream_listener: None,
+                copies: CopyProgress::default(),
             }),
             hooks,
         })
@@ -179,32 +185,144 @@ impl Database {
     }
 
     /// Save a Stream. Only a [`StreamRunner`](crate::stream::runner::StreamRunner), which
-    /// `pipedb serve` starts, reads from it.
+    /// `pipedb serve` starts, reads from it. A Stream from a Table copies what is inserted from
+    /// now on, whatever start `stream` gives.
     pub fn create_stream(&self, stream: &StreamDef) -> Result<()> {
+        self.save_stream(stream, false)
+    }
+
+    /// [`Database::create_stream`], unless that Stream is already saved, which keeps its progress.
+    /// Fails if the name belongs to a Stream with another definition.
+    pub fn ensure_stream(&self, stream: &StreamDef) -> Result<()> {
+        self.save_stream(stream, true)
+    }
+
+    fn save_stream(&self, stream: &StreamDef, may_exist: bool) -> Result<()> {
         Identifier(&stream.name).validate()?;
         stream.validate()?;
         let mut state = self.open_state()?;
-        TableDef::find(&mut state.system, &stream.table)?;
+        let table = TableDef::find(&mut state.system, &stream.table)?;
+        let mut stream = stream.clone();
         let store = StreamStore(&self.data_dir);
+        let saved = store.list()?;
+        if let StreamEngine::Table(options) = &mut stream.engine {
+            let source = TableDef::find(&mut state.system, &stream.source)?;
+            // Inserts commit under this lock, so each has either committed or gets a later ID.
+            options.start = state.system.next_op_id()?.saturating_sub(1);
+            if source.columns != table.columns {
+                let (source, table) = (PyRepr(&source.name), PyRepr(&table.name));
+                let message = format!(
+                    "Table {source} and Table {table} must have the same columns and types, in \
+                     the same order"
+                );
+                return Err(Error::schema(message));
+            }
+        }
         let identity = stream.engine.identity();
-        for existing in store.list()? {
+        for existing in &saved {
             if existing.name == stream.name {
+                if may_exist && existing.matches(&stream) {
+                    return Ok(());
+                }
                 let name = PyRepr(&stream.name);
                 return Err(Error::stream_exists(format!(
                     "Stream {name} already exists"
                 )));
             }
-            if existing.engine.identity() == identity {
+            if let Some(identity) = identity
+                && existing.engine.identity() == Some(identity)
+            {
                 let (used, name) = (PyRepr(identity.name), PyRepr(&existing.name));
                 let message = format!("{} {used} is already used by Stream {name}", identity.kind);
                 return Err(Error::schema(message));
             }
         }
-        store.add(stream)?;
+        Self::reject_cycle(&stream, &saved)?;
+        store.add(&stream)?;
         if let Some(listener) = &state.stream_listener {
-            listener(stream.clone());
+            listener(stream);
         }
         Ok(())
+    }
+
+    /// Fail if `stream` would bring the rows of a Table back to it.
+    fn reject_cycle(stream: &StreamDef, saved: &[StreamDef]) -> Result<()> {
+        if !matches!(stream.engine, StreamEngine::Table(_)) {
+            return Ok(());
+        }
+        let mut reached = vec![stream.table.as_str()];
+        let mut next = 0;
+        while let Some(&table) = reached.get(next) {
+            if table == stream.source {
+                let (from, into) = (PyRepr(&stream.table), PyRepr(&stream.source));
+                let message = format!(
+                    "Stream {} would make a cycle: Streams already copy Table {from} into \
+                     Table {into}",
+                    PyRepr(&stream.name)
+                );
+                return Err(Error::schema(message));
+            }
+            for other in saved {
+                if matches!(other.engine, StreamEngine::Table(_))
+                    && other.source == table
+                    && !reached.contains(&other.table.as_str())
+                {
+                    reached.push(&other.table);
+                }
+            }
+            next += 1;
+        }
+        Ok(())
+    }
+
+    /// What a Stream from a Table copies next, taken under the operation lock.
+    pub(crate) fn next_copy(&self, stream: &StreamDef, options: TableOptions) -> Result<Next> {
+        let state = &mut *self.open_state()?;
+        state.copies.next(&mut state.system, stream, options.start)
+    }
+
+    /// Read the rows of `batch` without any lock. Inserts that would make it too big are left to
+    /// the next one.
+    pub(crate) fn read_copy(&self, batch: &mut CopyBatch) -> Result<Vec<Row>> {
+        let reader = PartMerge {
+            data_dir: &self.data_dir,
+            table: &batch.source,
+            hooks: &self.hooks,
+        };
+        let (mut rows, mut bytes, mut count) = (Vec::new(), 0, 0);
+        for part in batch.parts() {
+            let read = reader.read(std::slice::from_ref(part))?;
+            bytes += read.iter().flatten().map(Value::size).sum::<usize>();
+            rows.extend(read);
+            count += 1;
+            if bytes >= COPY_BYTES {
+                break;
+            }
+        }
+        batch.keep(count);
+        Ok(rows)
+    }
+
+    /// Insert the rows of `batch` as one Part, whose Operation also saves that they are copied.
+    /// After an error, [`Database::next_copy`] tells whether they were.
+    pub(crate) fn commit_copy(
+        &self,
+        stream: &StreamDef,
+        batch: &CopyBatch,
+        rows: Vec<Row>,
+    ) -> Result<()> {
+        let state = &mut *self.open_state()?;
+        if !state.copies.expects(&stream.name, batch) {
+            return Ok(());
+        }
+        let inserted =
+            self.insertion(state)
+                .insert_rows(&stream.table, rows, batch.identity(&stream.name));
+        match inserted {
+            Ok(_) => state.copies.copied(&stream.name, batch),
+            Err(_) => state.copies.forget(&stream.name),
+        }
+        inserted.map(|_| ())
     }
 
     /// The saved Streams, in the order they were created.

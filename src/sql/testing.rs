@@ -204,7 +204,7 @@ impl Backend for MemoryDb {
         Ok(self.catalog.add_table(name, &columns, &sort_key))
     }
 
-    fn create_stream(&self, stream: &StreamDef) -> Result<()> {
+    fn create_stream(&self, stream: &StreamDef, _may_exist: bool) -> Result<()> {
         self.catalog.table(&stream.table).map(|_| ())
     }
 

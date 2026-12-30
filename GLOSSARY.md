@@ -63,11 +63,11 @@ _Avoid_: State, result
 ### Streams
 
 **Stream**:
-A named, saved rule that inserts the records of an outside source into one Table as they arrive. Each batch of records is one Operation.
+A named, saved rule that inserts the records of an outside source, or the rows inserted into another Table, into one Table as they arrive. Each batch is one Operation.
 _Avoid_: Pipeline, connector, subscription
 
 **Stream Engine**:
-The kind of source a Stream reads, `KAFKA` or `RABBITMQ`, with its own options.
+The kind of broker a Stream reads, `KAFKA` or `RABBITMQ`, with its own options. A Stream from a Table has none.
 _Avoid_: Driver, provider
 
 ### Queries

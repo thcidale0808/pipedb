@@ -39,6 +39,10 @@ pub enum Step<'a> {
     CommittingOffsets(&'a str),
     /// A Stream has asked for its offsets to be committed, and the broker has answered.
     OffsetsCommitted(&'a str),
+    /// A Stream from a Table has read its next rows, and is about to insert them.
+    CopyingBatch(&'a str),
+    /// A Stream from a Table has committed rows.
+    BatchCopied(&'a str),
 }
 
 impl Step<'_> {
@@ -65,6 +69,8 @@ impl Step<'_> {
             Self::ClearingRecovery(_) => "recovery.clear",
             Self::CommittingOffsets(_) => "stream.commit",
             Self::OffsetsCommitted(_) => "stream.committed",
+            Self::CopyingBatch(_) => "stream.copy",
+            Self::BatchCopied(_) => "stream.copied",
         }
     }
 }

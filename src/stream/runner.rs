@@ -3,16 +3,20 @@
 //! A Stream inserts its records in batches, one Part each, and commits their offsets only after
 //! the Part is committed. A crash in between inserts the batch again. A record that does not fit
 //! the Table stops the Stream before it: its offset is never committed, so it is not skipped.
+//!
+//! A Stream from another Table has no offsets to commit: each batch commits its rows and how far
+//! the Stream is together, so nothing is inserted twice.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::core::copy::Next;
 use crate::core::database::Database;
 use crate::core::hooks::Step;
 use crate::core::python::PyRepr;
-use crate::core::stream::{StreamDef, StreamEngine};
+use crate::core::stream::{StreamDef, StreamEngine, TableOptions};
 use crate::error::{Code, Error, Result};
 use crate::pg::server::Log;
 use crate::stream::kafka::KafkaSource;
@@ -26,7 +30,8 @@ const BATCH_ROWS: usize = 10_000;
 const BATCH_BYTES: usize = 16 * 1024 * 1024;
 const BATCH_AGE: Duration = Duration::from_secs(1);
 
-/// How long a Stream waits for a record before it looks whether to stop.
+/// How long a Stream waits for a record before it looks whether to stop, and how often one from a
+/// Table looks for new rows.
 const POLL: Duration = Duration::from_millis(100);
 
 /// The wait before a failed insert is tried again, which doubles up to the longest.
@@ -143,7 +148,11 @@ impl Worker {
     }
 
     fn run(&self) {
-        if let Err(error) = self.consume() {
+        let ended = match self.stream.engine {
+            StreamEngine::Table(options) => self.copy_table(options),
+            _ => self.consume(),
+        };
+        if let Err(error) = ended {
             // A closed Database is a shutdown, not a fault of the Stream.
             if error.code != Code::Locked {
                 self.warn(&format!(
@@ -218,14 +227,18 @@ impl Worker {
                 "RabbitMQ stream",
                 Box::new(RabbitMqSource::new(name, source, options, log)),
             ),
+            StreamEngine::Table(_) => {
+                return Err(Error::internal("A Table is not read as a broker is"));
+            }
         };
-        let identity = engine.identity();
+        let identity = engine.identity().map_or_else(String::new, |identity| {
+            let kind = identity.kind.to_lowercase();
+            format!(" as {kind} {}", PyRepr(identity.name))
+        });
         self.warn(&format!(
-            "reads {from} {} into Table {} as {} {}",
+            "reads {from} {} into Table {}{identity}",
             PyRepr(source),
             PyRepr(table),
-            identity.kind.to_lowercase(),
-            PyRepr(identity.name),
         ));
         Ok(opened)
     }
@@ -249,13 +262,8 @@ impl Worker {
                     ));
                 }
             }
-            let until = Instant::now() + wait;
-            while Instant::now() < until {
-                if self.shared.stopping() {
-                    return Ok(());
-                }
-                source.keep_alive();
-                thread::sleep(POLL);
+            if !self.pause(wait, || source.keep_alive()) {
+                return Ok(());
             }
             wait = (wait * 2).min(LONGEST_RETRY);
         }
@@ -267,5 +275,62 @@ impl Worker {
         db.hooks().hit(Step::OffsetsCommitted(&self.stream.name))?;
         *batch = Batch::default();
         Ok(())
+    }
+
+    /// Wait before trying again, calling `meanwhile` often. Returns false if the Stream is stopped.
+    fn pause(&self, wait: Duration, mut meanwhile: impl FnMut()) -> bool {
+        let until = Instant::now() + wait;
+        while Instant::now() < until {
+            if self.shared.stopping() {
+                return false;
+            }
+            meanwhile();
+            thread::sleep(POLL);
+        }
+        true
+    }
+
+    /// Copy what is inserted into the source Table until the Stream is stopped. A batch that
+    /// fails is tried again until it works.
+    fn copy_table(&self, options: TableOptions) -> Result<()> {
+        let (source, table) = (PyRepr(&self.stream.source), PyRepr(&self.stream.table));
+        self.warn(&format!("copies Table {source} into Table {table}"));
+        let mut wait = RETRY;
+        while !self.shared.stopping() {
+            match self.copy_batch(options) {
+                Ok(more) => {
+                    wait = RETRY;
+                    if !more {
+                        thread::sleep(POLL);
+                    }
+                }
+                Err(error) if error.code == Code::Locked => return Err(error),
+                Err(error) => {
+                    let seconds = wait.as_secs();
+                    self.warn(&format!(
+                        "could not copy, and tries again in {seconds} s: {error}"
+                    ));
+                    self.pause(wait, || ());
+                    wait = (wait * 2).min(LONGEST_RETRY);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Copy one batch, if there is one, and say whether to look for more at once. The operation
+    /// lock is held only to choose the batch and to insert it.
+    fn copy_batch(&self, options: TableOptions) -> Result<bool> {
+        let db = &self.shared.db;
+        let mut batch = match db.next_copy(&self.stream, options)? {
+            Next::Batch(batch) => batch,
+            Next::Again => return Ok(true),
+            Next::Nothing => return Ok(false),
+        };
+        let rows = db.read_copy(&mut batch)?;
+        db.hooks().hit(Step::CopyingBatch(&self.stream.name))?;
+        db.commit_copy(&self.stream, &batch, rows)?;
+        db.hooks().hit(Step::BatchCopied(&self.stream.name))?;
+        Ok(batch.more)
     }
 }

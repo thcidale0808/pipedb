@@ -1,5 +1,6 @@
 //! The storage core: Tables, Parts, the system logs and the lock on a data directory.
 
+pub(crate) mod copy;
 pub mod create;
 mod csv;
 pub mod database;

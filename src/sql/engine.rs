@@ -7,7 +7,7 @@ use crate::core::database::{Catalog, Database};
 use crate::core::stream::StreamDef;
 use crate::error::{Code, Error, Result};
 use crate::pg::catalog::{Session, Settings, VirtualTable};
-use crate::sql::ast::{Expr, Literal, Select, Statement};
+use crate::sql::ast::{Expr, Literal, Select, Statement, StreamSource};
 use crate::sql::binding::{Binder, ParamTypes, beyond_int64};
 use crate::sql::executor::{DiskParts, Executor, Guard, Guarded, PartReader};
 use crate::sql::explain::{self, Explainer};
@@ -101,7 +101,8 @@ pub(crate) trait Backend {
         columns: &[(String, String)],
         sort_key: &[String],
     ) -> Result<u64>;
-    fn create_stream(&self, stream: &StreamDef) -> Result<()>;
+    /// Save a Stream. One that is already saved is an error, unless `may_exist`.
+    fn create_stream(&self, stream: &StreamDef, may_exist: bool) -> Result<()>;
     /// Insert rows, each an `Input::List`, as one Part.
     fn insert(&self, table: &str, columns: &[String], rows: &[Input]) -> Result<u64>;
 }
@@ -131,8 +132,12 @@ impl Backend for Database {
         Database::create_table(self, name, columns, sort_key)
     }
 
-    fn create_stream(&self, stream: &StreamDef) -> Result<()> {
-        Database::create_stream(self, stream)
+    fn create_stream(&self, stream: &StreamDef, may_exist: bool) -> Result<()> {
+        if may_exist {
+            self.ensure_stream(stream)
+        } else {
+            Database::create_stream(self, stream)
+        }
     }
 
     fn insert(&self, table: &str, columns: &[String], rows: &[Input]) -> Result<u64> {
@@ -215,14 +220,27 @@ impl<B: Backend> Engine<'_, B> {
             Statement::CreateStream {
                 name,
                 table,
-                source,
-                engine,
-                options,
                 schema,
+                source,
             } => {
-                VirtualTable::reject_write("CREATE STREAM", schema.as_deref(), &table, start)?;
-                let stream = StreamDef::from_statement(&name, &table, &source, &engine, &options)?;
-                self.0.create_stream(&stream)?;
+                Self::reject_virtual_stream(schema.as_deref(), &table, &source, start)?;
+                let (stream, may_exist) = match source {
+                    StreamSource::Broker {
+                        name: source,
+                        engine,
+                        options,
+                    } => {
+                        let stream =
+                            StreamDef::from_statement(&name, &table, &source, &engine, &options)?;
+                        (stream, false)
+                    }
+                    StreamSource::Table {
+                        name: source,
+                        if_not_exists,
+                        ..
+                    } => (StreamDef::from_table(&name, &table, &source), if_not_exists),
+                };
+                self.0.create_stream(&stream, may_exist)?;
                 Ok(done("CREATE STREAM"))
             }
             Statement::Insert {
@@ -294,8 +312,13 @@ impl<B: Backend> Engine<'_, B> {
                 VirtualTable::reject_write("CREATE TABLE", schema.as_deref(), table, start)?;
                 Ok(Description::default())
             }
-            Statement::CreateStream { table, schema, .. } => {
-                VirtualTable::reject_write("CREATE STREAM", schema.as_deref(), table, start)?;
+            Statement::CreateStream {
+                table,
+                schema,
+                source,
+                ..
+            } => {
+                Self::reject_virtual_stream(schema.as_deref(), table, source, start)?;
                 Ok(Description::default())
             }
             // These take no parameters, read no Part and change nothing, so just run them.
@@ -306,6 +329,22 @@ impl<B: Backend> Engine<'_, B> {
                     columns,
                 })
             }
+        }
+    }
+
+    /// Fail if a Stream would fill or read a virtual table.
+    fn reject_virtual_stream(
+        schema: Option<&str>,
+        table: &str,
+        source: &StreamSource,
+        start: usize,
+    ) -> Result<()> {
+        VirtualTable::reject_write("CREATE STREAM", schema, table, start)?;
+        match source {
+            StreamSource::Table { name, schema, .. } => {
+                VirtualTable::reject_write("CREATE STREAM", schema.as_deref(), name, start)
+            }
+            StreamSource::Broker { .. } => Ok(()),
         }
     }
 

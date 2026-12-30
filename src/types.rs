@@ -84,6 +84,15 @@ pub enum Value {
 pub type Row = Vec<Value>;
 
 impl Value {
+    /// About how many bytes the value takes in memory.
+    pub(crate) fn size(&self) -> usize {
+        size_of::<Self>()
+            + match self {
+                Self::Str(text) => text.len(),
+                _ => 0,
+            }
+    }
+
     pub fn to_json(&self) -> Json {
         match self {
             Self::Null => Json::Null,

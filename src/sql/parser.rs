@@ -13,6 +13,7 @@
 //!               "ORDER" "BY" "(" ident ("," ident)* ")"    (no schema but public)
 //! stream     := "CREATE" "STREAM" ident "INTO" table "FROM" string "ENGINE"
 //!               ("KAFKA" | "RABBITMQ") "(" option ("," option)* ")"
+//!             | "CREATE" "STREAM" ["IF" "NOT" "EXISTS"] ident "INTO" table "FROM" table
 //! option     := ident "=" string
 //! type       := "INT" | "INTEGER" | "BIGINT" | "FLOAT" | "REAL" | "DOUBLE" "PRECISION"
 //!             | "TEXT" | "VARCHAR" ["(" integer ")"] | "BOOLEAN"
@@ -56,6 +57,7 @@
 use crate::error::{Code, Error, Result};
 use crate::sql::ast::{
     BARE_FUNCTIONS, CALLED_FUNCTIONS, CompareOp, Expr, Literal, OrderItem, Select, Statement,
+    StreamSource,
 };
 use crate::sql::lexer::{
     Lexer, NON_RESERVED_KEYWORDS, Token, TokenKind, syntax_error, unsupported_error,
@@ -679,20 +681,35 @@ impl Parser {
 
     fn parse_create_stream(&mut self) -> Result<Statement> {
         self.expect_word("stream")?;
-        if self.at_word(&["if"]) && is_keyword(self.following(), &["NOT"]) {
-            return Err(self.unsupported("IF NOT EXISTS is not supported"));
+        let condition = self.position();
+        let if_not_exists = self.at_word(&["if"]) && is_keyword(self.following(), &["NOT"]);
+        if if_not_exists {
+            self.advance();
+            self.advance();
+            self.expect_word("exists")?;
         }
         let name = self.expect_ident("a stream name")?;
         self.expect_keyword("INTO")?;
-        let start = self.position();
-        let (schema, table) = self.expect_table()?;
-        if let Some(schema) = schema.as_deref().filter(|schema| *schema != "public") {
-            let schema = pytext::repr_str(schema);
-            let message = format!("CREATE STREAM in schema {schema} is not supported");
-            return Err(unsupported_error(message, start));
-        }
+        let (schema, table) = self.expect_stream_table()?;
         self.expect_keyword("FROM")?;
-        let source = self.expect_string("the source, as text in quotes")?;
+        if matches!(self.current().kind, TokenKind::Ident { .. }) {
+            let (source_schema, source) = self.expect_stream_table()?;
+            return Ok(Statement::CreateStream {
+                name,
+                table,
+                schema,
+                source: StreamSource::Table {
+                    name: source,
+                    schema: source_schema,
+                    if_not_exists,
+                },
+            });
+        }
+        if if_not_exists {
+            let message = "IF NOT EXISTS is supported only for a Stream from a Table";
+            return Err(unsupported_error(message, condition));
+        }
+        let source = self.expect_string("a Table, or a broker's source as text in quotes")?;
         self.expect_word("engine")?;
         let engine = match &self.current().kind {
             TokenKind::Ident {
@@ -716,11 +733,25 @@ impl Parser {
         Ok(Statement::CreateStream {
             name,
             table,
-            source,
-            engine,
-            options,
             schema,
+            source: StreamSource::Broker {
+                name: source,
+                engine,
+                options,
+            },
         })
+    }
+
+    /// A Table that a Stream reads or fills, with its schema if one is given.
+    fn expect_stream_table(&mut self) -> Result<(Option<String>, String)> {
+        let start = self.position();
+        let (schema, table) = self.expect_table()?;
+        if let Some(schema) = schema.as_deref().filter(|schema| *schema != "public") {
+            let schema = pytext::repr_str(schema);
+            let message = format!("CREATE STREAM in schema {schema} is not supported");
+            return Err(unsupported_error(message, start));
+        }
+        Ok((schema, table))
     }
 
     fn parse_stream_option(&mut self) -> Result<(String, String)> {

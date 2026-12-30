@@ -1,7 +1,8 @@
-//! Streams: the records an outside source sends, inserted into Tables as they arrive.
+//! Streams: the records an outside source sends, or the rows inserted into another Table, inserted
+//! into Tables as they arrive.
 //!
-//! A Stream commits the offsets of its records only once their rows are durable, so each record is
-//! inserted at least once.
+//! A Stream from a broker commits the offsets of its records only once their rows are durable, so
+//! each record is inserted at least once. One from a Table inserts each row exactly once.
 
 mod kafka;
 mod rabbitmq;

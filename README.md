@@ -469,7 +469,8 @@ data grid works.
 
 ## Streams
 
-The [Server](#server) can read a Kafka topic or a RabbitMQ stream into a Table.
+The [Server](#server) can read a Kafka topic or a RabbitMQ stream into a Table,
+and [copy new rows from one Table to another](#from-another-table).
 Create the Table, then the Stream that fills it:
 
 ```sql
@@ -479,7 +480,8 @@ CREATE STREAM clicks_in INTO clicks FROM 'clicks' ENGINE KAFKA (brokers = '127.0
 
 `INTO` names the Table, `FROM` the source, and `ENGINE` says what kind of
 source it is: [`KAFKA`](#kafka) or [`RABBITMQ`](#rabbitmq), each with its own
-options.
+options. Everything before [From another Table](#from-another-table) is about
+these two.
 
 The Stream is saved in the data directory, and the Server starts it at once.
 Every later `pipedb serve` of that directory resumes it from the offsets that
@@ -645,6 +647,75 @@ its offsets, 51, to skip all of it.
 
 While a broker is away, or the topic or stream does not exist, the Stream logs
 it and keeps trying. It does the same when an insert fails, such as on a full disk.
+
+### From another Table
+
+A Stream can also copy the rows inserted into one Table of the Database into
+another. Both Tables must exist, with the same column names and types in the
+same order. Their Sort Keys may differ. `FROM` names the source Table without
+quotes, and there is no `ENGINE`:
+
+```sql
+CREATE TABLE clicks_by_user (id BIGINT, user TEXT, score DOUBLE PRECISION, ok BOOLEAN) ORDER BY (user, id);
+CREATE STREAM IF NOT EXISTS clicks_copy INTO clicks_by_user FROM clicks;
+```
+
+- It copies whole rows, of every insert that commits after `CREATE STREAM`:
+  from SQL, from CSV files and from other Streams. Rows from before it, and
+  rows of inserts that failed, are not copied.
+- Each row is copied exactly once, also when the Server crashes. Identical rows
+  are all copied. Two Streams between the same two Tables each copy every row.
+- `IF NOT EXISTS` does nothing if the same Stream exists, which goes on from
+  where it is. It fails if that name belongs to a Stream with another
+  definition. Streams from a broker do not take `IF NOT EXISTS`.
+- A Stream can copy from a Table that another one fills, but not in a circle.
+- Merges do not matter: a merge is not an insert, and rows merged before they
+  were copied are still copied once.
+
+The Stream never waits while it holds a lock, so inserts and Queries of
+the source go on however far behind it is, or while it cannot insert. A batch
+is inserted into the destination as any `INSERT` is. It takes whole inserts
+until they hold 10,000 rows or 16 MiB, so all rows of one insert appear in the
+destination at once.
+
+#### Lag
+
+The Stream looks for new rows every 0.1 seconds, then has to read and insert
+them. On a laptop, a row was in the destination about 0.25 seconds after its
+`INSERT` returned. A slower disk or a backlog takes longer. The two Operation
+IDs below say how far behind the Stream is. The first is the last insert copied,
+and the second the newest insert into the source:
+
+```bash
+jq -s 'map(select(.source.kind? == "stream" and .source.stream == "clicks_copy")) | last.source.through' \
+    DATA_DIR/_system/log.jsonl
+jq -s 'map(select(.operation == "insert" and .table == "clicks")) | last.op_id' \
+    DATA_DIR/_system/log.jsonl
+```
+
+They are equal once everything is copied. The first is `null` before the first
+copy, and stays behind the second if the newest insert failed.
+
+#### Recovery
+
+Nothing has to be repaired by hand after a crash. The Operation that inserts a
+batch also records how far the Stream is, so both are saved or neither is. The
+next `pipedb serve` finds the last batch that committed and goes on after it.
+
+A batch that cannot be copied is tried again after 1 second, then after twice
+as long each time, up to 30 seconds, and is never skipped. The Server's log
+says why:
+
+```text
+Stream 'clicks_copy' could not copy, and tries again in 1 s: [Errno 28] No space left on device
+```
+
+Remove the cause, such as a full disk or a missing file, and the Stream catches
+up without a restart. It reads what it has not copied from the Parts on disk,
+also from those that a merge has replaced, so do not delete any of them.
+
+An older version of pipedb refuses to serve a data directory that has a Stream
+from a Table.
 
 ## Merging Parts
 
