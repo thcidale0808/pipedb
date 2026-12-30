@@ -6,12 +6,17 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::ops::Range;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use pipedb::core::database::Database;
+use pipedb::core::hooks::Hooks;
+use pipedb::pg::server::Log;
+use pipedb::stream::runner::StreamRunner;
 use stream_harness::*;
 
 fn setting(name: &str) -> String {
@@ -125,6 +130,10 @@ fn new_stream(name: &str) -> String {
 fn create_queue(name: &str) {
     let body = Bytes::default().text(name).number([0; 4]);
     Publisher::connect().request(Publisher::CREATE, body);
+}
+
+fn delete_queue(name: &str) {
+    Publisher::connect().request(Publisher::DELETE, Bytes::default().text(name));
 }
 
 /// A message with `body` in one AMQP 1.0 data section.
@@ -452,10 +461,44 @@ fn a_stream_made_late_or_again_is_read_from_its_start() {
     create_queue(&source);
     produce(&source, 0..50);
     client.wait_for("events", 0..50);
-    let delete = Bytes::default().text(&source);
-    Publisher::connect().request(Publisher::DELETE, delete);
+    delete_queue(&source);
     create_queue(&source);
     // Fewer than before, so that the old offset would be past them.
     produce(&source, 50..60);
     client.wait_for("events", 0..60);
+}
+
+#[test]
+#[ignore = "needs a RabbitMQ broker: tests/rabbitmq_check.sh"]
+fn a_stream_made_again_before_its_offset_is_stored_is_read_from_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let source = new_stream("replaced");
+    saved_stream(&data, &create_stream("events", "incoming", &source));
+    produce(&source, 0..50);
+
+    // The first batch is in the Table when its stream is replaced, and its offset is not stored.
+    let replaced = AtomicBool::new(false);
+    let name = source.clone();
+    let hooks = Hooks::new(move |step| {
+        if step.name() == "stream.commit" && !replaced.swap(true, Ordering::SeqCst) {
+            delete_queue(&name);
+            create_queue(&name);
+            // The broker's notice to the Stream is on its way.
+            thread::sleep(Duration::from_secs(1));
+        }
+        Ok(())
+    });
+    let db = Arc::new(Database::open_with(&data, hooks).unwrap());
+    let _streams = StreamRunner::start(db.clone(), Log::stderr(false)).unwrap();
+    until("the first rows", || {
+        (!table_ids(&db).is_empty()).then_some(())
+    });
+    thread::sleep(Duration::from_secs(2));
+    // Fewer than before, so that the old offset would skip them.
+    produce(&source, 50..60);
+    until("the new rows", || {
+        let ids = table_ids(&db);
+        (50..60).all(|id| ids.get(&id) == Some(&1)).then_some(())
+    });
 }

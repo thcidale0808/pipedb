@@ -30,6 +30,7 @@ const CLOSE: u16 = 0x16;
 const HEARTBEAT: u16 = 0x17;
 /// Set in the key of a response.
 const RESPONSE: u16 = 0x8000;
+const CREDIT_REFUSED: u16 = CREDIT | RESPONSE;
 const VERSION: u16 = 1;
 
 const OK: u16 = 1;
@@ -57,6 +58,8 @@ pub(super) enum Failure {
     /// The stream was deleted, or moved to another node.
     StreamGone,
     TimedOut,
+    /// The broker answers, but does not have the offset it was sent. The connection still works.
+    NotStored,
     Garbled,
 }
 
@@ -72,6 +75,7 @@ impl fmt::Display for Failure {
             Self::Io(error) => return write!(f, "{error}"),
             Self::StreamGone => return f.write_str("the stream was deleted or moved"),
             Self::TimedOut => return f.write_str("the broker does not answer"),
+            Self::NotStored => return f.write_str("the broker has not stored the offset"),
             Self::Garbled => return f.write_str("the broker sent a frame that is not understood"),
             Self::Closed(code) => {
                 f.write_str("the broker closed the connection: ")?;
@@ -198,9 +202,15 @@ impl Connection {
         Ok(self.chunks.pop_front())
     }
 
-    /// Take in a frame that has arrived, and tell the broker that this end is still there.
+    /// Take in what has arrived, and tell the broker that this end is still there. Fails if the
+    /// broker has said that the subscription is over.
     pub fn keep_alive(&mut self) -> Result<()> {
-        self.next_frame(Instant::now()).map(drop)
+        self.send_heartbeat()?;
+        // Only heartbeats come without a credit, so this ends.
+        while let Some(frame) = self.read_frame(Instant::now())? {
+            self.sort(frame)?;
+        }
+        Ok(())
     }
 
     /// The offset stored for a consumer of a stream, if there is one.
@@ -216,12 +226,15 @@ impl Connection {
     /// Store an offset, and wait for the broker to have done so. It sends no answer to a store,
     /// so ask for the offset until it is there.
     pub fn store_offset(&mut self, consumer: &str, stream: &str, offset: u64) -> Result<()> {
+        // If the stream was deleted and created again, the offset is of the old one. The new one
+        // must not get it, or its records up to there would be skipped.
+        self.keep_alive()?;
         let body = Writer::default().text(consumer).text(stream).u64(offset);
         self.send(STORE_OFFSET, body)?;
         let deadline = Instant::now() + ANSWER;
         while self.query_offset(consumer, stream)? != Some(offset) {
             if Instant::now() >= deadline {
-                return Err(Failure::TimedOut);
+                return Err(Failure::NotStored);
             }
             std::thread::sleep(Duration::from_millis(5));
         }
@@ -277,12 +290,22 @@ impl Connection {
     /// Read a frame, waiting until `deadline` for it. `None` if none is there by then, or if it
     /// was a chunk, which is kept, or a heartbeat.
     fn next_frame(&mut self, deadline: Instant) -> Result<Option<Frame>> {
+        self.send_heartbeat()?;
+        match self.read_frame(deadline)? {
+            Some(frame) => self.sort(frame),
+            None => Ok(None),
+        }
+    }
+
+    fn send_heartbeat(&mut self) -> Result<()> {
         if self.last_sent.elapsed() >= self.heartbeat / 2 {
             self.send(HEARTBEAT, Writer::default())?;
         }
-        let Some(frame) = self.read_frame(deadline)? else {
-            return Ok(None);
-        };
+        Ok(())
+    }
+
+    /// Keep a chunk, and return an answer to a request. Fails if the frame ends the subscription.
+    fn sort(&mut self, frame: Frame) -> Result<Option<Frame>> {
         let mut body = Reader(&frame.body);
         match frame.key {
             DELIVER => {
@@ -292,6 +315,8 @@ impl Connection {
             }
             HEARTBEAT => Ok(None),
             METADATA_UPDATE => Err(Failure::StreamGone),
+            // The broker answers a credit only if it does not know the subscription.
+            CREDIT_REFUSED => Err(Failure::StreamGone),
             CLOSE => {
                 let code = body.u32().and_then(|_| body.u16());
                 Err(Failure::Closed(code.ok_or(Failure::Garbled)?))

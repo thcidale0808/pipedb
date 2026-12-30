@@ -120,9 +120,14 @@ impl Source for RabbitMqSource {
             return Err(Error::internal("not connected to RabbitMQ"));
         };
         let connection = &mut subscription.connection;
-        connection
-            .store_offset(&self.options.consumer_name, &self.stream, last)
-            .map_err(|failure| Error::internal(failure.to_string()))
+        let stored = connection.store_offset(&self.options.consumer_name, &self.stream, last);
+        stored.map_err(|failure| {
+            // What the broker said is said only once, so the next poll would not hear of it.
+            if !matches!(failure, Failure::NotStored) {
+                self.disconnect(&failure);
+            }
+            Error::internal(failure.to_string())
+        })
     }
 
     fn keep_alive(&mut self) {
@@ -172,5 +177,88 @@ impl Subscription {
         self.unread = chunk.messages.into();
         self.unreadable = chunk.failure;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use super::chunk::tests::{chunk, data, simple};
+    use super::wire::Writer;
+    use super::*;
+
+    /// Writes a frame, whose body starts with `body`.
+    fn send(socket: &mut TcpStream, key: u16, body: Writer) {
+        let mut frame = Writer::default().u16(key).u16(1).0;
+        frame.extend(body.0);
+        let frame = Writer::default().long_bytes(&frame).0;
+        socket.write_all(&frame).unwrap();
+    }
+
+    /// A broker without stored offsets, whose stream has one message. When the first connection
+    /// stores an offset, it only answers that the stream is gone.
+    fn serve(mut socket: TcpStream, first: bool) -> std::io::Result<()> {
+        loop {
+            let mut length = [0; 4];
+            socket.read_exact(&mut length)?;
+            let mut frame = vec![0; u32::from_be_bytes(length) as usize];
+            socket.read_exact(&mut frame)?;
+            let key = u16::from_be_bytes([frame[0], frame[1]]);
+            let answer = |code| {
+                let mut answer = Writer::default();
+                answer.0.extend(&frame[4..8]);
+                answer.u16(code).u64(0)
+            };
+            match key {
+                0x0a if first => send(&mut socket, 0x10, Writer::default().u16(6).text("s")),
+                0x0b => send(&mut socket, 0x800b, answer(19)),
+                0x07 => {
+                    send(&mut socket, 0x8007, answer(1));
+                    let body: &[u8] = if first { b"old" } else { b"new" };
+                    let mut delivery = Writer::default().u8(0);
+                    delivery.0.extend(chunk(0, &[simple(&data(body))]));
+                    send(&mut socket, 0x08, delivery);
+                }
+                0x13 => {
+                    send(&mut socket, 0x8013, answer(1));
+                    send(&mut socket, 0x14, Writer::default().u32(1 << 20).u32(60));
+                }
+                0x11 | 0x12 | 0x15 => send(&mut socket, key | 0x8000, answer(1)),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_that_is_gone_during_a_commit_is_read_again() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = RabbitMqOptions {
+            brokers: listener.local_addr().unwrap().to_string(),
+            consumer_name: "c".into(),
+        };
+        thread::spawn(move || {
+            for (number, socket) in listener.incoming().enumerate() {
+                let socket = socket.unwrap();
+                thread::spawn(move || serve(socket, number == 0));
+            }
+        });
+        let log = Arc::new(Log::stderr(false));
+        let mut source = RabbitMqSource::new("s", "s", &options, log);
+        let next = |source: &mut RabbitMqSource| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < deadline {
+                let polled = source.poll(Duration::from_millis(50)).unwrap();
+                if let Polled::Record(record) = polled {
+                    return record.value.unwrap();
+                }
+            }
+            panic!("no record arrived");
+        };
+        assert_eq!(next(&mut source), b"old");
+        let error = source.commit(&Offsets::from([(0, 1)])).unwrap_err();
+        assert_eq!(error.message, "the stream was deleted or moved");
+        assert_eq!(next(&mut source), b"new");
     }
 }

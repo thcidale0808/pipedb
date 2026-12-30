@@ -253,7 +253,7 @@ impl Batch<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::Write;
 
     use flate2::Compression;
@@ -262,13 +262,13 @@ mod tests {
     use super::super::wire::Writer;
     use super::*;
 
-    fn data(body: &[u8]) -> Vec<u8> {
+    pub fn data(body: &[u8]) -> Vec<u8> {
         let mut message = vec![DESCRIBED, SMALL_ULONG, 0x75, BINARY_8, body.len() as u8];
         message.extend(body);
         message
     }
 
-    fn chunk(first_offset: u64, entries: &[Vec<u8>]) -> Vec<u8> {
+    pub fn chunk(first_offset: u64, entries: &[Vec<u8>]) -> Vec<u8> {
         let data = entries.concat();
         let mut crc = Crc::new();
         crc.update(&data);
@@ -289,7 +289,7 @@ mod tests {
         chunk
     }
 
-    fn simple(message: &[u8]) -> Vec<u8> {
+    pub fn simple(message: &[u8]) -> Vec<u8> {
         Writer::default().long_bytes(message).0
     }
 
