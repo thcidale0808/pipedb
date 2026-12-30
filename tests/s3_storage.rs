@@ -757,6 +757,76 @@ fn a_failed_insert_shows_nowhere_and_can_be_tried_again() {
     });
 }
 
+/// Whether the commit was done and its answer lost, or it was not done at all.
+#[test]
+#[ignore = "needs an S3 store: tests/s3_check.sh"]
+fn a_failed_create_stream_leaves_no_stream_and_can_be_tried_again() {
+    let mut cases = Vec::new();
+    for mode in [Mode::Hybrid, Mode::S3] {
+        for step in ["s3.publish", "s3.published"] {
+            for retry in ["CREATE STREAM", "CREATE STREAM IF NOT EXISTS"] {
+                cases.push((mode, step, retry));
+            }
+        }
+    }
+    at_once(&cases, |(mode, step, retry)| {
+        let place = Place::new(mode);
+        let (hooks, armed) = at_step(step, false);
+        let db = Arc::new(place.open_with(hooks));
+        for table in ["t", "copied", "u"] {
+            create(&db, table);
+        }
+        let streams = StreamRunner::start(db.clone(), Log::new(false, |_| ())).unwrap();
+        armed.store(true, Ordering::SeqCst);
+        try_run(&db, "CREATE STREAM s INTO copied FROM t").unwrap_err();
+        assert!(!armed.load(Ordering::SeqCst));
+        assert!(db.streams().unwrap().is_empty(), "{mode:?} {step}");
+        insert(&db, "t", &[(1, "before")]);
+        run(&db, &format!("{retry} s INTO copied FROM t"));
+        insert(&db, "t", &[(2, "after")]);
+        let copied = || (!rows(&db, "copied").is_empty()).then_some(());
+        until("the copy", copied);
+        // One that is not tried again does not come back.
+        armed.store(true, Ordering::SeqCst);
+        try_run(&db, "CREATE STREAM other INTO u FROM t").unwrap_err();
+        streams.shutdown();
+        db.close();
+        let place = place.on_a_fresh_host();
+        let db = place.open();
+        let names: Vec<_> = db.streams().unwrap().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["s"], "{mode:?} {step} {retry}");
+        assert_eq!(rows(&db, "copied"), owned(&[(2, "after")]));
+    });
+}
+
+#[test]
+#[ignore = "needs an S3 store: tests/s3_check.sh"]
+fn a_merge_whose_commit_fails_loses_no_rows() {
+    let cases = [Mode::Hybrid, Mode::S3].map(|m| ["s3.publish", "s3.published"].map(|s| (m, s)));
+    at_once(cases.as_flattened(), |(mode, step)| {
+        let place = Place::new(mode);
+        let (hooks, armed) = at_step(step, false);
+        let db = place.open_with(hooks);
+        create(&db, "t");
+        for part in ["a", "b", "c"] {
+            insert(&db, "t", &[(2, part), (1, part)]);
+        }
+        let mut expected = rows(&db, "t");
+        armed.store(true, Ordering::SeqCst);
+        merge_all(&db, "t").unwrap_err();
+        assert!(!armed.load(Ordering::SeqCst));
+        assert_eq!(rows(&db, "t"), expected, "{mode:?} {step}");
+        insert(&db, "t", &[(3, "d")]);
+        expected.push((3, "d".into()));
+        merge_all(&db, "t").unwrap().unwrap();
+        assert_eq!(rows(&db, "t"), expected, "{mode:?} {step}");
+        drop(db);
+        let place = place.on_a_fresh_host();
+        let db = place.open();
+        assert_eq!(rows(&db, "t"), expected, "{mode:?} {step}");
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // Crashes
 

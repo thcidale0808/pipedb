@@ -891,9 +891,10 @@ neither rows nor the progress of Streams: its statements fail with `LOCKED`, and
 before is in the Database.
 
 If S3 does not answer, statements fail and can be tried again. An `INSERT` that
-failed for that reason shows no rows while the Server runs. If the Server also
-crashes before it reaches S3 again, the rows may be there after all, as when any
-database loses the connection during a commit.
+failed for that reason shows no rows while the Server runs, and a `CREATE STREAM`
+leaves no Stream. If the Server also crashes before it reaches S3 again, the rows
+or the Stream may be there after all, as when any database loses the connection
+during a commit.
 
 ### Recovery
 
@@ -904,10 +905,14 @@ committed and drops the rest, as with a data directory.
   prefix are all it needs for the Tables, their rows and the position of each
   Stream. Kafka and RabbitMQ keep the offsets of their Streams themselves.
 - **`hybrid`, on another host:** stop the Server and copy `DATA_DIR` there first.
-  Without it the Parts on S3 cannot be used, so back it up. Only the copy that was
-  opened last can be opened: pipedb refuses an older one, which would lack
-  rows and could spoil the others. A backup therefore helps only while nothing
-  has opened the Database since it was made, so make it after each stop.
+  Without it the Parts on S3 cannot be used, so back it up after each stop. Once
+  the Database has been opened again, pipedb refuses the copies made before, which
+  would lack rows and could spoil the others.
+
+  **Never open a copy that was made while the Server ran**, such as a snapshot of
+  the disk. pipedb cannot tell that it is out of date if the Database has not been
+  opened again since. It would open without the rows inserted after the copy was
+  made, and from then on refuse the directory that has them.
 - **A deleted or damaged object** makes the Queries that need it fail with
   `DATA_CORRUPT`. Turn on versioning for the bucket to be able to restore one.
   Never restore an old version of `pipedb.json`: rows inserted since would be

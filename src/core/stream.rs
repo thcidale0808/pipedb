@@ -406,6 +406,9 @@ impl StreamDef {
     }
 }
 
+/// The key of a record that takes back the definition of the Stream it names.
+const WITHDRAWN: &str = "withdrawn";
+
 /// The saved definitions of a Database that this process owns. A data directory without any has
 /// no file.
 #[derive(Debug)]
@@ -417,21 +420,37 @@ pub(crate) struct StreamStore {
 impl StreamStore {
     /// The Streams in the order they were created.
     pub fn list(&self) -> Result<Vec<StreamDef>> {
-        self.file
-            .records()?
-            .map(|record| {
-                StreamDef::from_record(&record?).ok_or_else(|| {
-                    let path = self.file.path().display();
-                    Error::corruption(format!("{path}: invalid Stream definition"))
-                })
-            })
-            .collect()
+        let mut streams: Vec<StreamDef> = Vec::new();
+        for record in self.file.records()? {
+            let record = record?;
+            if let Some(name) = record.get(WITHDRAWN).and_then(Json::as_str) {
+                streams.retain(|stream| stream.name != name);
+                continue;
+            }
+            streams.push(StreamDef::from_record(&record).ok_or_else(|| {
+                let path = self.file.path().display();
+                Error::corruption(format!("{path}: invalid Stream definition"))
+            })?);
+        }
+        Ok(streams)
     }
 
-    /// Save a definition durably.
+    /// Save a definition durably, whose name no saved one has. If that fails, there is no such
+    /// Stream, and it can be tried again.
     pub fn add(&self, stream: &StreamDef) -> Result<()> {
         self.commit.before()?;
         self.file.append(&stream.to_record())?;
+        self.settle().inspect_err(|_| {
+            // The definition is in the file, and what is published later would still have it. Only
+            // a crash before that can bring it back, as with an insert whose commit failed.
+            let withdrawn =
+                Record::from_iter([(WITHDRAWN.to_owned(), stream.name.as_str().into())]);
+            let _ = self.file.append(&withdrawn);
+        })
+    }
+
+    /// Make what was appended durable.
+    fn settle(&self) -> Result<()> {
         if let Some(system_dir) = self.file.directory() {
             // The first Stream creates the file.
             Directory(system_dir).sync()?;
