@@ -2,6 +2,7 @@
 
 pub mod core;
 pub mod error;
+pub mod merge;
 pub mod pg;
 pub mod sql;
 pub mod stream;

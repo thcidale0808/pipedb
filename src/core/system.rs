@@ -1,5 +1,6 @@
 //! Persist and fold the Catalog, Operation Log, and Part Registry.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::marker::PhantomData;
@@ -379,6 +380,18 @@ impl Rules for PartRules {
     }
 
     fn fold(records: &mut Folded, id: String, record: Record) {
+        // One record activates a merged Part and deactivates what it replaces.
+        if let Some(Json::Array(replaced)) = record.get("replaces")
+            && record.get("active") == Some(&Json::Bool(true))
+        {
+            for old in replaced.iter().filter_map(Json::as_str) {
+                if let Some(old) = records.get_mut(old) {
+                    old.insert("active".into(), false.into());
+                    old.insert("merged_into".into(), id.as_str().into());
+                    old.shift_remove("stats");
+                }
+            }
+        }
         let inactive = record.get("active") == Some(&Json::Bool(false));
         let folded = records.entry(id).or_default();
         folded.extend(record);
@@ -528,6 +541,51 @@ impl PartRegistry {
         self.hooks.hit(Step::PartAdded)
     }
 
+    /// Activate the merged `part_id` in place of the `replaced` Active Parts. It is one record,
+    /// so neither a reader nor a crash sees both, or neither. The merged Part takes the place of
+    /// the first one in the Snapshot order.
+    pub(crate) fn replace_parts(
+        &mut self,
+        part_id: &str,
+        replaced: &[String],
+        min: &Row,
+        max: &Row,
+    ) -> Result<()> {
+        let records = self.records()?;
+        let active = |id: &String| {
+            let flag = records.get(id).and_then(|part| part.get("active"));
+            flag == Some(&Json::Bool(true))
+        };
+        let Some(first) = replaced.first().filter(|_| replaced.iter().all(active)) else {
+            return Err(Error::validation("Merge inputs are no longer Active Parts"));
+        };
+        let order = Self::order(first, &records[first]).to_owned();
+        self.table.append(record(json!({
+            "part_id": part_id,
+            "active": true,
+            "stats": Self::stats(min, max),
+            "order": order,
+            "replaces": replaced,
+        })))?;
+        self.hooks.hit(Step::PartsReplaced(part_id))
+    }
+
+    /// Where a Part comes in a Snapshot, which orders rows with equal Sort Keys: its own Part
+    /// ID, or that of the oldest Part a merged one took the place of.
+    fn order<'a>(part_id: &'a str, part: &'a Record) -> &'a str {
+        part.get("order").and_then(Json::as_str).unwrap_or(part_id)
+    }
+
+    fn stats(min: &Row, max: &Row) -> Json {
+        let key = |row: &Row| row.iter().map(Value::to_json).collect::<Vec<_>>();
+        json!({"min": key(min), "max": key(max)})
+    }
+
+    /// Forget what was folded, after an append that may or may not have reached the file.
+    pub(crate) fn reload(&mut self) {
+        self.table.records = None;
+    }
+
     /// Activate or deactivate a Part, with the first and last Sort Keys of an active one.
     pub fn set_active(
         &mut self,
@@ -539,8 +597,7 @@ impl PartRegistry {
         if !active {
             entry.insert("stats".into(), Json::Null);
         } else if let Some((min, max)) = stats {
-            let key = |row: &Row| row.iter().map(Value::to_json).collect::<Vec<_>>();
-            entry.insert("stats".into(), json!({"min": key(min), "max": key(max)}));
+            entry.insert("stats".into(), Self::stats(min, max));
         }
         self.table.append(entry)?;
         self.hooks.hit(Step::PartActivated(part_id, active))
@@ -684,6 +741,8 @@ impl SystemTables {
             }
         }
         let mut active = IndexMap::new();
+        // Merged Parts that replaced their inputs, which commits their Operation.
+        let mut published = HashSet::new();
         if let Some(&first) = part_offsets.values().min() {
             for record in self.recovery.records_from(&parts, first)? {
                 let record = record?;
@@ -692,13 +751,28 @@ impl SystemTables {
                     && let Some(flag) = record.get("active")
                 {
                     active.insert(part_id.to_owned(), PyJson(flag).truthy());
+                    if record.contains_key("replaces") && flag == &Json::Bool(true) {
+                        published.insert(part_id.to_owned());
+                    }
                 }
             }
         }
+        active.retain(|part_id, _| !published.contains(part_id));
 
         for (op_id, operation) in &operations {
             let status = operation.get("status").and_then(Json::as_str);
             let number: u64 = op_id.parse().map_err(|_| Self::not_failed(op_id))?;
+            let parts = entries.get(op_id).and_then(|entry| entry.get("parts"));
+            if status != Some("committed")
+                && parts
+                    .and_then(Json::as_object)
+                    .is_some_and(|parts| parts.keys().any(|id| published.contains(id)))
+            {
+                self.log
+                    .table
+                    .append(record(json!({"op_id": number, "status": "committed"})))?;
+                continue;
+            }
             if status == Some("pending") {
                 self.log
                     .table
@@ -778,7 +852,8 @@ impl SystemTables {
             .collect())
     }
 
-    /// The Table's Active Parts in Part ID order.
+    /// The Table's Active Parts in Snapshot order: by Part ID, with a merged Part where the
+    /// first Part it replaced was.
     pub fn active_parts(&mut self, table: &str) -> Result<Vec<Record>> {
         let mut parts: Vec<_> = self
             .parts
@@ -789,7 +864,9 @@ impl SystemTables {
                     && record.get("active") == Some(&Json::Bool(true))
             })
             .collect();
-        parts.sort_by_key(|(part_id, _)| *part_id);
+        parts.sort_by(|(a, left), (b, right)| {
+            (PartRegistry::order(a, left), a).cmp(&(PartRegistry::order(b, right), b))
+        });
         Ok(parts
             .into_iter()
             .map(|(_, record)| record.clone())

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use pipedb::core::database::Database;
 use pipedb::core::python::PyRepr;
 use pipedb::error::{Code, Error, Result};
+use pipedb::merge::MergeRunner;
 use pipedb::pg::server::{DEFAULT_PORT, Limits, Log, Server, ShutdownHandle, os_error_message};
 use pipedb::stream::runner::StreamRunner;
 use pipedb::types::Value;
@@ -368,6 +369,10 @@ fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
         Ok(streams) => streams,
         Err(error) => fail(error.to_string()),
     };
+    let merges = match MergeRunner::start(db.clone(), Log::stderr(log_queries)) {
+        Ok(merges) => merges,
+        Err(error) => fail(error.to_string()),
+    };
     interrupt.stops(server.shutdown_handle());
     let mut stdout = std::io::stdout();
     let announced = writeln!(
@@ -383,6 +388,7 @@ fn serve(data_dir: &Path, port: u16, log_queries: bool) -> Result<()> {
     server.serve_forever();
     server.close();
     streams.shutdown();
+    merges.shutdown();
     db.close();
     Ok(())
 }

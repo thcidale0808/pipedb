@@ -511,7 +511,8 @@ record's key and headers are ignored.
 
 Records are inserted in batches, one Part each, once a batch has 10,000
 records or 16 MiB, or is a second old. A topic with a few records each second
-therefore makes many small Parts, which pipedb does not merge yet.
+therefore makes many small Parts, which the Server
+[merges](#merging-parts) later.
 
 ### Replayed records
 
@@ -556,6 +557,55 @@ corrected copy to the topic. Then start the Server again.
 
 While a broker is away, or a topic does not exist, the Stream logs it and
 keeps trying. It does the same when an insert fails, such as on a full disk.
+
+## Merging Parts
+
+Every `INSERT` writes a Part, so small inserts leave many, and a Query has to
+open each one that may hold a matching row. `pipedb serve` merges them in the
+background into fewer, bigger Parts sorted by the Sort Key. A Query returns the
+same rows in the same order before and after, and reads either the old Parts or
+the new one, never both.
+
+- The Server runs one merge at a time, across all its Tables, on one thread.
+  Inserts and Queries go on while it works.
+- A merge takes from 4 to 64 neighbouring Parts of one Table that together hold
+  at most 65,536 rows, none of which holds more rows than the others together.
+  So a Part of more than 32,768 rows is never rewritten, some small Parts stay
+  as they are, and a merge holds at most 65,536 rows in memory.
+- A merge that fails is logged, and tried again after 1 second, then after twice
+  as long each time, up to a minute. Other Tables are still merged.
+- Stopping the Server with Ctrl-C waits for the running merge to finish.
+
+A Part is read whole, so merging does not help every Query. It helps where the
+Parts' Sort Key ranges overlap, because a Query had to open all of them. Where
+rows arrive in Sort Key order, as timestamps often do, a Query for a few rows
+skipped all but one small Part before, and reads a merged Part of up to 65,536
+rows after, which is slower. A column can also take more bytes in a merged Part
+than it did in its own Parts, when its values compressed well within each insert.
+
+The library merges only when asked, with `pipedb::merge::MergeRunner` or
+`Database::merge`.
+
+### Recovery after a stopped merge
+
+A merge is an Operation, `merge` in the Operation Log, whose `source` lists the
+Parts it replaces. It writes the new Part while that is inactive, then appends
+one Part Registry record that activates it and deactivates the others. That
+record is the commit, so nothing has to be repaired by hand:
+
+- If the Server stops before the record is written, the old Parts stay in use.
+  The next start marks the merge `failed`. What it had written stays on disk,
+  in a Part that is not Active.
+- If it stops after, the merged Part is in use, and the next start marks the
+  merge `committed`.
+- A merge that fails while the Server runs deletes what it had written.
+
+Replaced Parts are retired, not deleted: their files stay on disk, and the Part
+Registry marks them not Active, with the Part they were `merged_into`. So a data
+directory grows with each merge, by about the size of the Part it writes.
+
+An older version of pipedb must not open a data directory once a merge has run
+in it: it does not know the record, so its Queries show rows twice.
 
 ## Errors
 

@@ -2,6 +2,7 @@
 //! inserted and scans start.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -10,6 +11,7 @@ use crate::core::create::TableCreation;
 use crate::core::hooks::Hooks;
 use crate::core::insert::Insertion;
 use crate::core::lock::DirLock;
+use crate::core::merge::{self, MergeOperation, PartMerge};
 use crate::core::python::{PyPath, PyRepr};
 use crate::core::scan::SnapshotScan;
 use crate::core::stream::{StreamDef, StreamEngine, StreamStore};
@@ -46,7 +48,7 @@ pub trait Catalog {
     fn committed_tables(&self) -> Result<Vec<TableDef>>;
     /// Fails with `TABLE_NOT_FOUND`.
     fn table(&self, name: &str) -> Result<TableDef>;
-    /// In Part ID order.
+    /// In Snapshot order, which orders rows with equal Sort Keys.
     fn active_parts(&self, table: &str) -> Result<Vec<PartEntry>>;
 }
 
@@ -111,6 +113,8 @@ pub struct Database {
     closed: Arc<AtomicBool>,
     /// The operation lock, over what Operations change.
     state: Mutex<State>,
+    /// Held for the whole of a merge, so that one runs at a time.
+    merging: Mutex<()>,
     hooks: Hooks,
 }
 
@@ -131,6 +135,7 @@ impl Database {
         Ok(Self {
             data_dir,
             closed: Arc::default(),
+            merging: Mutex::default(),
             state: Mutex::new(State {
                 system,
                 lock,
@@ -281,6 +286,72 @@ impl Database {
         f(&SystemCatalog(RefCell::new(&mut state.system)))
     }
 
+    /// Replace a run of the Table's Active Parts with one Part holding the same rows, and return
+    /// the merge's Operation ID. `choose` picks the run from the Parts in Snapshot order, under
+    /// the operation lock, so it must not use this Database. Nothing is done, and `None`
+    /// returned, unless it picks at least two.
+    ///
+    /// One merge runs at a time. Inserts and queries go on while it reads and writes. A query
+    /// sees either the replaced Parts or the merged one. The replaced Parts stay on disk,
+    /// no longer Active.
+    pub fn merge(
+        &self,
+        table: &str,
+        choose: impl FnOnce(&[PartEntry]) -> Option<Range<usize>>,
+    ) -> Result<Option<u64>> {
+        // A panic leaves the files as a crash would, as for the operation lock.
+        let _merging = self.merging.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some((definition, inputs)) = self.merge_inputs(table, choose)? else {
+            return Ok(None);
+        };
+        self.apply_merge(&definition, &inputs).map(Some)
+    }
+
+    /// The Table and the Parts of it that `choose` picks to merge, taken under the operation
+    /// lock.
+    fn merge_inputs(
+        &self,
+        table: &str,
+        choose: impl FnOnce(&[PartEntry]) -> Option<Range<usize>>,
+    ) -> Result<Option<(TableDef, Vec<PartEntry>)>> {
+        let mut state = self.open_state()?;
+        let definition = TableDef::find(&mut state.system, table)?;
+        let parts = SystemCatalog(RefCell::new(&mut state.system)).active_parts(table)?;
+        let inputs = match choose(&parts).and_then(|run| parts.get(run)) {
+            Some(inputs) if inputs.len() > 1 => inputs.to_vec(),
+            _ => return Ok(None),
+        };
+        merge::check_committed(&mut state.system, &inputs)?;
+        Ok(Some((definition, inputs)))
+    }
+
+    /// Write the rows of `inputs` as one Part, publish it in their place, and return the
+    /// Operation ID. The caller holds `merging`.
+    fn apply_merge(&self, table: &TableDef, inputs: &[PartEntry]) -> Result<u64> {
+        let merge = PartMerge {
+            data_dir: &self.data_dir,
+            table,
+            hooks: &self.hooks,
+        };
+        let rows = merge.read(inputs)?;
+        let operation = MergeOperation::start(
+            &mut self.open_state()?.system,
+            &self.data_dir,
+            &table.name,
+            inputs,
+        )?;
+        let written = merge.write(operation.path(), rows);
+
+        // The Database cannot have closed, which waits for this merge.
+        let system = &mut self.lock_state().system;
+        let published = written.and_then(|stats| operation.publish(system, &stats));
+        if let Err(error) = published {
+            operation.abandon(system, &self.data_dir);
+            return Err(error);
+        }
+        Ok(operation.op_id())
+    }
+
     pub fn open_guard(&self) -> OpenGuard {
         OpenGuard {
             data_dir: self.data_dir.clone(),
@@ -297,8 +368,9 @@ impl Database {
         &self.data_dir
     }
 
-    /// Release the data directory lock.
+    /// Release the data directory lock, once any merge has finished.
     pub fn close(&self) {
+        let _merging = self.merging.lock().unwrap_or_else(PoisonError::into_inner);
         let mut state = self.lock_state();
         state.stream_listener = None;
         state.lock.release();
