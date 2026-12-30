@@ -25,8 +25,11 @@ pub const DEADLINE: Duration = Duration::from_secs(60);
 
 /// A name no other test or run uses, for what a test makes in a broker.
 pub fn unique(name: &str) -> String {
+    // Tests run at once, and the clock can read the same for two of them.
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    format!("{name}_{}", nanos.as_nanos())
+    format!("{name}_{}_{count}", nanos.as_nanos())
 }
 
 pub fn until<T>(what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
@@ -72,12 +75,19 @@ impl Serving {
         Self::start_with(dir, &[])
     }
 
+    /// [`Serving::start`] with more options.
     pub fn start_with(dir: &Path, options: &[&str]) -> Self {
+        Self::launch(dir, options, &[])
+    }
+
+    /// [`Serving::start`] with more options and environment variables.
+    pub fn launch(dir: &Path, options: &[&str], variables: &[(&str, &str)]) -> Self {
         let mut child = spawn(
             Command::new(env!("CARGO_BIN_EXE_pipedb"))
                 .args(["serve", "data", "--port", "0"])
                 .args(options)
                 .current_dir(dir)
+                .envs(variables.iter().copied())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
         );

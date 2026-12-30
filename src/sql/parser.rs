@@ -12,8 +12,9 @@
 //! create     := "CREATE" "TABLE" table "(" ident type ("," ident type)* ")"
 //!               "ORDER" "BY" "(" ident ("," ident)* ")"    (no schema but public)
 //! stream     := "CREATE" "STREAM" ident "INTO" table "FROM" string "ENGINE"
-//!               ("KAFKA" | "RABBITMQ") "(" option ("," option)* ")"
+//!               (("KAFKA" | "RABBITMQ") options | "SQS" [options])
 //!             | "CREATE" "STREAM" ["IF" "NOT" "EXISTS"] ident "INTO" table "FROM" table
+//! options    := "(" option ("," option)* ")"
 //! option     := ident "=" string
 //! type       := "INT" | "INTEGER" | "BIGINT" | "FLOAT" | "REAL" | "DOUBLE" "PRECISION"
 //!             | "TEXT" | "VARCHAR" ["(" integer ")"] | "BOOLEAN"
@@ -155,7 +156,9 @@ pub(crate) const TABLE_OPTION_WORDS: &[&str] = &[
     "with",
 ];
 /// The Stream Engines, in lower case.
-const STREAM_ENGINES: &[&str] = &["kafka", "rabbitmq"];
+const STREAM_ENGINES: &[&str] = &["kafka", "rabbitmq", "sqs"];
+/// Those that need no options.
+const ENGINES_WITHOUT_OPTIONS: &[&str] = &["sqs"];
 const COMPARISON_OPS: &[&str] = &["=", "<>", "!=", "<", "<=", ">", ">="];
 const ISOLATION_LEVELS: &[&[&str]] = &[
     &["serializable"],
@@ -723,13 +726,16 @@ impl Parser {
             return Err(self.unsupported(format!("ENGINE {engine} is not supported")));
         }
         self.advance();
-        self.expect_op("(")?;
-        let mut options = vec![self.parse_stream_option()?];
-        while self.at_op(",") {
-            self.advance();
+        let mut options = Vec::new();
+        if self.at_op("(") || !ENGINES_WITHOUT_OPTIONS.contains(&engine.as_str()) {
+            self.expect_op("(")?;
             options.push(self.parse_stream_option()?);
+            while self.at_op(",") {
+                self.advance();
+                options.push(self.parse_stream_option()?);
+            }
+            self.expect_op(")")?;
         }
-        self.expect_op(")")?;
         Ok(Statement::CreateStream {
             name,
             table,

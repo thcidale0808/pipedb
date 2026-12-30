@@ -4,7 +4,8 @@ name = "pipedb"
 publish = false
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89"
+# The oldest that the AWS SDK builds with, in the versions without RUSTSEC-2026-0661.
+rust-version = "1.91.1"
 description = "A small column-oriented database that speaks the Postgres protocol"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/thcidale0808/pipedb"
@@ -14,6 +15,10 @@ keywords = ["database", "columnar", "sql", "postgres"]
 categories = ["database-implementations", "command-line-utilities"]
 
 [dependencies]
+# Finds credentials wherever AWS's own tools do, so that none are given in SQL.
+aws-config = { version = "1.8.18", default-features = false, features = ["default-https-client", "rt-tokio", "sso", "credentials-process"] }
+aws-credential-types = { version = "1.2", default-features = false }
+aws-sdk-sqs = { version = "1.102", default-features = false, features = ["default-https-client", "rt-tokio"] }
 ctrlc = "3"
 fancy-regex = "0.16"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
@@ -24,6 +29,7 @@ rdkafka = { version = "0.40", default-features = false, features = ["libz", "zst
 rustix = { version = "1", features = ["fs"] }
 # arbitrary_precision keeps a number's text, so that 1, 1.0 and huge ints keep the form they were written in.
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
 unicode-general-category = "1"
 
 # librdkafka's `configure` builds for the host, so it cannot cross-compile between the two Apple

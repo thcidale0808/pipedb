@@ -2,7 +2,7 @@
 
 A Stream is a saved definition, in `_system/streams.jsonl`, that the Server runs on its own thread. It inserts a batch of records as one Part and only then commits their offsets to Kafka. A record is therefore inserted at least once: a crash between the two inserts the batch again. A record that does not fit the Table stops the Stream in front of it.
 
-The definition keeps what every engine has (name, Table, source) apart from the engine's own options, so that another source can be added without changing the Kafka ones. [RabbitMQ](0005-rabbitmq-streams-with-our-own-client.md) is the second.
+The definition keeps what every engine has (name, Table, source) apart from the engine's own options, so that another source can be added without changing the Kafka ones. [RabbitMQ](0005-rabbitmq-streams-with-our-own-client.md) is the second, and [SQS](0008-sqs-messages-are-deleted-after-parts.md) the third.
 
 ## Alternatives considered
 

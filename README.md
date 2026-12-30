@@ -5,7 +5,7 @@ clients such as `psql` and DBeaver, or as a Rust [library](#library).
 
 ## Setup
 
-pipedb runs on Linux and macOS, and needs Rust 1.89 or later. To build its Kafka
+pipedb runs on Linux and macOS, and needs Rust 1.91.1 or later. To build its Kafka
 client it also needs a C compiler, `make` and, on macOS, CMake. The crate is not
 published, so install the `pipedb` binary from a clone:
 
@@ -427,6 +427,7 @@ CREATE TABLE t (a INT[]) ORDER BY (a);
 CREATE TABLE t (a INT) PARTITION BY (a) ORDER BY (a);
 CREATE STREAM IF NOT EXISTS s INTO events FROM 'events' ENGINE KAFKA (brokers = '127.0.0.1:9092');
 CREATE STREAM IF NOT EXISTS s INTO events FROM 'events' ENGINE RABBITMQ (brokers = '127.0.0.1:5552');
+CREATE STREAM IF NOT EXISTS s INTO events FROM 'https://sqs.eu-west-1.amazonaws.com/123456789012/events' ENGINE SQS;
 CREATE STREAM s INTO other.events FROM 'events' ENGINE KAFKA (brokers = '127.0.0.1:9092');
 CREATE STREAM s INTO events FROM 'events' ENGINE PULSAR (brokers = '127.0.0.1:6650');
 
@@ -469,8 +470,8 @@ data grid works.
 
 ## Streams
 
-The [Server](#server) can read a Kafka topic or a RabbitMQ stream into a Table,
-and [copy new rows from one Table to another](#from-another-table).
+The [Server](#server) can read a Kafka topic, a RabbitMQ stream or an AWS SQS
+queue into a Table, and [copy new rows from one Table to another](#from-another-table).
 Create the Table, then the Stream that fills it:
 
 ```sql
@@ -479,9 +480,10 @@ CREATE STREAM clicks_in INTO clicks FROM 'clicks' ENGINE KAFKA (brokers = '127.0
 ```
 
 `INTO` names the Table, `FROM` the source, and `ENGINE` says what kind of
-source it is: [`KAFKA`](#kafka) or [`RABBITMQ`](#rabbitmq), each with its own
-options. Everything before [From another Table](#from-another-table) is about
-these two.
+source it is: [`KAFKA`](#kafka), [`RABBITMQ`](#rabbitmq) or [`SQS`](#sqs), each with
+its own options. Everything before [From another Table](#from-another-table) is
+about these three. An SQS queue has no offsets and is not read in the same way,
+so [its own section](#sqs) says where it differs.
 
 The Stream is saved in the data directory, and the Server starts it at once.
 Every later `pipedb serve` of that directory resumes it from the offsets that
@@ -534,6 +536,114 @@ anywhere.
 Do not give two data directories the same `consumer_name` for one stream. Each
 would read every record, and overwrite the offset of the other.
 
+### SQS
+
+The source is the URL of an existing [SQS](https://docs.aws.amazon.com/sqs/)
+queue, Standard or FIFO. pipedb never creates a queue or changes its settings:
+
+```sql
+CREATE STREAM clicks_sqs INTO clicks FROM 'https://sqs.eu-west-1.amazonaws.com/123456789012/clicks' ENGINE SQS;
+```
+
+| Option | Meaning |
+| --- | --- |
+| `region` | The AWS region of the queue. Only needed if the URL does not name it, as `ENGINE SQS (region = 'eu-west-1')` |
+
+A message's body is the [record](#records); its attributes are ignored. SNS
+wraps what it forwards to a queue in an object of its own, unless the
+subscription has raw message delivery enabled.
+
+A queue belongs to one Stream. A second Stream, Server or other consumer would
+take a part of the messages, and break the order of a FIFO queue.
+
+#### Credentials and permissions
+
+There is no option for credentials, so that none end up in the SQL, the data
+directory or the log. The Server finds them as AWS's own tools do: in
+`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, in the
+profile that `AWS_PROFILE` names, or from the role of its EC2 instance, ECS task
+or EKS pod. They need two permissions on the queue:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Action": ["sqs:ReceiveMessage", "sqs:DeleteMessage"],
+    "Resource": "arn:aws:sqs:eu-west-1:123456789012:clicks"
+  }]
+}
+```
+
+A queue encrypted with a KMS key of your own also needs `kms:Decrypt` on that key.
+
+Every client that can run `CREATE STREAM` can read, and empty, each queue that
+these credentials reach, so allow only the queues that pipedb is to read.
+
+Requests go to AWS's endpoint for the region, whatever host the URL names. To
+use a VPC endpoint or a local server such as ElasticMQ, set
+`AWS_ENDPOINT_URL_SQS` for the Server.
+
+#### Delivery
+
+The Stream deletes a message only after the Part with its row is committed.
+Delivery is at least once:
+
+- A crash, or a delete that fails, leaves inserted messages in the queue. They
+  come again once their visibility timeout has passed. The running Server knows
+  the last 100,000 messages it inserted, and only deletes them. A restarted one
+  does not, and inserts them again, as [for the other engines](#replayed-records).
+- In a FIFO queue, the rows of each message group are committed in order. A
+  message is deleted only once those before it in its group are, so what is
+  inserted again after a crash is always the end of a group, in order.
+- Set the queue's visibility timeout to 30 seconds, its default, or more. If it
+  is shorter than an insert takes, the messages come again in vain, but are not
+  inserted twice. After a crash, up to that time passes before the messages
+  that the Server held come again, and a FIFO group waits for them.
+
+SQS hands out at most 10 messages of a FIFO group, and then none until they are
+deleted. The Stream inserts them without waiting for a full batch, but a queue
+with few groups is still slow, and makes many small Parts. Use many groups.
+
+Messages that the queue's retention period removes before pipedb has read them
+are lost. It is 4 days by default, and at most 14.
+
+#### Malformed messages in SQS
+
+A [malformed](#malformed-records) message does not stop an SQS Stream. It stays
+in the queue, and the others go on. The Server's log names it once:
+
+```text
+Stream 'clicks_sqs' left malformed message '5fea7756-0ea4-451a-a703-a558b933e274' in the SQS queue: Field 'id': Expected int, got str
+```
+
+In a FIFO queue, the messages after it in its group must not overtake it. They
+are not inserted either until it is gone; other groups go on.
+
+The message comes again after each visibility timeout until something removes it:
+
+- **A dead-letter queue** takes it after as many deliveries as its
+  `maxReceiveCount`. Give a Standard queue one. Correct the message there and
+  send it to the queue again. In a FIFO queue, the messages that waited behind
+  the malformed one were delivered as often, so valid ones move with it. Send
+  those again too, in their order, or do without a dead-letter queue and delete
+  the message by hand.
+- **By hand**, stop the Server, wait until the visibility timeout has passed,
+  and receive messages until the one with the ID from the log comes. Then delete
+  it with its receipt handle, and start the Server again:
+
+  ```bash
+  aws sqs receive-message --queue-url "$QUEUE_URL" --max-number-of-messages 10
+  aws sqs delete-message --queue-url "$QUEUE_URL" --receipt-handle "$RECEIPT_HANDLE"
+  ```
+
+  To keep it, send a corrected copy first. In a FIFO queue the copy goes to the
+  end of its group.
+- **The retention period** ends, and the message is lost.
+
+An older version of pipedb refuses to serve a data directory that has an SQS
+Stream.
+
 ### Records
 
 Each record's value is a JSON object with exactly the Table's columns:
@@ -583,9 +693,10 @@ stream without them keeps everything.
 ### Malformed records
 
 A record that is not such an object, including one without a value, stops its
-whole Stream. What came before it is inserted and committed; it and what
-follows are not, so it is never skipped. Queries and other Streams go on. The
-Server's log says where it is:
+whole Stream, except one [from SQS](#malformed-messages-in-sqs). What came
+before it is inserted and committed; it and what follows are not, so it is
+never skipped. Queries and other Streams go on. The Server's log says where it
+is:
 
 ```text
 Stream 'clicks_in' stopped, and reads no more until the Server restarts: [VALUE_INVALID] bad record in partition 0 at offset 42: Field 'id': Expected int, got str
@@ -645,7 +756,7 @@ its offsets, 51, to skip all of it.
 
 ### Failures
 
-While a broker is away, or the topic or stream does not exist, the Stream logs
+While a broker is away, or the topic, stream or queue does not exist, the Stream logs
 it and keeps trying. It does the same when an insert fails, such as on a full disk.
 
 ### From another Table
@@ -884,8 +995,9 @@ with `pipedb demo`.
 names, error codes, SQLSTATEs and library program. CI also runs the
 walkthrough's `psql` commands and compares what they print, with
 `tests/walkthrough_check.sh`, and the Stream tests against a Kafka and a
-RabbitMQ broker, with `tests/kafka_check.sh` and `tests/rabbitmq_check.sh`. See [CONTRIBUTING.md](CONTRIBUTING.md) for the other
-checks, and [docs/ci.md](docs/ci.md) for what runs on a pull request.
+RabbitMQ broker and an SQS-compatible server, with `tests/kafka_check.sh`,
+`tests/rabbitmq_check.sh` and `tests/sqs_check.sh`. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the other checks, and [docs/ci.md](docs/ci.md) for what runs on a pull request.
 
 ## Contributing
 

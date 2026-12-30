@@ -79,7 +79,7 @@ A staged record that does not fit its target Table. It is kept with the reason i
 _Avoid_: Dead letter, error row
 
 **Stream Engine**:
-The kind of broker a Stream reads, `KAFKA` or `RABBITMQ`, with its own options. A Stream from a Table, or from a Staging Table, has none.
+The kind of broker a Stream reads, `KAFKA`, `RABBITMQ` or `SQS`, with its own options. A Stream from a Table, or from a Staging Table, has none.
 _Avoid_: Driver, provider
 
 ### Queries
