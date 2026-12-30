@@ -434,6 +434,15 @@ impl Rules for PartRules {
                 }
             }
         }
+        // One record retires every Part of a batch, itself among them.
+        if let Some(Json::Array(retired)) = record.get("retires") {
+            for old in retired.iter().filter_map(Json::as_str) {
+                if let Some(old) = records.get_mut(old) {
+                    old.insert("active".into(), false.into());
+                    old.shift_remove("stats");
+                }
+            }
+        }
         let inactive = record.get("active") == Some(&Json::Bool(false));
         let folded = records.entry(id).or_default();
         folded.extend(record);
@@ -618,6 +627,28 @@ impl PartRegistry {
         })))?;
         self.commit.after()?;
         self.hooks.hit(Step::PartsReplaced(part_id))
+    }
+
+    /// Deactivate Parts that nothing takes the place of. It is one record, so neither a reader nor
+    /// a crash sees some of them. Their files stay.
+    pub(crate) fn retire_parts(&mut self, parts: &[String]) -> Result<()> {
+        let Some(first) = parts.first() else {
+            return Ok(());
+        };
+        self.hooks.hit(Step::RetiringParts(parts.len()))?;
+        self.commit.before()?;
+        let retired = self.table.append(record(json!({
+            "part_id": first,
+            "active": false,
+            "stats": null,
+            "retires": parts,
+        })));
+        if retired.is_err() {
+            self.reload();
+        }
+        retired?;
+        self.commit.after()?;
+        self.hooks.hit(Step::PartsRetired(parts.len()))
     }
 
     /// Where a Part comes in a Snapshot, which orders rows with equal Sort Keys: its own Part

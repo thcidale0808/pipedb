@@ -9,7 +9,7 @@ description = "A small column-oriented database that speaks the Postgres protoco
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/thcidale0808/pipedb"
 readme = "README.md"
-include = ["/src", "/tests", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
+include = ["/src", "/tests", "/examples", "/docs/ingestion.md", "/README.md", "/CHANGELOG.md", "/LICENSE-*"]
 keywords = ["database", "columnar", "sql", "postgres"]
 categories = ["database-implementations", "command-line-utilities"]
 
@@ -17,6 +17,7 @@ categories = ["database-implementations", "command-line-utilities"]
 ctrlc = "3"
 fancy-regex = "0.16"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+httparse = "1"
 indexmap = "2"
 libc = "0.2"
 object_store = { version = "0.14", default-features = false, features = ["aws"] }

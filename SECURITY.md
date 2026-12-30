@@ -14,8 +14,8 @@ maintainer will arrange one.
 
 ## What pipedb does not protect against
 
-The Server has no authentication and no TLS. It listens only on `127.0.0.1`,
-so any program or user on the same machine can connect, under any user name.
+For Postgres clients, the Server has no authentication and no TLS. It listens
+only on `127.0.0.1`, so any program or user on the same machine can connect, under any user name.
 Whoever connects can:
 
 - list every Table and its columns, and read every row;
@@ -26,3 +26,8 @@ Whoever connects can:
 
 Do not forward or proxy its port to a network or a user you do not trust. These
 are limits of the design, not vulnerabilities.
+
+The [HTTP API](docs/ingestion.md#security) for ingestion is off by default. Every
+request to it needs a token, and can only add a record to a configured target. It
+has no TLS, so on a network the token and the records can be read on the way
+unless a proxy adds it. Whoever has the token can fill the disk.

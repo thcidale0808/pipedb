@@ -70,8 +70,10 @@ cat >"$data/s3.json" <<EOF
   "credentials": [{"accessKey": "$AWS_ACCESS_KEY_ID", "secretKey": "$AWS_SECRET_ACCESS_KEY"}]}]}
 EOF
 mkdir "$data/store"
+# By default it takes no writes on a disk that is more than 99% full. The tests need little.
 "$WEED" server -dir="$data/store" -ip=127.0.0.1 -ip.bind=127.0.0.1 -master.telemetry=false \
     -master.port=$((port + 1)) -volume.port=$((port + 2)) -volume.max=20 \
+    -volume.minFreeSpace=200MiB \
     -filer -filer.port=$((port + 3)) -s3 -s3.port="$port" -s3.config="$data/s3.json" \
     >"$data/log" 2>&1 &
 server=$!

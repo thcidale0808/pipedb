@@ -15,5 +15,6 @@ pub mod part;
 pub mod python;
 pub mod remote;
 pub mod scan;
+pub mod staging;
 pub mod stream;
 pub mod system;

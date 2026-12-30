@@ -21,6 +21,9 @@ The first public version.
 - `CREATE STREAM ... ENGINE RABBITMQ` does the same for a RabbitMQ stream.
 - `CREATE STREAM [IF NOT EXISTS] ... INTO table FROM table` copies the rows
   inserted into one Table from then on into another, exactly once.
+- `pipedb serve --ingest FILE` accepts JSON records over HTTP with a token. It
+  acknowledges each one once it is staged on disk, then inserts it into its
+  target Table exactly once, or records why it does not fit.
 - The Server merges small Parts into bigger sorted ones in the background.
 - Storage on Amazon S3: `pipedb serve --storage hybrid` keeps the Parts there,
   and `--storage s3` keeps everything there. The library has

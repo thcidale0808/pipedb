@@ -56,6 +56,9 @@ struct Place {
 
 impl Place {
     fn new(mode: Mode) -> Self {
+        // Threads that start together can read the same time.
+        static COUNT: AtomicI64 = AtomicI64::new(0);
+        let count = COUNT.fetch_add(1, Ordering::SeqCst);
         Self {
             mode,
             host: tempfile::tempdir().unwrap(),
@@ -65,7 +68,7 @@ impl Place {
                 ..S3Options::new(
                     variable("PIPEDB_S3_BUCKET"),
                     REGION,
-                    format!("tests/{}", unique("db")),
+                    format!("tests/{}_{count}", unique("db")),
                 )
             },
         }
@@ -982,6 +985,114 @@ fn a_stream_goes_on_exactly_where_a_crash_left_it() {
         });
         let expected = owned(&[(2, "b"), (2, "b"), (3, "c"), (4, "d")]);
         assert_eq!(rows(&db, "copied"), expected, "{mode:?} {step}");
+    });
+}
+
+/// What was sent over HTTP is staged, checked and retired in several commits.
+#[test]
+#[ignore = "needs an S3 store: tests/s3_check.sh"]
+fn a_crash_settles_each_staged_record_once() {
+    let mut cases = Vec::new();
+    for mode in MODES {
+        for step in [
+            "stream.copy",
+            "log.commit",
+            "s3.publish",
+            "s3.published",
+            "recovery.clear",
+            "parts.retire",
+            "parts.retired",
+        ] {
+            if mode != Mode::Local || !step.starts_with("s3.") {
+                cases.push((mode, step));
+            }
+        }
+    }
+    at_once(&cases, |(mode, step)| {
+        let place = Place::new(mode);
+        let db = place.open();
+        create(&db, "t");
+        let staging = db.ensure_ingestion("in", "t").unwrap();
+        for id in ["1", "\"no\"", "1", "2"] {
+            let record = format!(r#"{{"id": {id}, "value": "v"}}"#);
+            db.stage(&staging, record).unwrap();
+        }
+        drop(db);
+        crash(&place, "stream", step);
+
+        let place = place.on_a_fresh_host();
+        let db = Arc::new(place.open());
+        let count = |db: &Database, table: &str| run(db, &format!("SELECT * FROM {table}")).len();
+        let streams = StreamRunner::start(db.clone(), Log::new(false, |_| ())).unwrap();
+        until("the staged records", || {
+            (count(&db, staging.staged()) == 0).then_some(())
+        });
+        streams.shutdown();
+        db.close();
+        let place = place.on_a_fresh_host();
+        let db = place.open();
+        let expected = owned(&[(1, "v"), (1, "v"), (2, "v")]);
+        assert_eq!(rows(&db, "t"), expected, "{mode:?} {step}");
+        assert_eq!(count(&db, staging.rejected()), 1, "{mode:?} {step}");
+        assert_eq!(count(&db, staging.staged()), 0, "{mode:?} {step}");
+    });
+}
+
+#[test]
+#[ignore = "needs an S3 store: tests/s3_check.sh"]
+fn records_sent_over_http_are_delivered() {
+    at_once(&MODES, |mode| {
+        let place = Place::new(mode);
+        let db = place.open();
+        create(&db, "t");
+        drop(db);
+        let token = "a-token-for-this-test";
+        fs::write(place.host.path().join("token"), token).unwrap();
+        let config = r#"{"listen": "127.0.0.1:0", "token_file": "token", "targets": {"in": "t"}}"#;
+        fs::write(place.host.path().join("ingest.json"), config).unwrap();
+        let (args, name) = place.serve_args();
+        let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+        args.extend(["--ingest", "ingest.json"]);
+        let server = Serving::start_on(place.host.path(), &args, &name);
+        let body = r#"{"id": 1, "value": "v"}"#;
+        let mut api = TcpStream::connect(server.api.as_ref().unwrap()).unwrap();
+        let length = body.len();
+        write!(
+            api,
+            "POST /v1/ingest/in HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\n\
+             Content-Length: {length}\r\n\r\n{body}"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        api.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 202 "), "{mode:?} {answer}");
+        let mut client = server.client();
+        until("the row", || {
+            let rows = client.query("SELECT id, value FROM t").unwrap();
+            (rows == [["1", "v"]]).then_some(())
+        });
+    });
+}
+
+/// It must not leave the next one waiting for its lease.
+#[test]
+#[ignore = "needs an S3 store: tests/s3_check.sh"]
+fn a_server_that_cannot_start_lets_go_of_the_database() {
+    at_once(&[Mode::Hybrid, Mode::S3], |mode| {
+        let place = Place::new(mode);
+        drop(place.open());
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port().to_string();
+        let output = Command::new(env!("CARGO_BIN_EXE_pipedb"))
+            .args(["serve", "--port", &port])
+            .args(place.serve_args().0)
+            .current_dir(place.host.path())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{mode:?} {output:?}");
+        let started = Instant::now();
+        place.open();
+        assert!(started.elapsed() < S3Options::DEFAULT_LEASE / 2, "{mode:?}");
     });
 }
 

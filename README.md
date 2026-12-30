@@ -719,6 +719,28 @@ also from those that a merge has replaced, so do not delete any of them.
 An older version of pipedb refuses to serve a data directory that has a Stream
 from a Table.
 
+## Ingest over HTTP
+
+An application without a SQL driver can send records to the Server over HTTP.
+The API is off unless `pipedb serve --ingest FILE` configures it:
+
+```bash
+curl -H "Authorization: Bearer $(cat ingest.token)" \
+    --data-binary '{"id": 1, "user": "ada", "score": 2.5}' \
+    http://127.0.0.1:8480/v1/ingest/clicks
+```
+
+```text
+{"status":"staged","id":4}
+```
+
+The answer means that the record is on disk, or on S3 if the
+[Parts are there](#storage-on-s3), in a Staging Table. A
+[Stream between Tables](#from-another-table) then checks it against the target
+Table and inserts it there exactly once, or records why it does not fit.
+[docs/ingestion.md](docs/ingestion.md) has a diagram, a walkthrough, every
+answer, and what to do after a failure.
+
 ## Merging Parts
 
 Every `INSERT` writes a Part, so small inserts leave many, and a Query has to
@@ -736,6 +758,7 @@ the new one, never both.
 - A merge that fails is logged, and tried again after 1 second, then after twice
   as long each time, up to a minute. Other Tables are still merged.
 - Stopping the Server with Ctrl-C waits for the running merge to finish.
+- The Staging Tables of the [HTTP API](#ingest-over-http) are not merged.
 
 A Part is read whole, so merging does not help every Query. It helps where the
 Parts' Sort Key ranges overlap, because a Query had to open all of them. Where
@@ -966,13 +989,15 @@ row failed. The CSV header is excluded from row numbering.
 
 ## Server
 
-`pipedb serve [--port PORT] [--log-queries] DATA_DIR` runs the Server. The
-port is 5432 by default, and 0 picks a free one. `--log-queries` logs the SQL
-that clients send to stderr. More options put the data [on S3](#storage-on-s3).
+`pipedb serve [--port PORT] [--log-queries] [--ingest FILE] DATA_DIR` runs the
+Server. The port is 5432 by default, and 0 picks a free one. `--log-queries`
+logs the SQL that clients send to stderr. `--ingest` also
+[accepts records over HTTP](#ingest-over-http). More options put the data
+[on S3](#storage-on-s3).
 
 The Server holds the data directory lock until Ctrl-C stops it, after
-statements in progress finish (for up to 10 seconds). It has no
-authentication or TLS, accepts any user and database name, and listens
+statements in progress finish (for up to 10 seconds). For Postgres clients it
+has no authentication or TLS, accepts any user and database name, and listens
 only on `127.0.0.1`. It serves up to 100 connections at once, and only
 the UTF8 client encoding.
 
