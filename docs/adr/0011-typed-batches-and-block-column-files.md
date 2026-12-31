@@ -155,7 +155,7 @@ The first values in the Sort Key columns are the **sparse index**: entry `b` of 
 The planner turns the `AND`ed comparisons of a condition into a range of keys: equality on leading Sort Key columns, then a range on the next one. A Scan then:
 
 1. **Searches the sparse index** for the Blocks whose keys meet that range. A Block is kept if its first key is at or before the upper end, and the next Block's first key is at or after the lower end. At or after, because equal keys can cross into the next Block. Keys are compared up to the last column in the range, or up to a cut value, which counts as equal if its bytes match.
-2. **Drops Blocks by minimum and maximum**, for every column compared with a constant.
+2. **Drops Blocks by minimum and maximum**, for every column that one of the `AND`ed comparisons compares with a constant. A comparison under `OR` or `NOT` drops nothing.
 3. **Reads the Blocks that are left**, for every column that the Query needs.
 
 `Filter` still checks every row, so a Block that was kept needlessly costs time and never changes a result.
@@ -216,7 +216,7 @@ The message cannot be better, because that code is already released. Nothing is 
 
 On S3, the Root Object also gets `"format": 2`. An older version already checks that number and answers `[VALUE_INVALID] <url> has format 2, which this version of pipedb does not read`. With storage `s3`, the recovery state is inside the Root Object, so both change in one write. With storage `hybrid`, `recovery.json` changes first and the Root Object at the write that comes before the commit; between the two, `recovery.json` already stops an older version.
 
-**When the format changes.** The new pipedb opens a Database of either format. Opening and reading do not change the format. The first Operation of any kind does, in the write of `recovery.json` that it makes anyway. From then on the format is never lowered. So a version 2 file can never be in a Database that an older pipedb still opens, even after a crash. A later pipedb raises the number in the same way, and a version that knows `format` refuses a higher one with the `VALUE_INVALID` message above.
+**When the format changes.** The new pipedb opens a Database of either format. Opening and reading do not change the format. The first Operation of any kind does, in the write of `recovery.json` that it makes anyway. From then on the format is never lowered. So the Part Registry of a Database that an older pipedb still opens never names a version 2 file, even after a crash. With storage `s3`, column files are uploaded before the Root Object is written, so a crash between the two can leave version 2 objects that nothing names, and the format unchanged. A later pipedb raises the number in the same way, and a version that knows `format` refuses a higher one with the `VALUE_INVALID` message above.
 
 This was tried with three older versions. The Database had four Parts of 50,000 rows in all, and a merge had replaced them with a fifth:
 
@@ -238,7 +238,7 @@ The Part Registry gets no new field, and the format number commits nothing.
 
 | Crash during a merge | At the next start |
 | --- | --- |
-| before `recovery.json` is replaced | nothing has happened; the format is unchanged |
+| before the new `recovery.json` is durable, which with storage `s3` is when the Root Object is written | nothing has happened, apart from objects that nothing names; the format is unchanged |
 | after that, before the `replaces` record | the merge has failed and its inputs are Active; the format is 2 |
 | after the `replaces` record | the merge has committed, and its Part is Active |
 
