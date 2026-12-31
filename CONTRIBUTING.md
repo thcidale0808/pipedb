@@ -74,6 +74,15 @@ hand. The tests refuse the variable when `CI` is set.
 `tests/python_data/` holds data directories written by the Python version
 of pipedb. pipedb has to keep opening them, so nothing rewrites that file.
 
+## Benchmark
+
+This compares pipedb with SQLite and DuckDB on synthetic data. It is a package
+of its own, which CI does not run. See [bench/README.md](bench/README.md):
+
+```bash
+cargo run --release --locked --manifest-path bench/Cargo.toml
+```
+
 ## Pull requests
 
 - Keep one change to a pull request, with tests for what it changes.
