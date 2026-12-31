@@ -159,6 +159,9 @@ data directory, so what is staged is also delivered by a Server that runs withou
 A name keeps its Table: to fill another Table, use a new name. Two names may fill
 the same Table.
 
+With [storage on S3](../README.md#storage-on-s3), the staged and rejected records
+are on S3 like the rows of any Table, and `202` means that they are durable there.
+
 ## Requests and answers
 
 ```text

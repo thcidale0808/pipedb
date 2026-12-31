@@ -4,17 +4,16 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::Ipv6Addr;
-use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value as Json, json};
 
 use crate::core::jsonl::{JsonlFile, Record};
 use crate::core::python::{PyJson, PyRepr};
-use crate::core::system::Directory;
+use crate::core::system::{Commit, Directory};
 use crate::error::{Error, Result};
 
-const STREAMS_FILENAME: &str = "streams.jsonl";
+pub(crate) const STREAMS_FILENAME: &str = "streams.jsonl";
 
 /// The longest topic name Kafka accepts.
 const MAX_TOPIC_LENGTH: usize = 249;
@@ -535,39 +534,69 @@ impl StreamDef {
     }
 }
 
-/// The saved definitions of a data directory whose lock is held. A directory without any has no
-/// file.
-pub(crate) struct StreamStore<'a>(pub &'a Path);
+/// The key of a record that takes back the definition of the Stream it names.
+const WITHDRAWN: &str = "withdrawn";
 
-impl StreamStore<'_> {
-    fn file(&self) -> JsonlFile {
-        JsonlFile::new(self.0.join("_system").join(STREAMS_FILENAME))
-    }
+/// The saved definitions of a Database that this process owns. A data directory without any has
+/// no file.
+#[derive(Debug)]
+pub(crate) struct StreamStore {
+    pub file: JsonlFile,
+    pub commit: Commit,
+}
 
+impl StreamStore {
     /// The Streams in the order they were created.
     pub fn list(&self) -> Result<Vec<StreamDef>> {
-        let file = self.file();
-        file.records()?
-            .map(|record| {
-                StreamDef::from_record(&record?).ok_or_else(|| {
-                    let path = file.path().display();
-                    Error::corruption(format!("{path}: invalid Stream definition"))
-                })
-            })
-            .collect()
+        let mut streams: Vec<StreamDef> = Vec::new();
+        for record in self.file.records()? {
+            let record = record?;
+            if let Some(name) = record.get(WITHDRAWN).and_then(Json::as_str) {
+                streams.retain(|stream| stream.name != name);
+                continue;
+            }
+            streams.push(StreamDef::from_record(&record).ok_or_else(|| {
+                let path = self.file.path().display();
+                Error::corruption(format!("{path}: invalid Stream definition"))
+            })?);
+        }
+        Ok(streams)
     }
 
-    /// Save a definition durably.
+    /// Save a definition durably, whose name no saved one has. If that fails, there is no such
+    /// Stream, and it can be tried again.
     pub fn add(&self, stream: &StreamDef) -> Result<()> {
-        self.file().append(&stream.to_record())?;
-        // The first Stream creates the file.
-        Directory(&self.0.join("_system")).sync()
+        self.commit.before()?;
+        self.file.append(&stream.to_record())?;
+        self.settle().inspect_err(|_| {
+            // The definition is in the file, and what is published later would still have it. Only
+            // a crash before that can bring it back, as with an insert whose commit failed.
+            let withdrawn =
+                Record::from_iter([(WITHDRAWN.to_owned(), stream.name.as_str().into())]);
+            let _ = self.file.append(&withdrawn);
+        })
+    }
+
+    /// Make what was appended durable.
+    fn settle(&self) -> Result<()> {
+        if let Some(system_dir) = self.file.directory() {
+            // The first Stream creates the file.
+            Directory(system_dir).sync()?;
+        }
+        self.commit.after()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn store(data_dir: &std::path::Path) -> StreamStore {
+        StreamStore {
+            file: JsonlFile::new(data_dir.join("_system").join(STREAMS_FILENAME)),
+            commit: Commit::Local,
+        }
+    }
 
     fn options(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -588,7 +617,7 @@ mod tests {
     fn a_definition_is_read_back_as_it_was_saved() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("_system")).unwrap();
-        let store = StreamStore(dir.path());
+        let store = store(dir.path());
         assert!(store.list().unwrap().is_empty());
         let first = define("a.b-c_1", &[("brokers", "x:1,y:2"), ("group_id", "g")]).unwrap();
         let second = StreamDef {
@@ -728,7 +757,7 @@ mod tests {
         let path = dir.path().join("_system/streams.jsonl");
         std::fs::write(path, format!("{line}\n")).unwrap();
         let expected = define("a", &[("brokers", "x:1"), ("group_id", "g")]).unwrap();
-        assert_eq!(StreamStore(dir.path()).list().unwrap(), [expected]);
+        assert_eq!(store(dir.path()).list().unwrap(), [expected]);
     }
 
     #[test]
@@ -837,7 +866,7 @@ mod tests {
                 format!("{line}\n"),
             )
             .unwrap();
-            let error = StreamStore(dir.path()).list().unwrap_err();
+            let error = store(dir.path()).list().unwrap_err();
             assert_eq!(error.code, crate::error::Code::DataCorrupt);
         }
     }

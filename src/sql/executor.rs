@@ -1,13 +1,13 @@
 //! Run a Query Plan with the Volcano model: each Operator pulls rows from its child.
 
 use std::cmp::Ordering;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use crate::core::database::{PartEntry, TableDef};
 use crate::core::hooks::Hooks;
+use crate::core::remote::files::PartFiles;
 use crate::core::scan::{OnRead, SnapshotScan};
 use crate::error::{Code, Error, Result};
 use crate::sql::ast::{CompareOp, Datum, Expr, Literal, OrderItem};
@@ -29,10 +29,10 @@ pub(crate) trait PartReader {
     ) -> Result<Rows>;
 }
 
-/// The Parts in a data directory, read with the hooks of its Database.
-pub(crate) struct DiskParts(pub PathBuf, pub Hooks);
+/// The Parts of a Database, read with its hooks.
+pub(crate) struct StoredParts(pub PartFiles, pub Hooks);
 
-impl PartReader for DiskParts {
+impl PartReader for StoredParts {
     fn read(
         &self,
         table: &TableDef,

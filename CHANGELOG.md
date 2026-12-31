@@ -27,6 +27,9 @@ The first public version.
   acknowledges each one once it is staged on disk, then inserts it into its
   target Table exactly once, or records why it does not fit.
 - The Server merges small Parts into bigger sorted ones in the background.
+- Storage on Amazon S3: `pipedb serve --storage hybrid` keeps the Parts there,
+  and `--storage s3` keeps everything there. The library has
+  `Database::open_storage`. A data directory stays the default.
 - The `pipedb` binary (`serve` and `demo`) and a Rust library.
 - MIT and Apache-2.0 licenses.
 

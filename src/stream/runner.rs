@@ -301,7 +301,14 @@ impl Worker {
         }
         db.hooks().hit(Step::CommittingOffsets(&self.stream.name))?;
         // The rows are in. A later commit covers these offsets, or a restart inserts them again.
-        if let Err(error) = source.commit(&batch.offsets) {
+        // A process that has lost the Database must not move offsets that another one goes by.
+        let committed = db
+            .confirm_ownership()
+            .and_then(|()| source.commit(&batch.offsets));
+        if let Err(error) = committed {
+            if error.code == Code::Locked {
+                return Err(error);
+            }
             self.warn(&format!("could not commit its offsets: {error}"));
         }
         db.hooks().hit(Step::OffsetsCommitted(&self.stream.name))?;
@@ -379,5 +386,123 @@ impl Worker {
         }
         db.hooks().hit(Step::BatchCopied(&self.stream.name))?;
         Ok(batch.more)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::hooks::Hooks;
+    use crate::core::remote::tests::Shared as Bucket;
+    use crate::pg::catalog::Session;
+    use crate::types::Value;
+
+    /// Remembers the offsets that were committed to it.
+    #[derive(Default)]
+    struct Committed(Vec<Offsets>);
+
+    impl Source for Committed {
+        fn poll(&mut self, _wait: Duration) -> Result<Polled> {
+            Ok(Polled::Nothing)
+        }
+
+        fn commit(&mut self, offsets: &Offsets) -> Result<()> {
+            self.0.push(offsets.clone());
+            Ok(())
+        }
+
+        fn place(&self, _record: &Record) -> String {
+            String::new()
+        }
+    }
+
+    fn worker(db: Database) -> Worker {
+        let sql = "CREATE TABLE t (id BIGINT) ORDER BY (id)";
+        db.execute(sql, &[], &Session::default()).unwrap();
+        Worker {
+            shared: Arc::new(super::Shared {
+                db: Arc::new(db),
+                log: Arc::new(Log::new(false, |_| ())),
+                stop: AtomicBool::new(false),
+                threads: Mutex::default(),
+            }),
+            stream: StreamDef::from_table("s", "t", "unused"),
+        }
+    }
+
+    fn batch(id: i64) -> Batch {
+        Batch {
+            rows: vec![vec![Value::Int(id)]],
+            offsets: Offsets::from([(0, id + 1)]),
+            ..Batch::default()
+        }
+    }
+
+    fn ids(db: &Database) -> Vec<Row> {
+        db.scan("t", None).unwrap().collect::<Result<_>>().unwrap()
+    }
+
+    #[test]
+    fn offsets_wait_for_an_insert_that_is_durable() {
+        let bucket = Bucket::new();
+        let failures = Arc::new(Mutex::new(0));
+        let left = failures.clone();
+        let hooks = Hooks::new(move |step| {
+            let mut left = left.lock().unwrap();
+            if matches!(step, Step::Publishing) && *left > 0 {
+                *left -= 1;
+                return Err(Error::internal("S3 is away"));
+            }
+            Ok(())
+        });
+        let worker = worker(bucket.open(hooks).unwrap());
+        let mut source = Committed::default();
+        *failures.lock().unwrap() = 1000;
+        worker.shared.stop.store(true, Ordering::SeqCst);
+        let columns = ["id".to_owned()];
+        // It gives up only because it is to stop.
+        worker.store(&mut source, &columns, &mut batch(1)).unwrap();
+        assert!(source.0.is_empty());
+        assert!(ids(&worker.shared.db).is_empty());
+
+        *failures.lock().unwrap() = 0;
+        worker.store(&mut source, &columns, &mut batch(1)).unwrap();
+        assert_eq!(source.0, [Offsets::from([(0, 2)])]);
+        assert_eq!(ids(&worker.shared.db).len(), 1);
+    }
+
+    /// A process that is suspended between its insert and the commit of its offsets, until another
+    /// one has the Database.
+    #[test]
+    fn a_process_that_lost_the_database_commits_no_offsets() {
+        let bucket = Bucket::new();
+        let other = bucket.clone();
+        let taken = Arc::new(Mutex::new(None));
+        let take = taken.clone();
+        let old: Arc<Mutex<Option<Arc<Database>>>> = Arc::default();
+        let suspended = old.clone();
+        let hooks = Hooks::new(move |step| {
+            if matches!(step, Step::CommittingOffsets(_))
+                && let Some(old) = suspended.lock().unwrap().take()
+            {
+                old.stop_renewing();
+                *take.lock().unwrap() = Some(other.open(Hooks::default()).unwrap());
+            }
+            Ok(())
+        });
+        let worker = worker(bucket.open(hooks).unwrap());
+        *old.lock().unwrap() = Some(worker.shared.db.clone());
+        let mut source = Committed::default();
+        let columns = ["id".to_owned()];
+        for id in [1, 2] {
+            let error = worker
+                .store(&mut source, &columns, &mut batch(id))
+                .unwrap_err();
+            assert_eq!(error.code, Code::Locked);
+        }
+        assert!(source.0.is_empty());
+        // The first insert was durable, and the second one never happened.
+        let taken = taken.lock().unwrap();
+        assert_eq!(ids(taken.as_ref().unwrap()), [[Value::Int(1)]]);
     }
 }

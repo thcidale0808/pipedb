@@ -1,16 +1,15 @@
 //! Validate and create a Table.
 
-use std::path::Path;
-
 use crate::core::hooks::{Hooks, Step};
-use crate::core::python::{PyPath, PyRepr};
-use crate::core::system::{Directory, SystemTables};
+use crate::core::python::PyRepr;
+use crate::core::remote::files::PartFiles;
+use crate::core::system::SystemTables;
 use crate::error::{Error, Result};
 use crate::types::{ColumnType, Identifier};
 
-/// Create Tables in a data directory whose lock is held.
+/// Create Tables in a Database that this process owns.
 pub struct TableCreation<'a> {
-    pub data_dir: &'a Path,
+    pub files: &'a PartFiles,
     pub system: &'a mut SystemTables,
     pub hooks: &'a Hooks,
 }
@@ -98,11 +97,9 @@ impl TableCreation<'_> {
         self.system
             .main
             .add_table(name, columns, sort_key, path, op_id)?;
-        let parts_dir = self.data_dir.join(path).join("parts");
-        PyPath(&parts_dir).mkdir_parents(true)?;
-        self.hooks.hit(Step::TableDirCreated(&parts_dir))?;
-        for directory in parts_dir.ancestors().take(3).chain([self.data_dir]) {
-            Directory(directory).sync()?;
+        if let Some(created) = self.files.create_table(path)? {
+            self.hooks.hit(Step::TableDirCreated(&created.parts_dir))?;
+            created.sync()?;
         }
         self.system.log.set_status(op_id, "committed")
     }

@@ -19,6 +19,8 @@ With Docker, `tests/kafka_check.sh` runs the Stream tests in `tests/kafka_stream
 
 With Docker, `tests/rabbitmq_check.sh` does the same for `tests/rabbitmq_streams.rs` and a RabbitMQ broker, and `tests/sqs_check.sh` for `tests/sqs_streams.rs` and a local SQS-compatible server, with test credentials. They share `tests/stream_harness/`.
 
+`tests/s3_check.sh` runs `tests/s3_storage.rs`, the tests of every Storage Mode, against a local SeaweedFS, which it downloads; `cargo test` skips them. It needs no Docker and never reaches AWS.
+
 With Docker, `tests/psql_check.sh` compares what `psql` 18 prints with `tests/fixtures/psql.txt`; it needs `cargo build --release`.
 
 `tests/fixtures/` records how pipedb behaves. After an intended change in behaviour, rewrite it with `PIPEDB_REWRITE_FIXTURES=1 cargo test` until no fixture changes, run the tests without the variable, and review the diff. A reply added or removed has to be edited by hand. The variable is refused when `CI` is set.

@@ -82,6 +82,28 @@ _Avoid_: Dead letter, error row
 The kind of broker a Stream reads, `KAFKA`, `RABBITMQ` or `SQS`, with its own options. A Stream from a Table, or from a Staging Table, has none.
 _Avoid_: Driver, provider
 
+### Storage
+
+**Storage Mode**:
+Where a Database keeps its data: `local`, all of it in a data directory; `hybrid`, the System Tables in a data directory and the Parts on S3; or `s3`, all of it on S3.
+_Avoid_: Backend, tier
+
+**Root Object**:
+The one object, `pipedb.json`, that every Database on S3 has under its prefix. It names the Owner and, with storage `s3`, holds the System Tables. Replacing it is the commit.
+_Avoid_: Manifest, lock file
+
+**Owner**:
+The one process that has a Database on S3 open. It can lose the Database to another process once it was silent for its Lease.
+_Avoid_: Leader, primary, writer
+
+**Lease**:
+How long an Owner may be silent before another process may take its Database over.
+_Avoid_: Timeout, TTL
+
+**Epoch**:
+How many times a Database on S3 has been opened. Each Owner has its own.
+_Avoid_: Term, generation
+
 ### Queries
 
 **Scan**:

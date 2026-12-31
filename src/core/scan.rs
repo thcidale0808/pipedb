@@ -4,8 +4,6 @@
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::collections::binary_heap::PeekMut;
-use std::fs;
-use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
 
@@ -13,8 +11,9 @@ use crate::core::database::{OpenGuard, PartEntry, PartStats, TableDef};
 use crate::core::encoding::ColumnFile;
 use crate::core::hooks::{Hooks, Step};
 use crate::core::jsonl::Record;
-use crate::core::python::{PyJson, PyPath};
-use crate::error::{Error, IoContext, Result};
+use crate::core::python::PyJson;
+use crate::core::remote::files::{PartDir, PartFiles};
+use crate::error::{Error, Result};
 use crate::types::{Input, Row, Value};
 
 /// Called after each Part is read, with the bytes of the column files read.
@@ -85,7 +84,7 @@ pub struct SnapshotScan {
 
 impl SnapshotScan {
     pub fn new(
-        data_dir: &Path,
+        files: &PartFiles,
         table: &TableDef,
         parts: Vec<PartEntry>,
         columns: Option<&[String]>,
@@ -119,7 +118,7 @@ impl SnapshotScan {
             .collect();
         let parts = parts
             .into_iter()
-            .map(|part| PartRows::new(data_dir, part, needed.clone()))
+            .map(|part| PartRows::new(files, part, needed.clone()))
             .collect::<Result<_>>()?;
         Ok(Self {
             parts,
@@ -148,7 +147,7 @@ impl SnapshotScan {
     fn pull(&mut self, part: usize) -> Result<Option<Row>> {
         let rows = &mut self.parts[part];
         if rows.values.is_none() {
-            let (values, size) = rows.load(self.on_read.is_some(), &self.hooks)?;
+            let (values, size) = rows.load(&self.hooks)?;
             rows.values = Some(values);
             if let Some(on_read) = &mut self.on_read {
                 on_read(size);
@@ -301,9 +300,9 @@ enum Resume {
     Done,
 }
 
-/// The sorted rows of one Part, read from disk when the first row is pulled.
+/// The sorted rows of one Part, read when the first row is pulled.
 struct PartRows {
-    path: PathBuf,
+    dir: PartDir,
     row_count: u64,
     columns: Vec<String>,
     smallest_key: Option<Row>,
@@ -312,10 +311,9 @@ struct PartRows {
 }
 
 impl PartRows {
-    fn new(data_dir: &Path, part: PartEntry, columns: Vec<String>) -> Result<Self> {
+    fn new(files: &PartFiles, part: PartEntry, columns: Vec<String>) -> Result<Self> {
         Ok(Self {
-            // pathlib drops the separators and `.` components that a plain join keeps.
-            path: PyPath(&data_dir.join(part.path)).absolute()?,
+            dir: files.part(&part.path).normalized()?,
             row_count: part.row_count,
             columns,
             smallest_key: part.stats.map(|stats| stats.min),
@@ -323,23 +321,16 @@ impl PartRows {
         })
     }
 
-    /// Read the columns, returning their values and the size of their files, which is 0 when
-    /// nobody asked for it.
-    fn load(&self, measure: bool, hooks: &Hooks) -> Result<(Vec<std::vec::IntoIter<Value>>, u64)> {
+    /// Read the columns, returning their values and the size of their files.
+    fn load(&self, hooks: &Hooks) -> Result<(Vec<std::vec::IntoIter<Value>>, u64)> {
         let mut values = Vec::with_capacity(self.columns.len());
         let mut total_size = 0;
         for name in &self.columns {
-            let path = self.path.join(format!("{name}.col"));
+            let path = self.dir.column(name);
             hooks.hit(Step::ReadColumn(&path))?;
-            if measure {
-                total_size += match fs::metadata(&path) {
-                    Ok(metadata) => metadata.len(),
-                    // Reading it reports what is wrong.
-                    Err(error) if ColumnFile::is_bad_path(&error) => 0,
-                    Err(error) => return Err(error).at(&path),
-                };
-            }
-            let (_, column) = ColumnFile(&path).read_in_part()?;
+            let data = self.dir.read(name)?;
+            total_size += data.len() as u64;
+            let (_, column) = ColumnFile::decode(&data)?;
             if column.len() as u64 != self.row_count {
                 return Err(Error::corruption(format!(
                     "Column row count does not match the Part in {}",

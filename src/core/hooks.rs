@@ -36,6 +36,10 @@ pub enum Step<'a> {
     PartsRetired(usize),
     /// About to mark an Operation committed.
     Committing(u64),
+    /// About to write the Root Object of a Database on S3, which commits what has changed.
+    Publishing,
+    /// The Root Object is written, and nobody has been told. An error here is a lost answer.
+    Published,
     /// About to drop an Operation's recovery entry.
     ClearingRecovery(u64),
     /// A Stream's rows are durable, and it is about to commit their offsets.
@@ -71,6 +75,8 @@ impl Step<'_> {
             Self::RetiringParts(_) => "parts.retire",
             Self::PartsRetired(_) => "parts.retired",
             Self::Committing(_) => "log.commit",
+            Self::Publishing => "s3.publish",
+            Self::Published => "s3.published",
             Self::ClearingRecovery(_) => "recovery.clear",
             Self::CommittingOffsets(_) => "stream.commit",
             Self::OffsetsCommitted(_) => "stream.committed",

@@ -25,11 +25,12 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 httparse = "1"
 indexmap = "2"
 libc = "0.2"
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
 rdkafka = { version = "0.40", default-features = false, features = ["libz", "zstd"] }
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "system"] }
 # arbitrary_precision keeps a number's text, so that 1, 1.0 and huge ints keep the form they were written in.
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
-tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time"] }
 unicode-general-category = "1"
 
 # librdkafka's `configure` builds for the host, so it cannot cross-compile between the two Apple

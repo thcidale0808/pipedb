@@ -38,6 +38,14 @@ tests/rabbitmq_check.sh
 tests/sqs_check.sh  # never reaches AWS
 ```
 
+This downloads SeaweedFS, a store that speaks the S3 protocol, and runs the
+tests of [storage on S3](README.md#storage-on-s3) against it. It needs neither
+Docker nor an AWS account:
+
+```bash
+tests/s3_check.sh
+```
+
 With Docker, you can also check what `psql` 18 prints against
 `tests/fixtures/psql.txt`:
 

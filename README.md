@@ -806,7 +806,8 @@ jq -sc 'group_by(.op_id) | map(add | select(.operation == "insert" and .status =
 It prints two Operation IDs, such as `{"copied":41,"newest":57}`: the last insert
 copied, and the newest insert into the source. Both count only what has
 committed. They are equal once everything is copied. `copied` is `null` until
-the Stream has copied something.
+the Stream has copied something. With `--storage s3` there is no such file: put
+`log.jsonl` together from S3 as [Clean up](#clean-up) does for `parts.jsonl`.
 
 #### Recovery
 
@@ -844,7 +845,8 @@ curl -H "Authorization: Bearer $(cat ingest.token)" \
 {"status":"staged","id":4}
 ```
 
-The answer means that the record is on disk, in a Staging Table. A
+The answer means that the record is on disk, or on S3 if the
+[Parts are there](#storage-on-s3), in a Staging Table. A
 [Stream between Tables](#from-another-table) then checks it against the target
 Table and inserts it there exactly once, or records why it does not fit.
 [docs/ingestion.md](docs/ingestion.md) has a diagram, a walkthrough, every
@@ -900,6 +902,166 @@ directory grows with each merge, by about the size of the Part it writes.
 An older version of pipedb must not open a data directory once a merge has run
 in it: it does not know the record, so its Queries show rows twice.
 
+## Storage on S3
+
+A Database is in a data directory unless you ask for something else:
+
+| `--storage` | Parts, with the rows of the Tables | System Tables: Catalog, Operation Log, Part Registry, Streams | Survives the loss of the host |
+| --- | --- | --- | --- |
+| `local`, the default | `DATA_DIR` | `DATA_DIR` | no |
+| `hybrid` | S3 | `DATA_DIR` | only with a copy of `DATA_DIR` |
+| `s3` | S3 | S3 | yes |
+
+SQL, Streams and merges work the same in each, and give the same rows in the same
+order. An `INSERT` returns once its Part and its commit are durable where they
+belong, so on S3 it takes several requests, one after the other. pipedb keeps no
+copy of the Parts: every Query reads the columns it needs from S3 again.
+
+These modes are tested against SeaweedFS, a store that speaks the S3 protocol.
+**They have not been verified against AWS yet.**
+
+### Set up
+
+1. Create a bucket, and choose a prefix in it that nothing else uses, such as
+   `prod/pipedb`. One prefix holds one Database.
+2. Give pipedb these permissions, here for the prefix `prod/pipedb` of the
+   bucket `my-bucket`:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [
+       {
+         "Effect": "Allow",
+         "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+         "Resource": "arn:aws:s3:::my-bucket/prod/pipedb/*"
+       },
+       {
+         "Effect": "Allow",
+         "Action": "s3:ListBucket",
+         "Resource": "arn:aws:s3:::my-bucket",
+         "Condition": {"StringLike": {"s3:prefix": "prod/pipedb/*"}}
+       }
+     ]
+   }
+   ```
+
+   With `s3:DeleteObject`, pipedb removes the output of merges that failed and
+   pieces of the System Tables that it has rewritten. Without it they stay.
+3. Provide credentials. pipedb reads `AWS_ACCESS_KEY_ID`,
+   `AWS_SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN`, or uses the role of the EC2
+   instance, ECS task or EKS service account it runs in. Unlike an SQS Stream,
+   storage does not read `~/.aws`, but the AWS CLI can pass a profile on:
+
+   ```bash
+   eval "$(aws configure export-credentials --profile my-profile --format env)"
+   ```
+
+4. Start the Server. All three S3 options are required, and with `--storage s3`
+   there is no `DATA_DIR`:
+
+   ```bash
+   pipedb serve --storage hybrid --s3-bucket my-bucket --s3-region eu-west-1 --s3-prefix prod/pipedb data
+   pipedb serve --storage s3 --s3-bucket my-bucket --s3-region eu-west-1 --s3-prefix prod/other
+   ```
+
+`--s3-endpoint URL` names another store that speaks the S3 protocol. It must
+support `PutObject` with `If-Match` and `If-None-Match`, and never let two such
+writes both succeed: pipedb depends on it to keep data safe.
+`AWS_SERVER_SIDE_ENCRYPTION`, `AWS_SSE_KMS_KEY_ID` and
+`AWS_SSE_BUCKET_KEY_ENABLED` choose the encryption of new objects; a KMS key also
+needs `kms:GenerateDataKey` and `kms:Decrypt`.
+
+In the library, `pipedb::core::remote` has the same choice:
+
+<!-- Not a program: tests/s3_storage.rs opens Databases like this. -->
+```text
+let options = S3Options::new("my-bucket", "eu-west-1", "prod/other");
+let db = Database::open_storage(&Storage::S3(options))?;
+```
+
+A Database keeps the mode, bucket, region and prefix it was created with.
+Opening it with others fails before anything is written, and so does a prefix
+that holds something else. pipedb cannot move a Database from one mode to
+another. To change it, insert the rows into a new one.
+
+### One process at a time
+
+One process has a Database open, and serves any number of clients. A second one,
+on any host, fails with `LOCKED`.
+
+On S3 the owner writes the object `pipedb.json` at least every 5 seconds. After
+Ctrl-C the next process can start at once. After a crash it first waits until
+nothing was written for 15 seconds, so `pipedb serve` seems to do nothing for
+that long. If you see `LOCKED` and the other process is gone, try again.
+
+A process that was silent for longer, because it was suspended or cut off from
+S3, can lose its Database to another one. From then on it can commit nothing,
+neither rows nor the progress of Streams: its statements fail with `LOCKED`, and
+`pipedb serve` stops with exit code 1. What it had confirmed to its clients
+before is in the Database.
+
+If S3 does not answer, statements fail and can be tried again. An `INSERT` that
+failed for that reason shows no rows while the Server runs, and a `CREATE STREAM`
+leaves no Stream. If the Server also crashes before it reaches S3 again, the rows
+or the Stream may be there after all, as when any database loses the connection
+during a commit.
+
+### Recovery
+
+Nothing has to be repaired by hand after a crash. The next start keeps what was
+committed and drops the rest, as with a data directory.
+
+- **`s3`, on another host:** run the same command there. The bucket and the
+  prefix are all it needs for the Tables, their rows and the position of each
+  Stream from a Table. Kafka, RabbitMQ and SQS keep track of theirs themselves.
+- **`hybrid`, on another host:** stop the Server and copy `DATA_DIR` there first.
+  Without it the Parts on S3 cannot be used, so back it up after each stop. Once
+  the Database has been opened again, pipedb refuses the copies made before, which
+  would lack rows and could spoil the others.
+
+  **Never open a copy that was made while the Server ran**, such as a snapshot of
+  the disk. pipedb cannot tell that it is out of date if the Database has not been
+  opened again since. It would open without the rows inserted after the copy was
+  made, and from then on refuse the directory that has them.
+- **A deleted or damaged object** makes the Queries that need it fail with
+  `DATA_CORRUPT`. Turn on versioning for the bucket to be able to restore one.
+  Never restore an old version of `pipedb.json`: rows inserted since would be
+  gone.
+
+### Clean up
+
+As in a data directory, Parts that a merge replaced stay, and Streams may still
+need them. A crash or a failed `INSERT` can also leave objects that nothing uses.
+They cost space and do no harm. Do not set a lifecycle rule that expires objects
+under the prefix, as it would delete rows.
+
+To find the unused ones, stop the Server and compare the objects under `tables/`
+with the paths in the Part Registry. Only an object whose path is not in it can
+be deleted. In `hybrid` mode this lists the paths:
+
+```bash
+jq -r '.path // empty' DATA_DIR/_system/parts.jsonl
+```
+
+In `s3` mode, the Part Registry is in the objects that `pipedb.json` lists as
+`segments`, and after them in its `tail`:
+
+```bash
+aws s3 cp s3://my-bucket/prod/other/pipedb.json - > pipedb.json
+jq -r '.files["parts.jsonl"].segments[].key' pipedb.json |
+    while read -r key; do aws s3 cp "s3://my-bucket/prod/other/$key" -; done > parts.jsonl
+jq -j '.files["parts.jsonl"].tail' pipedb.json >> parts.jsonl
+jq -r '.path // empty' parts.jsonl
+```
+
+To delete a whole Database, stop its Server, then delete everything under the
+prefix, with its last `/`, and the data directory if it has one:
+
+```bash
+aws s3 rm --recursive s3://my-bucket/prod/other/
+```
+
 ## Errors
 
 The library returns `pipedb::error::Error`, which has a `code` and a
@@ -909,7 +1071,7 @@ message and the SQLSTATE; `\errverbose` shows the SQLSTATE in `psql`.
 | Code | SQLSTATE | Meaning |
 | --- | --- | --- |
 | `PIPEDB_ERROR` | `XX000` | Base error |
-| `LOCKED` | `57P01` | The data directory is locked or the Database is closed |
+| `LOCKED` | `57P01` | Another process has the Database, or it is closed |
 | `TABLE_EXISTS` | `42P07` | A Table with that name already exists |
 | `TABLE_NOT_FOUND` | `42P01` | The requested Table does not exist |
 | `STREAM_EXISTS` | `42710` | A Stream with that name already exists |
@@ -946,7 +1108,8 @@ row failed. The CSV header is excluded from row numbering.
 `pipedb serve [--port PORT] [--log-queries] [--ingest FILE] DATA_DIR` runs the
 Server. The port is 5432 by default, and 0 picks a free one. `--log-queries`
 logs the SQL that clients send to stderr. `--ingest` also
-[accepts records over HTTP](#ingest-over-http).
+[accepts records over HTTP](#ingest-over-http). More options put the data
+[on S3](#storage-on-s3).
 
 The Server holds the data directory lock until Ctrl-C stops it, after
 statements in progress finish (for up to 10 seconds). For Postgres clients it
@@ -994,10 +1157,12 @@ with `pipedb demo`.
 `cargo test` checks this README's SQL statements, unsupported examples, type
 names, error codes, SQLSTATEs and library program. CI also runs the
 walkthrough's `psql` commands and compares what they print, with
-`tests/walkthrough_check.sh`, and the Stream tests against a Kafka and a
-RabbitMQ broker and an SQS-compatible server, with `tests/kafka_check.sh`,
-`tests/rabbitmq_check.sh` and `tests/sqs_check.sh`. See
-[CONTRIBUTING.md](CONTRIBUTING.md) for the other checks, and [docs/ci.md](docs/ci.md) for what runs on a pull request.
+`tests/walkthrough_check.sh`, the Stream tests against a Kafka and a RabbitMQ
+broker and an SQS-compatible server, with `tests/kafka_check.sh`,
+`tests/rabbitmq_check.sh` and `tests/sqs_check.sh`, and the tests of storage on
+S3 against an emulator, with `tests/s3_check.sh`. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the other checks, and
+[docs/ci.md](docs/ci.md) for what runs on a pull request.
 
 ## Contributing
 
