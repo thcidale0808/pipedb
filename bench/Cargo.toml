@@ -1,0 +1,25 @@
+[package]
+name = "pipedb-bench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Compares pipedb, SQLite and DuckDB on synthetic agent data"
+license = "MIT OR Apache-2.0"
+
+# Its own workspace and lockfile, so that pipedb gains none of these dependencies.
+[workspace]
+
+# Without its feature, an engine is reported as missing.
+[features]
+default = ["sqlite", "duckdb"]
+sqlite = ["dep:rusqlite"]
+duckdb = ["dep:duckdb"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+# Bundled engines, so that every machine runs the versions in the lockfile.
+duckdb = { version = "1.20001", features = ["bundled"], optional = true }
+pipedb = { path = ".." }
+rusqlite = { version = "0.44", features = ["bundled", "column_decltype"], optional = true }
+sha2 = "0.11"
+tempfile = "3"
