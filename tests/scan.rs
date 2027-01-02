@@ -4,8 +4,9 @@ mod common;
 
 use common::*;
 use pipedb::core::database::Database;
+use pipedb::core::encoding::ColumnFile;
 use pipedb::error::Code;
-use pipedb::types::{Row, Value};
+use pipedb::types::{ColumnType, Row, Value};
 
 const SCHEMA: [(&str, &str); 3] = [("value", "str"), ("id", "int"), ("group_id", "int")];
 
@@ -83,4 +84,30 @@ fn scan_stops_once_the_database_closes() {
     assert!(error.message.starts_with("Database is closed: "));
     assert!(scan.next().is_none());
     assert_eq!(db.scan("events", None).err().unwrap().code, Code::Locked);
+}
+
+#[test]
+fn a_column_file_of_another_type_is_corruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    create(&db, "events", &SCHEMA, &["id"]);
+    add(&db, &[entry("a", 1, 0)]);
+    let part = dir.path().join("tables/events/parts/000000000001");
+    for (column, column_type, value) in [
+        ("value", ColumnType::Int, Value::Int(1)),
+        ("group_id", ColumnType::Float, Value::Float(0.0)),
+        ("id", ColumnType::Bool, Value::Bool(true)),
+    ] {
+        let path = part.join(format!("{column}.col"));
+        let good = std::fs::read(&path).unwrap();
+        ColumnFile(&path).write(column_type, [&value]).unwrap();
+        let mut scan = db.scan("events", None).unwrap();
+        let error = scan.next().unwrap().unwrap_err();
+        assert_eq!(error.code, Code::DataCorrupt);
+        let expected = format!("Unexpected column type in {}", path.display());
+        assert_eq!(error.message, expected);
+        assert!(scan.next().is_none());
+        std::fs::write(&path, good).unwrap();
+    }
+    assert_eq!(rows(&db, "events"), [entry("a", 1, 0)]);
 }

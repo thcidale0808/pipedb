@@ -8,9 +8,9 @@ use std::collections::binary_heap::PeekMut;
 use serde_json::Value as Json;
 
 use crate::core::database::{OpenGuard, PartEntry, PartStats, TableDef};
-use crate::core::encoding::ColumnFile;
-use crate::core::hooks::{Hooks, Step};
+use crate::core::hooks::Hooks;
 use crate::core::jsonl::Record;
+use crate::core::part::{PartColumn, PartRows};
 use crate::core::python::PyJson;
 use crate::core::remote::files::{PartDir, PartFiles};
 use crate::error::{Error, Result};
@@ -71,7 +71,9 @@ impl PartStats {
 /// read whole, but only once the merge reaches its first row. It ends after the first error,
 /// and one from [`crate::core::database::Database::scan`] fails once the Database closes.
 pub struct SnapshotScan {
-    parts: Vec<PartRows>,
+    parts: Vec<LazyPart>,
+    /// The columns to read, those of the Sort Key first.
+    columns: Vec<PartColumn>,
     /// The number of columns in the Sort Key.
     key_width: usize,
     output_positions: Vec<usize>,
@@ -112,16 +114,26 @@ impl SnapshotScan {
                 needed.push(name.clone());
             }
         }
+        let columns: Vec<PartColumn> = needed
+            .into_iter()
+            .map(|name| {
+                let listed = table.columns.iter().find(|(column, _)| *column == name);
+                // Only a damaged Catalog has a Sort Key column that the Table does not list.
+                let expected_type = listed.map(|&(_, column_type)| column_type);
+                (name, expected_type)
+            })
+            .collect();
         let output_positions = projection
             .iter()
-            .filter_map(|name| needed.iter().position(|column| column == *name))
+            .filter_map(|name| columns.iter().position(|(column, _)| column == *name))
             .collect();
         let parts = parts
             .into_iter()
-            .map(|part| PartRows::new(files, part, needed.clone()))
+            .map(|part| LazyPart::new(files, part))
             .collect::<Result<_>>()?;
         Ok(Self {
             parts,
+            columns,
             key_width: table.sort_key.len(),
             output_positions,
             on_read,
@@ -130,6 +142,16 @@ impl SnapshotScan {
             heap: BinaryHeap::new(),
             resume: Resume::Start,
         })
+    }
+
+    /// Read these columns whatever type their files have.
+    pub(crate) fn untyped(mut self, names: &[String]) -> Self {
+        for (name, expected_type) in &mut self.columns {
+            if names.contains(name) {
+                *expected_type = None;
+            }
+        }
+        self
     }
 
     pub(crate) fn with_hooks(mut self, hooks: Hooks) -> Self {
@@ -145,15 +167,20 @@ impl SnapshotScan {
 
     /// The next row of a Part, reading the Part on first use.
     fn pull(&mut self, part: usize) -> Result<Option<Row>> {
-        let rows = &mut self.parts[part];
-        if rows.values.is_none() {
-            let (values, size) = rows.load(&self.hooks)?;
-            rows.values = Some(values);
-            if let Some(on_read) = &mut self.on_read {
-                on_read(size);
+        let part = &mut self.parts[part];
+        let rows = match &mut part.rows {
+            Some(rows) => rows,
+            unread => {
+                let row_count = Some(part.row_count);
+                let (rows, size) =
+                    PartRows::load(&part.dir, &self.columns, row_count, &self.hooks)?;
+                if let Some(on_read) = &mut self.on_read {
+                    on_read(size);
+                }
+                unread.insert(rows)
             }
-        }
-        Ok(rows.next_row())
+        };
+        Ok(rows.next())
     }
 
     fn start(&mut self) -> Result<()> {
@@ -301,50 +328,21 @@ enum Resume {
 }
 
 /// The sorted rows of one Part, read when the first row is pulled.
-struct PartRows {
+struct LazyPart {
     dir: PartDir,
     row_count: u64,
-    columns: Vec<String>,
     smallest_key: Option<Row>,
-    /// The values of each column that are still to be yielded, once read.
-    values: Option<Vec<std::vec::IntoIter<Value>>>,
+    /// The rows that are still to be yielded, once read.
+    rows: Option<PartRows>,
 }
 
-impl PartRows {
-    fn new(files: &PartFiles, part: PartEntry, columns: Vec<String>) -> Result<Self> {
+impl LazyPart {
+    fn new(files: &PartFiles, part: PartEntry) -> Result<Self> {
         Ok(Self {
             dir: files.part(&part.path).normalized()?,
             row_count: part.row_count,
-            columns,
             smallest_key: part.stats.map(|stats| stats.min),
-            values: None,
+            rows: None,
         })
-    }
-
-    /// Read the columns, returning their values and the size of their files.
-    fn load(&self, hooks: &Hooks) -> Result<(Vec<std::vec::IntoIter<Value>>, u64)> {
-        let mut values = Vec::with_capacity(self.columns.len());
-        let mut total_size = 0;
-        for name in &self.columns {
-            let path = self.dir.column(name);
-            hooks.hit(Step::ReadColumn(&path))?;
-            let data = self.dir.read(name)?;
-            total_size += data.len() as u64;
-            let (_, column) = ColumnFile::decode(&data)?;
-            if column.len() as u64 != self.row_count {
-                return Err(Error::corruption(format!(
-                    "Column row count does not match the Part in {}",
-                    path.display()
-                )));
-            }
-            values.push(column.into_iter());
-        }
-        Ok((values, total_size))
-    }
-
-    fn next_row(&mut self) -> Option<Row> {
-        let columns = self.values.get_or_insert_default();
-        let row: Row = columns.iter_mut().filter_map(Iterator::next).collect();
-        (row.len() == self.columns.len()).then_some(row)
     }
 }
