@@ -596,13 +596,14 @@ impl Database {
 
     /// Capture the Active Parts and return their rows lazily in Sort Key order.
     pub fn scan(&self, table: &str, columns: Option<&[String]>) -> Result<SnapshotScan> {
-        let (definition, parts) = self.with_system(|system| {
-            let definition = TableDef::find_for_scan(system, table)?;
+        let (definition, untyped, parts) = self.with_system(|system| {
+            let (definition, untyped) = TableDef::find_for_scan(system, table)?;
             let parts = SystemCatalog(RefCell::new(system)).active_parts(table)?;
-            Ok((definition, parts))
+            Ok((definition, untyped, parts))
         })?;
         let scan = SnapshotScan::new(&self.files, &definition, parts, columns, None)?;
         Ok(scan
+            .untyped(&untyped)
             .with_hooks(self.hooks.clone())
             .guarded(self.open_guard()))
     }

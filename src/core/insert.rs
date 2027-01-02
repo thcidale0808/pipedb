@@ -91,10 +91,23 @@ impl TableDef {
         Self::read(&Self::record(system, name)?, None)
     }
 
-    /// [`TableDef::find`] for a scan, which uses only the column names. Python scans a Table
-    /// whose Catalog record holds a type it does not know, so this does too.
-    pub(crate) fn find_for_scan(system: &mut SystemTables, name: &str) -> Result<Self> {
-        Self::read(&Self::record(system, name)?, Some(ColumnType::Str))
+    /// [`TableDef::find`] for a scan, with the columns whose type in the Catalog is unknown.
+    /// Python scans such a Table, so this does too, and gives them the type `str`.
+    pub(crate) fn find_for_scan(
+        system: &mut SystemTables,
+        name: &str,
+    ) -> Result<(Self, Vec<String>)> {
+        let record = Self::record(system, name)?;
+        let definition = Self::read(&record, Some(ColumnType::Str))?;
+        let listed = record.get("columns").and_then(Json::as_array);
+        let untyped = definition
+            .columns
+            .iter()
+            .zip(listed.into_iter().flatten())
+            .filter(|(_, column)| column[1].as_str().and_then(ColumnType::from_name).is_none())
+            .map(|((name, _), _)| name.clone())
+            .collect();
+        Ok((definition, untyped))
     }
 
     pub(crate) fn record(system: &mut SystemTables, name: &str) -> Result<Record> {

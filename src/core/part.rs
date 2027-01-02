@@ -2,12 +2,13 @@
 
 use std::path::PathBuf;
 
+use crate::core::batch::Column;
 use crate::core::encoding::ColumnFile;
 use crate::core::hooks::{Hooks, Step};
 use crate::core::python::PyRepr;
 use crate::core::remote::files::PartDir;
 use crate::error::{Error, Result};
-use crate::types::{ColumnType, Identifier, Row, Value};
+use crate::types::{ColumnType, Identifier, Row};
 
 /// An immutable Part in one place, with columns in Table order.
 #[derive(Debug)]
@@ -99,39 +100,92 @@ impl Part {
 
     /// Read the Part in Table column order for internal use.
     pub fn read(&self) -> Result<Vec<Row>> {
-        let mut columns: Vec<Vec<Value>> = Vec::new();
-        for (name, expected_type) in &self.columns {
-            let path = self.dir.column(name);
-            self.hooks.hit(Step::ReadColumn(&path))?;
-            let (column_type, values) = ColumnFile::decode(&self.dir.read(name)?)?;
-            if column_type != *expected_type {
+        let columns: Vec<PartColumn> = self
+            .columns
+            .iter()
+            .map(|(name, column_type)| (name.clone(), Some(*column_type)))
+            .collect();
+        let (rows, _) = PartRows::load(&self.dir, &columns, None, &self.hooks)?;
+        Ok(rows.collect())
+    }
+}
+
+/// The name of a column to read, and the type that its file must have, if that is known.
+pub(crate) type PartColumn = (String, Option<ColumnType>);
+
+/// The rows of a Part, built one at a time from its decoded columns.
+pub(crate) struct PartRows {
+    columns: Vec<Column>,
+    row_count: usize,
+    next: usize,
+}
+
+impl PartRows {
+    /// Read and check these columns, and return their rows and the size of their files. Without a
+    /// `row_count` to expect, the columns only have to agree.
+    pub fn load(
+        dir: &PartDir,
+        columns: &[PartColumn],
+        mut row_count: Option<u64>,
+        hooks: &Hooks,
+    ) -> Result<(Self, u64)> {
+        let mut decoded = Vec::with_capacity(columns.len());
+        let mut total_size = 0;
+        for (name, expected_type) in columns {
+            let path = dir.column(name);
+            hooks.hit(Step::ReadColumn(&path))?;
+            let data = dir.read(name)?;
+            total_size += data.len() as u64;
+            let (column_type, column) = ColumnFile::decode(&data)?;
+            if expected_type.is_some_and(|expected| expected != column_type) {
                 return Err(Error::corruption(format!(
                     "Unexpected column type in {}",
                     path.display()
                 )));
             }
-            if columns
-                .first()
-                .is_some_and(|first| first.len() != values.len())
-            {
+            let rows = column.len() as u64;
+            if *row_count.get_or_insert(rows) != rows {
                 return Err(Error::corruption(format!(
                     "Column row count does not match the Part in {}",
                     path.display()
                 )));
             }
-            columns.push(values);
+            decoded.push(column);
         }
-        let row_count = columns.first().map_or(0, Vec::len);
-        let mut columns: Vec<_> = columns.into_iter().map(Vec::into_iter).collect();
-        Ok((0..row_count)
-            .map(|_| columns.iter_mut().filter_map(Iterator::next).collect())
-            .collect())
+        let rows = Self {
+            row_count: decoded.first().map_or(0, Column::len),
+            columns: decoded,
+            next: 0,
+        };
+        Ok((rows, total_size))
+    }
+}
+
+impl Iterator for PartRows {
+    type Item = Row;
+
+    fn next(&mut self) -> Option<Row> {
+        if self.next == self.row_count {
+            // A Scan keeps its Parts until it ends, so free the memory of this one now.
+            self.columns = Vec::new();
+            return None;
+        }
+        let row = self.columns.iter().map(|column| column.value(self.next));
+        let row = row.collect();
+        self.next += 1;
+        Some(row)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.row_count - self.next;
+        (left, Some(left))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::Value;
 
     fn schema(columns: &[(&str, &str)]) -> Vec<(String, String)> {
         columns

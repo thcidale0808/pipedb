@@ -6,6 +6,7 @@ use std::path::Path;
 
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, Status};
 
+use crate::core::batch::{Column, Text};
 use crate::error::{Error, IoContext, Result};
 use crate::types::{ColumnType, Input, Value};
 
@@ -128,7 +129,9 @@ impl ColumnFile<'_> {
 
     /// Read and verify the file.
     pub fn read(&self) -> Result<(ColumnType, Vec<Value>)> {
-        Self::decode(&fs::read(self.0).at(self.0)?)
+        let (column_type, column) = Self::decode(&fs::read(self.0).at(self.0)?)?;
+        let values = (0..column.len()).map(|row| column.value(row)).collect();
+        Ok((column_type, values))
     }
 
     /// The contents of a file of a Part, where a missing file or a bad path is corruption.
@@ -152,7 +155,8 @@ impl ColumnFile<'_> {
         )
     }
 
-    pub(crate) fn decode(data: &[u8]) -> Result<(ColumnType, Vec<Value>)> {
+    /// The type and the values of a file with these contents.
+    pub(crate) fn decode(data: &[u8]) -> Result<(ColumnType, Column)> {
         let Some((header, body)) = data.split_first_chunk::<HEADER_SIZE>() else {
             return Err(Error::corruption("Truncated column file header"));
         };
@@ -164,40 +168,31 @@ impl ColumnFile<'_> {
         let row_count = u64::from_le_bytes(row_count);
         let payload = Self::decompress(body)?;
 
-        let values = match column_type {
-            ColumnType::Str => Self::read_strings(&payload, row_count)?,
-            ColumnType::Int => Self::read_fixed(&payload, row_count, |bytes| {
-                Value::Int(i64::from_le_bytes(bytes))
-            })?,
+        let column = match column_type {
+            ColumnType::Str => Column::strs(Self::read_strings(&payload, row_count)?),
+            ColumnType::Int => {
+                Column::ints(Self::read_fixed(&payload, row_count, i64::from_le_bytes)?)
+            }
             ColumnType::Float => {
-                let values = Self::read_fixed(&payload, row_count, |bytes| {
-                    Value::Float(f64::from_le_bytes(bytes))
-                })?;
-                if values
-                    .iter()
-                    .any(|value| matches!(value, Value::Float(number) if !number.is_finite()))
-                {
-                    return Err(Error::corruption("Non-finite float in column file"));
-                }
-                values
+                Column::floats(Self::read_fixed(&payload, row_count, f64::from_le_bytes)?)
+                    .ok_or_else(|| Error::corruption("Non-finite float in column file"))?
             }
             ColumnType::Bool => {
-                let values =
-                    Self::read_fixed(&payload, row_count, |[byte]| Value::Bool(byte != 0))?;
+                let values = Self::read_fixed(&payload, row_count, |[byte]| byte != 0)?;
                 if payload.iter().any(|&byte| byte > 1) {
                     return Err(Error::corruption("Invalid boolean in column file"));
                 }
-                values
+                Column::bools(values)
             }
         };
-        Ok((column_type, values))
+        Ok((column_type, column))
     }
 
-    fn read_fixed<const N: usize>(
+    fn read_fixed<const N: usize, T>(
         payload: &[u8],
         row_count: u64,
-        decode: impl Fn([u8; N]) -> Value,
-    ) -> Result<Vec<Value>> {
+        decode: impl Fn([u8; N]) -> T,
+    ) -> Result<Vec<T>> {
         if row_count.checked_mul(N as u64) != Some(payload.len() as u64) {
             return Err(Error::corruption(
                 "Column payload size does not match row count",
@@ -207,8 +202,10 @@ impl ColumnFile<'_> {
         Ok(chunks.iter().map(|&chunk| decode(chunk)).collect())
     }
 
-    fn read_strings(mut payload: &[u8], row_count: u64) -> Result<Vec<Value>> {
-        let mut values = Vec::new();
+    fn read_strings(mut payload: &[u8], row_count: u64) -> Result<Text> {
+        // A damaged row count can be far more than the payload has room for.
+        let rows = row_count.min(payload.len() as u64 / 4) as usize;
+        let mut values = Text::with_capacity(rows, payload.len() - rows * 4);
         for _ in 0..row_count {
             let Some((size, rest)) = payload.split_first_chunk::<4>() else {
                 return Err(Error::corruption("Truncated string length in column file"));
@@ -219,7 +216,7 @@ impl ColumnFile<'_> {
             };
             let text = std::str::from_utf8(text)
                 .map_err(|_| Error::corruption("Invalid UTF-8 in column file"))?;
-            values.push(Value::Str(text.to_owned()));
+            values.push(text);
             payload = rest;
         }
         if !payload.is_empty() {
@@ -231,7 +228,11 @@ impl ColumnFile<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::core::batch::Batch;
+    use crate::error::Code;
 
     #[test]
     fn input_over_the_call_limit_is_compressed_whole() {
@@ -283,6 +284,131 @@ mod tests {
         ] {
             file.write(column_type, &values).unwrap();
             assert_eq!(file.read().unwrap(), (column_type, values));
+        }
+    }
+
+    /// A version 1 file with this payload, whatever it holds.
+    fn file(code: u8, row_count: u64, payload: &[u8]) -> Vec<u8> {
+        let mut data = b"PDBC\x01".to_vec();
+        data.push(code);
+        data.extend(row_count.to_le_bytes());
+        ColumnFile::compress(payload, &mut data, usize::MAX).unwrap();
+        data
+    }
+
+    fn string(size: u32, bytes: &[u8]) -> Vec<u8> {
+        [&size.to_le_bytes(), bytes].concat()
+    }
+
+    #[test]
+    fn decoded_columns_form_a_batch() {
+        let floats = [-0.0, 0.0, f64::MIN, f64::MAX, f64::MIN_POSITIVE, 5e-324];
+        let texts = ["", "é🙂", "a\0b", "", "\u{10ffff}", "z"];
+        let ints = [i64::MIN, -1, 0, 1, i64::MAX, 7];
+        let flags = [true, false, false, true, true, false];
+        for rows in [0, 1, 6] {
+            let columns = [
+                (
+                    ColumnType::Int,
+                    ints[..rows].iter().map(|&n| Value::Int(n)).collect(),
+                ),
+                (
+                    ColumnType::Float,
+                    floats[..rows].iter().map(|&n| Value::Float(n)).collect(),
+                ),
+                (
+                    ColumnType::Str,
+                    texts[..rows]
+                        .iter()
+                        .map(|&t| Value::Str(t.into()))
+                        .collect(),
+                ),
+                (
+                    ColumnType::Bool,
+                    flags[..rows].iter().map(|&b| Value::Bool(b)).collect(),
+                ),
+            ];
+            let decoded = columns.iter().map(|(column_type, values)| {
+                let values: &Vec<Value> = values;
+                let data = ColumnFile::encode(*column_type, values).unwrap();
+                let (decoded_type, column) = ColumnFile::decode(&data).unwrap();
+                assert_eq!((decoded_type, column.len()), (*column_type, rows));
+                Arc::new(column)
+            });
+            let batch = Batch::new(rows, decoded.collect()).unwrap();
+            let read: Vec<_> = batch.rows().collect();
+            assert_eq!(read.len(), rows);
+            for (index, row) in read.iter().enumerate() {
+                let expected = columns.each_ref().map(|(_, values)| values[index].clone());
+                assert_eq!(*row, expected);
+                // Zeros are equal whatever their sign.
+                let Value::Float(number) = row[1] else {
+                    panic!("not a float");
+                };
+                assert_eq!(number.to_bits(), floats[index].to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn damaged_columns_are_corruption() {
+        let number = 1.5f64.to_le_bytes();
+        let good = file(2, 1, &number);
+        ColumnFile::decode(&good).unwrap();
+        let changed = |index: usize, byte: u8| {
+            let mut data = good.clone();
+            data[index] = byte;
+            data
+        };
+        let halves = [string(1, b"\xc3"), string(1, b"\xa9")].concat();
+        let size = "Column payload size does not match row count";
+        let header = "Invalid column file header";
+        let stream = "Incomplete zlib stream or trailing compressed data";
+        let float = "Non-finite float in column file";
+        for (data, message) in [
+            (good[..13].to_vec(), "Truncated column file header"),
+            (changed(0, b'X'), header),
+            (changed(4, 2), header),
+            (changed(5, 0), header),
+            (changed(5, 5), header),
+            (changed(6, 2), size),
+            (changed(14, 0), "Invalid column file zlib stream"),
+            (good[..good.len() - 1].to_vec(), stream),
+            ([&good[..], b"x"].concat(), stream),
+            (file(1, 1, &[0; 7]), size),
+            (file(1, 1, &[0; 9]), size),
+            (file(1, u64::MAX, &[0; 8]), size),
+            (file(2, 1, &f64::NAN.to_le_bytes()), float),
+            (file(2, 1, &f64::INFINITY.to_le_bytes()), float),
+            (file(2, 1, &f64::NEG_INFINITY.to_le_bytes()), float),
+            (file(4, 2, &[1]), size),
+            (file(4, 2, &[1, 2]), "Invalid boolean in column file"),
+            (
+                file(3, 1, &[0; 3]),
+                "Truncated string length in column file",
+            ),
+            (
+                file(3, u64::MAX, &string(1, b"a")),
+                "Truncated string length in column file",
+            ),
+            (
+                file(3, 1, &string(2, b"a")),
+                "Truncated string in column file",
+            ),
+            (
+                file(3, 1, &string(1, b"\xff")),
+                "Invalid UTF-8 in column file",
+            ),
+            // Together the two strings are valid, but neither is.
+            (file(3, 2, &halves), "Invalid UTF-8 in column file"),
+            (
+                file(3, 1, &string(1, b"ab")),
+                "Trailing bytes in column payload",
+            ),
+        ] {
+            let error = ColumnFile::decode(&data).unwrap_err();
+            assert_eq!(error.code, Code::DataCorrupt, "{message}");
+            assert_eq!(error.message, message);
         }
     }
 
